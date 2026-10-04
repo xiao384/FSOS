@@ -28,7 +28,13 @@ flags_as = "-g"                                   # NASM 调试; 具体 -F 由�
 flags_common = (
     "-ffreestanding -nostdlib -nostartfiles "
     "-fno-pie -fno-stack-protector -mgeneral-regs-only -mno-red-zone "
-    "-fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections "
+    "-fno-asynchronous-unwind-tables -ffunction-sections "
+    # 刻意不用 -fdata-sections: MinGW/GCC 会把"无初值 static 数组"编成
+    # .data$<name> (而不是 .bss$<name>), 于是被链接脚本的 .data 捕获,
+    # 让这些零字节连镜像一起装载 (pmm 的 1MB 引用表就是这么把内核撑过
+    # KERNEL_MAX_SECTORS 的)。去掉后它们自动落 .bss (NOBITS, 不进镜像),
+    # 由 start.asm 的 _start 清零 —— 与 user/editor.c 等处的显式
+    # __attribute__((section(".bss"))) 约定同效, 且无需逐处标注。
     "-finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra"
 )
 flags_arch = {64: "-m64 -Os", 32: "-m32 -Os"}

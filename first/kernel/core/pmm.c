@@ -28,10 +28,15 @@
 #define PMM_MMIO_START        0xC0000000ULL   // loader 把 3~4GB 映射为 MMIO (VBE LFB)
 #define PMM_MMIO_END          0x100000000ULL
 
-// 归位 .bss (NOBITS): 无初值大数组若不加该属性, MinGW/GCC 会编成 .data$<name>
-// 并把这 1.15MB 零字节写进内核镜像, 直接撑爆 KERNEL_MAX_SECTORS 布局上限。
-// 这是本项目既有约定 (见 user/editor.c:61 / control.c:67 / browser.c:67-68);
-// .bss 不在镜像中, 由 start.asm 的 _start 用 rep stosq 清零。
+// 显式归位 .bss (NOBITS, 不进镜像; 由 start.asm 的 _start 用 rep stosq 清零)。
+//
+// 根因修复在 tools/build_config.py: 去掉 -fdata-sections 后, 无初值 static 数组
+// 会自动落 .bss (带该标志时 MinGW/GCC 会把它们编成 .data$<name> 并连 1.15MB
+// 零字节一起写进镜像, 直接撑爆 KERNEL_MAX_SECTORS 布局上限 —— 这正是首次完整
+// 构建失败的原因)。
+//
+// 这里仍保留显式属性作为双保险, 与 user/editor.c 等处的既有约定一致:
+// 即便将来有人重新引入 -fdata-sections, 这两个数组也不会再进镜像。
 static uint8_t  g_frame_bitmap[PMM_BITMAP_BYTES] __attribute__((section(".bss")));  // 1=不可分配, 0=空闲
 static uint8_t  g_frame_ref[PMM_MAX_FRAMES]      __attribute__((section(".bss")));  // 每帧引用计数 (0=空闲, 0xFF=保留)
 static uint32_t s_search_hint = 0;                 // 下次搜索起点 (帧号)
