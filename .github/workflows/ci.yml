@@ -32,9 +32,7 @@ jobs:
       - name: Install toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install nasm qemu
-          # macOS 使用 clang; gcc 可能指向 clang, 确保有 C 编译器
-          which gcc || brew install gcc
+          brew install nasm qemu x86_64-elf-gcc
 
       - name: Install toolchain (Windows)
         if: runner.os == 'Windows'
@@ -82,6 +80,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Install test dependencies
+        run: python -m pip install pytest
 
       - name: Run unit tests
         working-directory: first/tools/tests

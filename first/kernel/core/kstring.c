@@ -6,20 +6,14 @@
 // 链接期 "undefined reference"。此前内核代码量小、全部被内联所以没暴露;
 // 接入语言运行时框架 (lang.c) 与 C 解释器 (cint.c) 后开始报未定义符号。
 //
-// 因此这里提供一份最小实现 (仅内核自身用到的部分)。memcpy/memset/memmove
-// 已在 cxx_runtime.cpp 中以 weak 符号提供, 此处不重复定义以免冲突。
+// 因此这里提供一份最小实现。符号归属必须唯一, 否则 -Wl,--allow-multiple-definition
+// 会让链接器静默挑一个实现 (挑中哪个取决于链接顺序, 而非作者意图):
+//   strlen / strcmp / memcmp / memcpy / memset  -> string.c (唯一实现)
+//   strncmp / strcpy / strncpy                  -> 本文件
+// 历史问题: 本文件与 string.c 曾各自定义 strlen/strcmp/memcmp, 且两者的 strcmp
+// 对 NULL 实参的行为不一致 (string.c 容忍并返回 1, 本文件直接解引用 -> 崩溃),
+// 已统一合并到 string.c 的容忍版本。
 #include <stddef.h>
-
-size_t strlen(const char* s) {
-    size_t n = 0;
-    while (s && s[n]) n++;
-    return n;
-}
-
-int strcmp(const char* a, const char* b) {
-    while (*a && (*a == *b)) { a++; b++; }
-    return (int)(unsigned char)*a - (int)(unsigned char)*b;
-}
 
 int strncmp(const char* a, const char* b, size_t n) {
     while (n--) {
@@ -41,14 +35,4 @@ char* strncpy(char* dst, const char* src, size_t n) {
     for (; i < n && src[i]; i++) dst[i] = src[i];
     for (; i < n; i++) dst[i] = '\0';
     return dst;
-}
-
-int memcmp(const void* a, const void* b, size_t n) {
-    const unsigned char* p = (const unsigned char*)a;
-    const unsigned char* q = (const unsigned char*)b;
-    while (n--) {
-        if (*p != *q) return (int)*p - (int)*q;
-        p++; q++;
-    }
-    return 0;
 }

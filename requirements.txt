@@ -1,0 +1,37 @@
+# FSOS 宿主侧 Python 依赖清单
+#
+# 安装:  python -m pip install -r requirements.txt
+# 自检:  python first/tools/fsos.py checkenv   （逐项报告下列包与工具是否可用）
+#
+# ---------------------------------------------------------------------------
+# Python 包
+# ---------------------------------------------------------------------------
+# pyfatfs / fs —— UEFI・vmdk 打包的硬依赖。
+#     first/tools/make_uefi_disk.py 用 pyfatfs 生成 ESP 的真实 FAT32 卷,
+#     pyfatfs 依赖 fs, 而 fs 需要 pkg_resources（make_uefi_disk.py 自带最小 shim）。
+#     缺任何一个, `python first/tools/fsos.py pack --uefi` / `pack --vmdk` 会立即失败。
+pyfatfs
+fs
+# Pillow —— 截图 / 字体 / 壁纸等辅助工具使用:
+#     tools/fsos_gui_shot.py、tools/vnc_screenshot.py、tools/gen_cjk_font.py、
+#     tools/preview_icons.py、tools/wallpaper_convert.py
+Pillow
+
+# ---------------------------------------------------------------------------
+# 可选依赖（按需取消注释）
+# ---------------------------------------------------------------------------
+# PySide6 —— 仅 apps/pt 的宿主图形界面需要（host/backend_pyside6.py、host/ui_pyside6.py）。
+#     未安装时内核内嵌终端（bt 命令）与纯 CLI 版照常工作。
+# PySide6
+# pytest —— 仅单元测试需要: python -m pytest first/tools/tests
+#     （CI 的 unit-tests 作业单独安装它, 见 .github/workflows/ci.yml）
+# pytest
+
+# ---------------------------------------------------------------------------
+# 非 Python 依赖（自行安装并加入 PATH；checkenv 会逐项检查）
+# ---------------------------------------------------------------------------
+#   MinGW-w64 gcc/g++（Windows） / gcc+g++（Linux） / x86_64-elf-gcc（macOS）
+#   NASM >= 2.14
+#   GNU binutils: ar / nm / objcopy（objdump 供 tools/build_userland.py 使用）
+#   make 或 mingw32-make（MicroPython 子构建）
+#   qemu-system-x86_64（运行/验证）与 qemu-img（UEFI / vmdk 打包）

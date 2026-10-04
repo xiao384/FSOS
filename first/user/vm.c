@@ -2,10 +2,11 @@
 // 字节码格式: 每条指令 1 字节操作码 + 可选操作数。
 // 支持基本算术、栈操作、I/O、控制流, 可执行简单沙盒程序。
 //
-// 指令集:
+// 指令集 (栈槽只有 int32, 没有"字符串值", 故字符串类指令都是立即输出):
 //   0x00 HALT      停机
 //   0x01 PUSH_I4   压入 4 字节整数 (小端, 紧跟操作码)
-//   0x02 PUSH_STR  压入字符串 (1 字节长度 + 数据, 紧跟操作码)
+//   0x02 PRINT_STR 立即输出内联字符串 (1 字节长度 + 数据, 紧跟操作码)
+//                  (原名 PUSH_STR 名不符实: 本 VM 栈放不下字符串, 实际就是打印)
 //   0x03 ADD       弹出两个整数, 压入和
 //   0x04 SUB       弹出两个整数, 压入差 (a-b, b 先弹)
 //   0x05 MUL       弹出两个整数, 压入积
@@ -13,7 +14,9 @@
 //   0x07 DUP       复制栈顶
 //   0x08 POP       弹出栈顶
 //   0x09 PRINT_I   弹出整数并打印
-//   0x0A PRINT_S   弹出字符串并打印
+//   0x0A           (已移除) 原 PRINT_S "弹出字符串并打印" 无法实现: 栈槽是 int32,
+//                  不存在字符串值; 保留空实现等于假装有这条指令。现在 0x0A 走
+//                  default 分支返回 VM_ERROR。
 //   0x0B PRINT_NL  打印换行
 //   0x0C JMP       无条件跳转 (操作数: 2 字节偏移)
 //   0x0D JZ        栈顶为 0 则跳转
@@ -24,9 +27,11 @@
 #include "vm.h"
 #include "vga.h"
 #include "kb.h"
+#include "serial.h"
 #include "io.h"
 #include "gfx.h"
 #include <stdint.h>
+#include <stddef.h>
 
 #define VM_STACK_SIZE 256
 #define VM_MAX_STR   256
@@ -34,8 +39,7 @@
 // 串口输出 (调试)
 static void vm_ser(const char* s) {
     while (*s) {
-        while ((inb(0x3FD) & 0x20) == 0) {}
-        outb(0x3F8, (uint8_t)*s++);
+        serial_debug_putc(*s++);
     }
 }
 
@@ -43,17 +47,27 @@ static void vm_ser(const char* s) {
 static int g_vm_col = 0;
 static int g_vm_row = 0;
 
+// 可见文本行数: 由实际 framebuffer 高度决定 (与 terminal.c 的 term_visible_rows 同法),
+// 不能硬编码 56 行 —— 320x200 只有 23 行文本, 会画出屏外; 高分屏则浪费空间。
+// 分辨率可在运行时切换, 故每次都重新取 gfx_height(), 不做缓存。
+static int vm_visible_rows(void) {
+    int h = gfx_height();
+    int rows = (h - 14) / 8;
+    if (rows < 6) rows = 6;      // 至少给起始行 4 留出滚动空间
+    return rows;
+}
+
 static void vm_putc(char c) {
     if (c == '\n') {
         g_vm_col = 0;
         g_vm_row++;
-        if (g_vm_row >= 56) g_vm_row = 4;
+        if (g_vm_row >= vm_visible_rows()) g_vm_row = 4;
         return;
     }
     if (g_vm_col >= 78) {
         g_vm_col = 0;
         g_vm_row++;
-        if (g_vm_row >= 56) g_vm_row = 4;
+        if (g_vm_row >= vm_visible_rows()) g_vm_row = 4;
     }
     char buf[2] = {c, 0};
     vga_draw_text(4 + g_vm_col * 8, 14 + g_vm_row * 8, buf, COL_LGREEN, COL_BLACK);
@@ -78,14 +92,59 @@ static void vm_print_int(int32_t v) {
 }
 
 int vm_run(const uint8_t* code, int len) {
+    return vm_run_sandbox(code, len, NULL, NULL);
+}
+
+int vm_run_sandbox(const uint8_t* code, int len,
+                   const sandbox_policy_t* policy,
+                   void (*event_cb)(sandbox_event_type_t type,
+                                    const char* detail,
+                                    uint32_t resource_value)) {
     int32_t stack[VM_STACK_SIZE];
     int sp = 0;
     int pc = 0;
+    uint32_t instr_count = 0;
+    uint32_t print_bytes = 0;
 
     g_vm_col = 0;
     g_vm_row = 4;
 
     while (pc < len) {
+        instr_count++;
+
+        if (instr_count > SANDBOX_INSTRUCTION_LIMIT) {
+            if (event_cb) event_cb(SANDBOX_EVENT_RESOURCE_EXCEED, "cpu_timeout", instr_count);
+            return VM_ERROR;
+        }
+
+        if (policy) {
+            uint32_t cpu_limit = policy->cpu_limit_percent * 100000;
+            if (cpu_limit > 0 && instr_count > cpu_limit) {
+                if (event_cb) event_cb(SANDBOX_EVENT_RESOURCE_EXCEED, "cpu", instr_count);
+                return VM_ERROR;
+            }
+            // 内存: 策略以 MB 计, sp 是"栈槽数"(每槽 int32 = 4 字节), 必须换算成同一量纲。
+            // VM 栈总容量只有 VM_STACK_SIZE 槽, 故策略上限换算后按 VM_STACK_SIZE 封顶。
+            if (policy->memory_limit_mb > 0) {
+                uint64_t limit_slots = ((uint64_t)policy->memory_limit_mb * 1024u * 1024u)
+                                       / (uint64_t)sizeof(int32_t);
+                if (limit_slots > (uint64_t)VM_STACK_SIZE) limit_slots = (uint64_t)VM_STACK_SIZE;
+                if ((uint64_t)sp > limit_slots) {
+                    if (event_cb) event_cb(SANDBOX_EVENT_RESOURCE_EXCEED, "memory", (uint32_t)sp);
+                    return VM_ERROR;
+                }
+            }
+            // 磁盘: VM 没有磁盘写能力, 用"输出字节数"作为写入量代理; 量纲必须一致 ——
+            // 策略是 MB, print_bytes 是字节, 旧实现只乘 1024 (差 1024 倍, 把 MB 当 KB 用)。
+            if (policy->disk_write_limit_mb > 0) {
+                uint64_t disk_limit_bytes = (uint64_t)policy->disk_write_limit_mb * 1024u * 1024u;
+                if ((uint64_t)print_bytes > disk_limit_bytes) {
+                    if (event_cb) event_cb(SANDBOX_EVENT_RESOURCE_EXCEED, "disk", print_bytes);
+                    return VM_ERROR;
+                }
+            }
+        }
+
         uint8_t op = code[pc++];
         switch (op) {
             case 0x00: // HALT
@@ -97,16 +156,20 @@ int vm_run(const uint8_t* code, int len) {
                     ((uint32_t)code[pc+2] << 16) |
                     ((uint32_t)code[pc+3] << 24));
                 pc += 4;
-                if (sp >= VM_STACK_SIZE) return VM_ERROR;
+                if (sp >= VM_STACK_SIZE) {
+                    if (event_cb) event_cb(SANDBOX_EVENT_BOUNDARY_VIOLATION, "stack", (uint32_t)sp);
+                    return VM_ERROR;
+                }
                 stack[sp++] = v;
                 break;
             }
-            case 0x02: { // PUSH_STR
+            case 0x02: { // PRINT_STR (立即输出内联字符串, 栈中不保存字符串)
                 if (pc + 1 > len) return VM_ERROR;
                 uint8_t slen = code[pc++];
                 if (pc + slen > len) return VM_ERROR;
-                // 字符串以指针形式压栈 (用栈顶存索引, 不实用; 改为直接打印)
+                if (event_cb) event_cb(SANDBOX_EVENT_FILE_ACCESS, (const char*)(code + pc), 0);
                 vm_print_str((const char*)(code + pc));
+                print_bytes += slen;
                 pc += slen;
                 break;
             }
@@ -137,7 +200,10 @@ int vm_run(const uint8_t* code, int len) {
             }
             case 0x07: { // DUP
                 if (sp < 1) return VM_ERROR;
-                if (sp >= VM_STACK_SIZE) return VM_ERROR;
+                if (sp >= VM_STACK_SIZE) {
+                    if (event_cb) event_cb(SANDBOX_EVENT_BOUNDARY_VIOLATION, "stack", (uint32_t)sp);
+                    return VM_ERROR;
+                }
                 stack[sp] = stack[sp-1];
                 sp++;
                 break;
@@ -148,13 +214,16 @@ int vm_run(const uint8_t* code, int len) {
             case 0x09: { // PRINT_I
                 if (sp < 1) return VM_ERROR;
                 vm_print_int(stack[--sp]);
+                print_bytes += 16;
+                if (event_cb) event_cb(SANDBOX_EVENT_SYSCALL, "print_i", print_bytes);
                 break;
             }
-            case 0x0A: { // PRINT_S (栈顶是字符串索引, 这里不实用, 跳过)
-                break;
-            }
+            case 0x0A: // 原 PRINT_S (弹出字符串并打印) 已移除: 栈槽是 int32, 不存在
+                       // 字符串值, 空实现只是假装有这条指令。此处显式报错。
+                return VM_ERROR;
             case 0x0B: // PRINT_NL
                 vm_putc('\n');
+                print_bytes++;
                 break;
             case 0x0C: { // JMP
                 if (pc + 2 > len) return VM_ERROR;

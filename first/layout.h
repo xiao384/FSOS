@@ -16,11 +16,11 @@
 //   LBA 0           引导扇区
 //   LBA 1..8        二级引导 loader
 //   LBA 9 ..       内核镜像 (最多 KERNEL_MAX_SECTORS 个扇区)
-//   LBA 6000       用户库超级块
-//   LBA 6001       用户库记录
-//   LBA 6040       Python krn 文件系统目录
-//   LBA 6060       krn 文件系统数据 (FS_DATA_SECS=2048 扇区 = 64 文件 x 32 扇区, 位于 SYSCONF 与模块间空闲区)
-//   LBA 6020       系统配置区 (root 可修改: 主题/配色/启动项等)
+//   LBA 7000       用户库超级块
+//   LBA 7001       用户库记录
+//   LBA 7040       Python krn 文件系统目录
+//   LBA 7060       krn 文件系统数据 (FS_DATA_SECS=2048 扇区 = 64 文件 x 32 扇区)
+//   LBA 7020       系统配置区 (root 可修改: 主题/配色/启动项等)
 //
 #ifndef LAYOUT_H
 #define LAYOUT_H
@@ -33,12 +33,18 @@
 #define LBA_LOADER          1
 #define LBA_KERNEL          9
 
-// ---- 内核之后的数据区 (随内核镜像增大从 3800 迁移到 6000 起) ----
-#define LBA_USER_SB         6000        // 用户库超级块
-#define LBA_USER_REC        6001        // 用户库记录 (UserRec[16])
-#define LBA_FS_DIR          6040        // krn 文件系统目录 (FS_DIR_SECS 扇区, 见 filesys.h)
-#define LBA_SYSCONF         6020        // 系统配置区 (4 扇区)
-#define LBA_FS_DATA         6060        // krn 文件系统数据 (FS_DATA_SECS 扇区, 位于 SYSCONF 与模块间空闲区)
+// ---- 内核之后的数据区 ----
+// 2026-10: 内核镜像 (含 MicroPython + VFS + Linux 兼容 shell) 体积增大,
+// 数据区起点从 6000 迁移到 7000, 给内核留出约 7000-9=6991 扇区 (≈3.5MB) 空间。
+#define LBA_USER_SB         7000        // 用户库超级块
+#define LBA_USER_REC        7001        // 用户库记录 (UserRec[16])
+#define LBA_FS_DIR          7040        // krn 文件系统目录 (FS_DIR_SECS 扇区, 见 filesys.h)
+#define LBA_SYSCONF         7020        // 系统配置区 (4 扇区)
+#define LBA_FS_DATA         7060        // krn 文件系统数据 (FS_DATA_SECS 扇区, 位于 SYSCONF 与模块间空闲区)
+
+// ---- 大二进制原始区 (阶段6: 静态 busybox 等, 超过 FS 单文件上限) ----
+#define LBA_BIGBIN_HDR      9300        // 元数据: "FSBI" + u32 大小
+#define LBA_BIGBIN          9312        // 原始 ELF 内容 (按扇区流式读取)
 
 // ---- 解释器模块 (按需从磁盘读入预留高地址窗口, 运行完即释放) ----
 // 必须与 first/user/module.h 的 MOD_*_VA/MOD_SECTORS 及 first/tools/make_uefi_disk.py
@@ -48,6 +54,8 @@
 #define MOD_REGION_SECTORS  2097152     // 每模块保留扇区 (1GB)
 
 // 内核可用扇区数上限 (构建脚本据此校验内核是否越界)
-#define KERNEL_MAX_SECTORS  (LBA_USER_SB - LBA_KERNEL)   // 3791
+// 注意: 该值为算式结果 7000 - 9 = 6991, 与 tools/build_config.py 的 KERNEL_MAX_WARN 一致。
+// (历史注释曾写 3791 —— 那是数据区起点还在 3800 时的旧值, 迁移到 7000 后未同步。)
+#define KERNEL_MAX_SECTORS  (LBA_USER_SB - LBA_KERNEL)   // 6991
 
 #endif // LAYOUT_H

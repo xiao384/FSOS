@@ -6,12 +6,27 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from host_platform import detect, new, PlatformFacts, PlatformInjector
 
 
 class TestPlatformInjection(unittest.TestCase):
+
+    def test_macos_requires_elf_toolchain_not_apple_gcc(self):
+        def resolve(facts, names, **kwargs):
+            return "/tools/" + names[0] if names[0].startswith("x86_64-elf-") else None
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(PlatformFacts, "resolve_tool", resolve):
+            facts = detect(("macos", 64))
+        self.assertEqual(facts.tools["cc"], "/tools/x86_64-elf-gcc")
+        self.assertEqual(facts.tools["objcopy"], "/tools/x86_64-elf-objcopy")
+
+    def test_windows_arguments_do_not_pass_through_command_shell(self):
+        argv = ["C:/tools with spaces/gcc.exe", "a&b.c"]
+        with mock.patch("host_platform.subprocess.run") as run:
+            new(PlatformFacts("windows", 64)).shell_cmd(argv)
+        run.assert_called_once_with(argv)
 
     def test_windows_64_injection(self):
         facts = detect(("windows", 64))

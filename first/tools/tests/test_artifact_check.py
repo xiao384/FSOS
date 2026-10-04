@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from artifact_check import ArtifactReport, ArtifactError, MAGIC_KERNEL, MAGIC_MODULE
@@ -39,8 +40,8 @@ class TestArtifactCheck(unittest.TestCase):
             ArtifactReport.verify_kernel_bin(os.path.join(self.tmpdir, "nope"))
 
     def test_module_valid(self):
-        data = MAGIC_MODULE + b"\x00" * 8 + struct.pack("<I", 256) + b"\x00" * 4
-        data = data.ljust(256, b"\x00")
+        payload = b"\x00" * 224
+        data = struct.pack("<Q6I", 0x4f534d31, 2, 32, 256, zlib.crc32(payload), 0, 0) + payload
         p = self._write("CINT.MOD", data)
         self.assertTrue(ArtifactReport.verify_module(p))
 

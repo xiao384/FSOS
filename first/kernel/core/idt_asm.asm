@@ -7,6 +7,8 @@ section .text
 
 extern idt_dispatch
 extern g_exc_cr2
+extern g_exc_frame
+extern g_exc_gpr
 extern sched_tick_isr          ; 阶段 2: 调度钩子
 
 ; 宏: 无错误码的异常/IRQ (64 位异常栈: [RIP, CS, RFLAGS, RSP, SS])
@@ -108,16 +110,52 @@ isr_common:
 
     ; 栈: [r15..rax (15*8=120), vector, dummy/err, RIP, CS, RFLAGS, RSP, SS]
     ; vector 在 [rsp+120], RIP 在 [rsp+136], CS 在 [rsp+144], RFLAGS 在 [rsp+152]
+    ; ---- 故障诊断捕获: 必须在装载 idt_dispatch 参数之前, 否则会破坏寄存器 ----
+    ; 捕获完整中断帧 (vector/err/rip/cs/rflags/rsp/ss)。
+    ; 注意: ring3 中断帧含 RSP/SS; ring0 中断无, 故这两项仅 ring3 有意义。
+    lea r10, [rel g_exc_frame]
+    mov rax, [rsp + 120]
+    mov [r10 + 0], rax
+    mov rax, [rsp + 128]
+    mov [r10 + 8], rax
+    mov rax, [rsp + 136]
+    mov [r10 + 16], rax
+    mov rax, [rsp + 144]
+    mov [r10 + 24], rax
+    mov rax, [rsp + 152]
+    mov [r10 + 32], rax
+    mov rax, [rsp + 160]
+    mov [r10 + 40], rax
+    mov rax, [rsp + 168]
+    mov [r10 + 48], rax
+    ; 捕获全部 15 个通用寄存器 (定位故障指令的操作数)
+    lea r10, [rel g_exc_gpr]
+    xor r11d, r11d
+.gcopy:
+    mov rax, [rsp + r11*8]
+    mov [r10 + r11*8], rax
+    inc r11d
+    cmp r11d, 15
+    jb .gcopy
+    ; 捕获 #PF 故障线性地址 (CR2), 供 exception_dump 打印
+    mov rax, cr2
+    mov [rel g_exc_cr2], rax
+    ; ---- 装载 idt_dispatch 参数 ----
     ; 注意: MinGW x64 使用 MS x64 ABI, 前 4 参数在 rcx/rdx/r8/r9 (不是 System V 的 rdi/rsi/rdx/rcx!)
+    cld
+    mov rbp, rsp
+%ifdef MINGW64
     mov rcx, [rsp + 120]   ; 1st arg: vector
     mov rdx, [rsp + 136]   ; 2nd arg: eip (RIP)
     mov r8,  [rsp + 144]   ; 3rd arg: cs
     mov r9,  [rsp + 152]   ; 4th arg: eflags
+%else
+    mov rdi, [rsp+120]
+    mov rsi, [rsp+136]
+    mov rdx, [rsp+144]
+    mov rcx, [rsp+152]
+%endif
     ; 16 字节栈对齐 + 32 字节 shadow space (MS x64 ABI 要求)
-    mov rbp, rsp
-    ; 捕获 #PF 故障线性地址 (CR2), 供 exception_dump 打印
-    mov rax, cr2
-    mov [rel g_exc_cr2], rax
     and rsp, ~0xF
     sub rsp, 32
     call idt_dispatch
@@ -126,7 +164,11 @@ isr_common:
     ; ---- 阶段 2 调度钩子 ----
     ; sched_tick_isr(cur_rsp) -> 新栈帧 rsp (0=不切换)
     ; 此时 rsp=rbp=中断栈帧指针, 保存到 rcx 作参数
-    mov rcx, rbp              ; 1st arg (MS ABI) = 当前中断栈帧指针
+%ifdef MINGW64
+    mov rcx, rbp
+%else
+    mov rdi, rbp
+%endif
     and rsp, -16              ; 16 字节对齐
     sub rsp, 32               ; shadow space
     call sched_tick_isr

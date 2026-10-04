@@ -636,11 +636,14 @@ class SYSTEM_OS(object):
                 continue
             out = run_cmd_text(line)
             if out:
-                outputs.append('[%s:%d] %s' % (filename, lineno, out))
+                # 注意: 不能用 '%s:%d' % (...) —— 内嵌 MP 关闭了
+                # MICROPY_PY_BUILTINS_STR_OP_MODULO, 字符串 % 格式化会抛
+                # TypeError。拼接 + str() 在 CPython/MP 下行为一致。
+                outputs.append('[' + filename + ':' + str(lineno) + '] ' + str(out))
             low = (out or '').lower()
             if low.startswith('错误') or low.startswith('运行失败') or low.startswith('未知命令'):
                 stopped = True
-                outputs.append('脚本已停止: 第 %d 行执行失败' % lineno)
+                outputs.append('脚本已停止: 第 ' + str(lineno) + ' 行执行失败')
                 break
         if stopped:
             return '\n'.join(outputs)
@@ -684,7 +687,7 @@ class SYSTEM_OS(object):
             except SystemExit:
                 return ''
             except Exception as e:
-                return 'Python 运行失败 [%s]: %s' % (name, str(e))
+                return 'Python 运行失败 [' + name + ']: ' + str(e)
             return 'Python 脚本执行完成: ' + name
 
         # C/Java 源文件由内核已有语言模块执行；这里必须通过 krn.run 进入统一的 C 端
@@ -717,7 +720,7 @@ class SYSTEM_OS(object):
             except SystemExit:
                 return ''
             except Exception as e:
-                return '应用运行失败 [%s]: %s' % (name, str(e))
+                return '应用运行失败 [' + name + ']: ' + str(e)
             return '应用执行完成: ' + name
 
         return self._run_direct_file(name)

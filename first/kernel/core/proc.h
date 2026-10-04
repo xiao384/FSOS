@@ -7,6 +7,14 @@
 // 与 sched.c 的 pcb_t 是两套独立数据结构。
 // 程序进程 (PROC_PROGRAM) 拥有真实的内核堆缓冲, 结束时通过 kfree 释放,
 // 内存占用 (kheap_used) 会真实下降, 使"结束进程"可见。
+//
+// 数据诚实性 (2026-09 修订):
+//   * mem_kb: 程序进程行 = 真实 kmalloc 缓冲大小; "kernel" 行 = 实测 kheap_used;
+//     其余静态服务行的数字是标称估算值 (这些服务没有独立内存记账)。
+//   * cpu_permille / cpu_time_ms: 内核没有 per-process CPU 记账。cpu_permille 是
+//     proc_tick 用 get_ticks/get_idle_ticks 实测的【系统整体】占用率 (同一时刻所有
+//     存活行相同), cpu_time_ms 是该行处于 RUNNING 的累计墙上时间。两者都不是
+//     单进程 CPU 测量值, 界面上不要把 cpu_permille 当作"该进程占用"。
 #ifndef PROC_H
 #define PROC_H
 
@@ -30,9 +38,9 @@ typedef struct {
     const char* desc;
     proc_type_t type;
     proc_state_t state;
-    uint32_t    mem_kb;        // 当前内存占用 (KB). 程序进程结束后归 0
-    int         cpu_permille;  // 实时 CPU 占用 (千分之一, 模拟动态)
-    uint64_t    cpu_time_ms;   // 累计 CPU 时间 (ms, 模拟)
+    uint32_t    mem_kb;        // 内存占用 (KB): 程序进程为真实缓冲; 静态行为标称估算; kernel 行为实测堆占用
+    int         cpu_permille;  // CPU 占用 (千分之一) —— 实测的【系统整体】占用率, 非 per-process
+    uint64_t    cpu_time_ms;   // 该行处于 RUNNING 的累计墙上时间 (ms), 非 CPU 时间
     int         killable;      // 1=可结束 (系统必要进程为 0)
     void*       owned;         // 程序进程拥有的内核堆缓冲 (结束即释放)
     uint32_t    owned_size;    // owned 缓冲字节数
@@ -44,9 +52,10 @@ int    proc_count(void);
 proc_t* proc_get(int i);
 // 结束进程: 0=成功, -1=系统必要不可结束, -2=已结束/挂起无效
 int    proc_kill(int i);
-// 恢复已结束/挂起的进程 (仅对可结束进程有意义)
+// 恢复进程: 仅"挂起"态能恢复为运行态 (返回 0); 已终止的进程内存已释放,
+// 无法复活, 返回 -2 (不再伪造重新分配)
 int    proc_resume(int i);
-// 每个采样周期推进一次 (累计 cpu_time, 随机游走 cpu_permille)
+// 每个采样周期推进一次: 用实测系统占用刷新 cpu_permille, 按采样间隔累计 cpu_time_ms
 void   proc_tick(uint32_t dt_ms);
 
 const char* proc_type_str(proc_type_t t);

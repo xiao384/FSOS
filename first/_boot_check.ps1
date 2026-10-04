@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # _boot_check.ps1 - 启动验证 (薄转发壳, 转发到 fsos.py verify)
 #
 # 原实现: 直接调用 check-iso.py 并匹配 RIP 寄存器值判断是否在内核代码段。
@@ -14,19 +14,27 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $FsosPy = Join-Path $ScriptDir "tools\fsos.py"
 
-# 定位 Python: 优先 PATH, 回退到已知安装位置
+# 定位 Python: 优先 PATH, 再试 py 启动器, 最后搜用户级/全局安装目录 (不绑定用户名)
 $py = Get-Command python -ErrorAction SilentlyContinue
 if (-not $py) {
-    $pyCands = @(
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\python.exe",
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe",
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe",
-        "python3.exe",
-        "python.exe"
+    $py = Get-Command py -ErrorAction SilentlyContinue
+}
+if (-not $py) {
+    $pyCands = @()
+    $pyRoots = @(
+        "$env:LOCALAPPDATA\Programs\Python",
+        "$env:ProgramFiles\Python",
+        "${env:ProgramFiles(x86)}\Python"
     )
+    foreach ($v in @("Python314", "Python313", "Python312", "Python311", "Python310", "Python39")) {
+        foreach ($root in $pyRoots) {
+            if (-not $root) { continue }
+            $c = Join-Path $root "$v\python.exe"
+            if (Test-Path $c) { $pyCands += $c }
+        }
+    }
     foreach ($c in $pyCands) {
-        $hit = Get-Command $c -ErrorAction SilentlyContinue
-        if ($hit) { $py = $hit; break }
+        if (Test-Path $c) { $py = [PSCustomObject]@{ Source = $c }; break }
     }
 }
 if (-not $py) {

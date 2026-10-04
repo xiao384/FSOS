@@ -7,7 +7,8 @@
 #   1. inflate   : 各压缩级别的 raw DEFLATE 往返 (含 store/固定/动态霍夫曼)
 #   2. tinyunzip : STORED 与 DEFLATE 两种 zip 的解析与 CRC 校验
 #   3. b64       : 编解码往返
-#   4. 原项目完好: _upstream 副本与 D:\better terminal_project\pt 逐字节一致
+#   4. 原项目完好: _upstream 副本与外部原项目逐字节一致
+#      (外部目录不存在时跳过; 可用环境变量 FSOS_PT_UPSTREAM 指向原项目)
 #   5. ptpkg     : 在假 krn 上完成 install / list / run / uninstall
 #   6. HostFS    : 宿主机文件区基本操作
 #   7. 端到端    : 拼合后的 pyroot/bt.py 在假 krn + 脚本输入下完整跑通
@@ -43,6 +44,11 @@ def check(name, cond, detail=''):
 
 def section(title):
     print('\n== %s ==' % title)
+
+
+def skip(name, reason=''):
+    """跳过项: 不计入通过/失败 (外部前置条件缺失, 非本仓库缺陷)"""
+    print('  [skip] %s%s' % (name, (' ' + reason) if reason else ''))
 
 
 # ============================================================
@@ -136,8 +142,16 @@ section('4. 原项目完好性 (只读校验)')
 sys.path.insert(0, TOOLS_DIR)
 import sync_pt  # noqa: E402
 
-check('_upstream 副本与原项目逐字节一致',
-      sync_pt.verify(sync_pt.DEFAULT_SRC, sync_pt.DEFAULT_DEST) == 0)
+# 外部原项目目录只存在于作者本机 (DEFAULT_SRC), 可用 FSOS_PT_UPSTREAM 覆盖。
+# 目录不存在时本项跳过 —— 逐字节对照只在有原件时才有意义, 副本本身已入库。
+_upstream_src = sync_pt.resolve_src()
+if not os.path.isdir(_upstream_src):
+    skip('_upstream 副本与原项目逐字节一致',
+         '(外部原项目目录不存在: %s; 设 FSOS_PT_UPSTREAM 指向它可启用本项)'
+         % _upstream_src)
+else:
+    check('_upstream 副本与原项目逐字节一致',
+          sync_pt.verify(_upstream_src, sync_pt.DEFAULT_DEST) == 0)
 
 
 # ============================================================

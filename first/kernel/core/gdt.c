@@ -36,6 +36,13 @@ static uint64_t g_gdt[7] __attribute__((aligned(16)));
 static tss_t    g_tss;
 static gdtr_t   g_gdtr;
 
+// IST1 专用栈: 供 #DF(向量 8) 与 NMI(向量 2) 使用。
+// 为什么需要: 若内核栈本身已损坏 (栈溢出/坏 rsp), #DF 会在同一个坏栈上再次压栈
+// -> 再次异常 -> 三连故障重启, 现场全丢。有独立栈后这两个异常始终能在有效栈上运行,
+// 从而由 idt.c 打印寄存器现场后停机。
+// 8KB 足够 (异常帧 + dump 例程的少量局部变量), 16 字节对齐满足 x86 栈对齐要求。
+static uint8_t g_ist1_stack[8192] __attribute__((aligned(16)));
+
 void gdt_init(void) {
     uint64_t kstack_top = (uint64_t)(uintptr_t)stack_top;
 
@@ -51,6 +58,10 @@ void gdt_init(void) {
     // TSS 清零并填入 rsp0
     for (int i = 0; i < (int)sizeof(tss_t); i++) ((uint8_t*)&g_tss)[i] = 0;
     g_tss.rsp0 = kstack_top;
+    // IST1 = 上面那块专用栈的栈顶 (ist[0] 对应 IDT 门里的 ist=1)。
+    // 必须在 idt_init() 把门描述符的 ist 字段置 1 之前生效 —— kernel_main 的顺序是
+    // kheap_init -> gdt_init -> ... -> drv_init_all(idt_init), 满足该前提。
+    g_tss.ist[0] = (uint64_t)(uintptr_t)(g_ist1_stack + sizeof g_ist1_stack);
 
     // TSS 系统描述符 (16 字节, base 64 位)
     uint64_t base  = (uint64_t)(uintptr_t)&g_tss;
@@ -72,4 +83,19 @@ void gdt_init(void) {
 
 void gdt_set_rsp0(uint64_t rsp) {
     g_tss.rsp0 = rsp;
+}
+
+// ---- IST (中断栈表) 访问 ----
+// idx 0..6 对应 IDT 门里的 ist 字段 1..7 (ist=0 表示不使用 IST)。
+void gdt_set_ist(int idx, uint64_t top) {
+    if (idx < 0 || idx > 6) return;
+    g_tss.ist[idx] = top;
+}
+
+// 返回 IST 栈顶; 0 表示该槽位未设置。
+// idt.c 用它来判断"能否安全地把门描述符的 ist 置 1" —— 若栈顶为 0 就置 1,
+// 异常会带着 rsp=0 跳转, 立即三连故障。
+uint64_t gdt_get_ist(int idx) {
+    if (idx < 0 || idx > 6) return 0;
+    return g_tss.ist[idx];
 }

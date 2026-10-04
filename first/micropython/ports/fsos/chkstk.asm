@@ -10,7 +10,13 @@
 ; 注: 32/64 位下 gcc 生成的调用符号都是 ___chkstk_ms (3 个下划线),
 ;     nasm 输出符号名原样保留, 无需区分 MINGW/MINGW64。
 
+%ifidn __OUTPUT_FORMAT__, elf64
+%define FSOS_64
+%endif
 %ifidn __OUTPUT_FORMAT__, win64
+%define FSOS_64
+%endif
+%ifdef FSOS_64
 bits 64
 section .text
 

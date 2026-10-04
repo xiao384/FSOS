@@ -10,6 +10,7 @@
 import os
 import struct
 import sys
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_config import BuildConfig  # noqa: E402
@@ -70,15 +71,20 @@ class ArtifactReport:
         if sz > BuildConfig.MOD_MAX_BYTES:
             raise ArtifactError(path, "module too large: %d bytes (max %d)" % (sz, BuildConfig.MOD_MAX_BYTES))
         with open(path, "rb") as fh:
-            head = fh.read(20)
-        if len(head) < 20:
+            blob = fh.read()
+        head = blob[:32]
+        if len(head) < 32:
             raise ArtifactError(path, "module header too short: %d bytes" % len(head))
         magic = head[:4]
         if magic != MAGIC_MODULE:
             raise ArtifactError(path, "module magic mismatch: %s (expect 314d534f)" % magic.hex())
-        stored_size = struct.unpack_from("<I", head, 12)[0]
+        version, entry, stored_size, checksum = struct.unpack_from("<4I", head, 8)
+        if version != 2 or not 32 <= entry < sz:
+            raise ArtifactError(path, "invalid module ABI/entry")
         if stored_size != sz:
             raise ArtifactError(path, "size field mismatch: header=%d actual=%d" % (stored_size, sz))
+        if checksum != zlib.crc32(blob[32:]) & 0xffffffff:
+            raise ArtifactError(path, "module CRC mismatch")
         return True
 
     @staticmethod

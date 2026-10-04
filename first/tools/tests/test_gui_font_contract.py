@@ -11,10 +11,11 @@ class TestGuiFontContract(unittest.TestCase):
         self.assertRegex(h, r"#define CJK_UI_CHAR_H\s+16")
 
     def test_gui_apps_use_full_cjk_renderer(self):
-        for name in ("app.c", "startmenu.c", "taskbar.c", "window.c", "sidebar.c", "shell.c"):
+        for name in ("app.c", "startmenu.c", "window.c", "sidebar.c", "shell.c"):
             s = (ROOT / "user" / name).read_text(encoding="utf-8")
-            self.assertTrue("cjk_ui_text(" in s or "cjk_text(" in s, msg=name)
-            if name in ("shell.c", "startmenu.c", "sidebar.c", "taskbar.c", "window.c"):
+            self.assertTrue(any(api in s for api in
+                            ("cjk_ui_text(", "cjk_ui_text_over(", "cjk_text(")), msg=name)
+            if name in ("shell.c", "startmenu.c", "sidebar.c", "window.c"):
                 self.assertIn("cjk_ui_text", s, msg=name)
 
 

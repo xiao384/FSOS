@@ -18,6 +18,7 @@ typedef long long mp_off_t;   // MinGW64 下 long 仅 32 位, 文件偏移用 64
 
 // ---- MicroPython 功能配置 ----
 #define MICROPY_CONFIG_ROM_LEVEL (MICROPY_CONFIG_ROM_LEVEL_MINIMUM)
+#define MICROPY_USE_INTERNAL_ERRNO (1)
 
 // 启用内置编译器 (REPL 需要)
 #define MICROPY_ENABLE_COMPILER (1)

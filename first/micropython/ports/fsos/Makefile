@@ -34,6 +34,7 @@ KERNEL := $(TOP)/..
 
 # 包含路径
 INC += -I.
+INC += -I./libc
 INC += -I$(TOP)
 INC += -I$(BUILD)
 INC += -I$(TOP)/shared/runtime
@@ -54,7 +55,7 @@ INC += -I$(KERNEL)/mp_port   # mp_entry.h
 COPT ?= -Os -fno-builtin-memset -fno-builtin-memcpy
 CFLAGS += $(INC) -m$(BITS) -ffreestanding -nostdlib -nostartfiles -fno-pie \
            -fno-stack-protector -fno-stack-check -fno-asynchronous-unwind-tables \
-           -ffunction-sections -fdata-sections \
+           -ffunction-sections -fdata-sections -mno-red-zone \
            -std=c99 -Wall -Wextra -DNDEBUG $(COPT)
 
 # 端口源文件
@@ -86,6 +87,10 @@ SRC_QSTR += shared/readline/readline.c shared/runtime/pyexec.c \
 OBJ += $(PY_CORE_O)
 OBJ += $(addprefix $(BUILD)/, $(SRC_C:.c=.o))
 OBJ += $(ASM_OBJ)
+
+# Every translation unit must agree on the exception buffer and port ABI.
+# Upstream minimal builds do not emit complete header dependencies here.
+$(OBJ): Makefile setjmp.h mpconfigport.h $(wildcard libc/*.h)
 
 # 静态库目标
 LIBFSOS = $(BUILD)/libfsos.a

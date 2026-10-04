@@ -65,10 +65,11 @@ def _assemble_iso_boot(inject, repo, build_dir, kernel_entry, kernel_lba, kernel
     """两遍汇编 iso_boot.asm: 第一遍获取体积, 第二遍注入真实 LBA/扇区数。"""
     iso_boot_asm = os.path.join(repo, "boot", "iso_boot.asm")
     iso_boot_bin = os.path.join(build_dir, "iso_boot.bin")
-    argv = (["nasm", "-f", "bin",
+    nasm = inject.facts.tools.get("nasm") or "nasm"
+    argv = ([nasm, "-f", "bin",
              "-d", "KERNEL_ENTRY=0x%X" % kernel_entry,
              "-d", "KERNEL_LBA=%d" % kernel_lba,
-             "-d", "KERNEL_SECTORS=%d" % kernel_sectors,
+             "-d", "KERNEL_SECT=%d" % kernel_sectors,
              "-i", repo, "-i", os.path.join(repo, "boot"),
              "-o", iso_boot_bin, iso_boot_asm])
     cp = inject.shell_cmd(argv, capture_output=True)

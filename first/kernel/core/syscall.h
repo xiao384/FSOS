@@ -22,6 +22,17 @@
 #define SYS_SPAWN      12  // spawn(name) —— 从 ramfs 加载 ELF 创建新进程, 返回子 PID
 #define SYS_WAIT       13  // wait(pid) —— 等待指定进程退出, 返回 0=成功, -1=不存在
 #define SYS_LINUX_EXEC 14  // linux_exec(path) —— 从 FS 加载 Linux ELF 作为 ring3 进程, 返回 pid
+#define SYS_BRK        15  // brk(addr) —— 用户堆断点: addr=0 查询, 否则按需映射 [old,new) 并返回新断点
+// ---- Phase 2: ring3 图形服务器 (窗口服务器 syscall 表面) ----
+#define SYS_GUI_CREATE 16  // gui_create(w,h,title)  -> win id (>=0) 或负错误
+#define SYS_GUI_COMMIT 17  // gui_commit(win)        -> 0 (请求合成)
+#define SYS_GUI_POLL   18  // gui_poll(win,buf,max)  -> 事件数
+#define SYS_GUI_INFO   19  // gui_info(win,out)      -> 0 (表面地址/尺寸/跨度)
+#define SYS_GUI_DESTROY 20 // gui_destroy(win)       -> 0
+#define SYS_GUI_PALETTE 21 // gui_palette(rgb,count) -> 复制的项数
+#define SYS_GUI_TEXT   22  // gui_text(win,x,y,color,str) -> 0 (用内核字体在表面上渲染透明文本)
+#define SYS_GUI_INJECT 23  // gui_inject(win,type,a,b,c) -> 0 (测试: 经服务器向客户端入队事件)
+#define SYS_NANOSLEEP  24  // nanosleep(ns)             -> 0 (阻塞睡眠, 降低忙等 CPU)
 
 // 初始化: 启用 IA32_EFER.SCE, 配置 IA32_STAR/IA32_LSTAR/IA32_SFMASK
 void syscall_init(void);

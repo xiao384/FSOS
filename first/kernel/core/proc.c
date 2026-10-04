@@ -1,6 +1,7 @@
-// proc.c - 进程注册表实现
+// proc.c - 进程注册表实现 (展示用的"逻辑进程"表, 不是调度器; 见 proc.h)
 #include "proc.h"
 #include "kheap.h"
+#include "idt.h"     // get_ticks / get_idle_ticks (实测系统 CPU 占用)
 #include <stdint.h>
 
 #define PROC_MAX 24
@@ -8,13 +9,6 @@
 static proc_t g_procs[PROC_MAX];
 static int    g_count = 0;
 static int    g_inited = 0;
-
-// 伪随机游走种子 (用滴答扰动, 不必精确)
-static uint32_t s_lcg = 0x12345678u;
-static uint32_t lcg_next(void) {
-    s_lcg = s_lcg * 1664525u + 1013904223u;
-    return s_lcg;
-}
 
 static void add_proc(int pid, const char* name, const char* desc,
                      proc_type_t t, uint32_t mem_kb, int killable) {
@@ -26,9 +20,10 @@ static void add_proc(int pid, const char* name, const char* desc,
     p->type = t;
     p->state = PROC_RUNNING;
     p->mem_kb = mem_kb;
-    p->cpu_permille = (t == PROC_SYS_NECESSARY) ? 20 + (int)(lcg_next() % 30)
-                                                : 10 + (int)(lcg_next() % 120);
-    p->cpu_time_ms = (uint64_t)(lcg_next() % 4000);
+    // CPU 字段不在这里编造: 旧的 LCG 伪随机初值已删除; proc_tick 用真实计数器
+    // (get_ticks/get_idle_ticks) 刷新 cpu_permille, 并累计 cpu_time_ms。
+    p->cpu_permille = 0;
+    p->cpu_time_ms = 0;
     p->killable = killable;
     p->owned = NULL;
     p->owned_size = 0;
@@ -40,7 +35,11 @@ void proc_init(void) {
     g_count = 0;
 
     // ---- 系统必要进程 (不可结束) ----
+    // 注: 这些"内核服务"没有独立的内存记账, 下面的 mem_kb 是标称估算值
+    // (程序进程行的 mem_kb 则来自真实的 kmalloc 缓冲大小, 见文件末尾的分配)。
     add_proc(1,  "kernel",  "内核核心 (调度/内存/中断)", PROC_SYS_NECESSARY, 1024, 0);
+    // "kernel" 行改为显示【实测】内核堆占用 (kheap_used), 不再写死 1024KB
+    g_procs[0].mem_kb = (uint32_t)(kheap_used() / 1024u);
     add_proc(2,  "idt",     "中断与异常分发",           PROC_SYS_NECESSARY, 32,   0);
     add_proc(3,  "pit",     "系统定时器 1000Hz",        PROC_SYS_NECESSARY, 8,    0);
     add_proc(4,  "vga",     "显示驱动 (VGA/VBE)",       PROC_SYS_NECESSARY, 64,   0);
@@ -117,29 +116,47 @@ int proc_resume(int i) {
     if (!p) return -2;
     if (!p->killable) return -1;
     if (p->state == PROC_RUNNING) return 0;
-    // 程序进程若被结束且缓冲已释放, 无法真正"复活", 这里仅作演示复位状态
+    // 已结束 (PROC_TERMINATED) 的程序进程, 其内核堆缓冲已被 proc_kill 释放,
+    // 无法凭空复原 —— 旧实现硬编码 kmalloc(128KB) 伪造出内存占用, 现已删除,
+    // 这里如实返回 -2 (不能恢复)。只有"挂起"态可以真正恢复为运行态。
+    if (p->state == PROC_TERMINATED) return -2;
     p->state = PROC_RUNNING;
-    if (!p->owned && p->owned_size == 0) {
-        // 重新分配 (若之前被释放)
-        p->owned = kmalloc(128 * 1024);
-        p->owned_size = p->owned ? 128u * 1024u : 0;
-        p->mem_kb = p->owned ? 128 : 0;
-    }
     return 0;
 }
 
+// 采样周期: 只用真实计数器更新, 不再做伪随机游走。
+//   cpu_permille: 实测的【系统整体】CPU 占用率 (千分之一) = 1 - 空闲 tick/总 tick
+//     (g_idle_ticks 由 idt.h 的 cpu_idle_halt/kb_wait 累加)。内核没有 per-process
+//     CPU 记账, 因此同一时刻所有存活行显示同一数值 —— 它是"系统占用"而不是
+//     "该进程占用", 字段语义见 proc.h 的逐条说明。
+//   cpu_time_ms: 该行处于 PROC_RUNNING 的累计墙上时间 (按调用方给的采样间隔计),
+//     不是 CPU 时间。
+//   "kernel" 行的 mem_kb: 实测内核堆占用 (kheap_used)。
+static uint32_t s_last_ticks = 0;
+static uint32_t s_last_idle  = 0;
+
 void proc_tick(uint32_t dt_ms) {
+    uint32_t t = get_ticks();
+    uint32_t idle = (uint32_t)get_idle_ticks();
+    int cpu = 0;
+    if (s_last_ticks != 0) {
+        uint32_t dt = t - s_last_ticks;          // uint32 差值: 天然处理回绕
+        uint32_t di = idle - s_last_idle;
+        if (di > dt) di = dt;                    // 防御: 空闲不可能多于总时间
+        if (dt) cpu = (int)(1000ULL * (uint64_t)(dt - di) / (uint64_t)dt);
+        if (cpu > 1000) cpu = 1000;
+    }
+    s_last_ticks = t;
+    s_last_idle = idle;
+
     for (int i = 0; i < g_count; i++) {
         proc_t* p = &g_procs[i];
         if (p->state != PROC_RUNNING) continue;
-        // 随机游走, 维持大致合理范围
-        int c = p->cpu_permille;
-        c += (int)(lcg_next() % 21) - 10;        // ±10
-        if (c < 0) c = 0;
-        if (c > 990) c = 990;
-        p->cpu_permille = c;
-        p->cpu_time_ms += (uint64_t)((uint64_t)c * dt_ms / 1000u);
+        p->cpu_permille = cpu;                   // 实测 (系统整体), 非 per-process
+        p->cpu_time_ms += (uint64_t)dt_ms;       // 墙上时间累计
     }
+    if (g_count > 0 && g_procs[0].state == PROC_RUNNING)
+        g_procs[0].mem_kb = (uint32_t)(kheap_used() / 1024u);
 }
 
 const char* proc_type_str(proc_type_t t) {

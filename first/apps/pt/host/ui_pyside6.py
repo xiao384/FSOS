@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QFormLayout, QLineEdit,
                                QTextEdit, QVBoxLayout, QWidget)
 
 from core.backend import set_backend
-from core.commands import run_cmd_text
+from core.commands import register_theme_hook, run_cmd_text
 from core.config import config
 from core.ptos import SYSTEM_OS
 from host import theme
@@ -198,6 +198,20 @@ def apply_theme_now():
         except Exception:
             return False
     return True
+
+
+def _host_theme_hook(name):
+    """注入 core.commands 的换肤钩子 (register_theme_hook)。
+
+    必须由宿主机注册而不是写在 core/ 里: core/ 不能 import host (内核拼合版
+    没有 host 模块, 残留的调用点会 NameError)。theme 命令因此只依赖这个钩子,
+    没有钩子时退化为"记录到 config.theme"。"""
+    if not theme.set_theme(name):
+        return False
+    return apply_theme_now()
+
+
+register_theme_hook(_host_theme_hook)
 
 
 def launch():

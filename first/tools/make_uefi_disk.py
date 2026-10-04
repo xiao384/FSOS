@@ -18,9 +18,10 @@
 #     此处已修正。
 #   * 内核 KERNEL.BIN 现在作为【文件】放在 ESP 根目录, 由 UEFI 加载器按文件名读取,
 #     不再是焊死在固定 LBA 的裸扇区 —— 这是"OS 装在硬盘上"而非 Live/PE 镜像的关键。
-#   * 内核数据区 (layout.h LBA 3800..4095) 落在 ESP 声明范围内, 但内核用自身 ATA PIO
-#     按绝对 LBA 访问, 与文件系统无关。为防 FAT 把这些簇分配给 KERNEL.BIN 造成冲突,
-#     构造时把对应簇 (1722..2017) 标为坏簇保留, 分配器跳过它们。
+#   * 内核数据区 (layout.h LBA_USER_SB..FS 数据区末尾 = PERSIST_LBA_START..END) 落在
+#     ESP 声明范围内, 但内核用自身 ATA PIO 按绝对 LBA 访问, 与文件系统无关。为防 FAT
+#     把这些簇分配给 KERNEL.BIN 造成冲突, 构造时把对应簇标为坏簇保留 (簇号由 BPB
+#     几何动态算出, 见 reserve_persistence_clusters), 分配器跳过它们。
 import sys, struct, argparse, os, types, warnings, subprocess
 
 # pyfatfs 在 flush_fat 时会就 "多份 FAT 表不一致" 打印无害 UserWarning (本镜像
@@ -51,7 +52,8 @@ ESP_TYPE_GUID = (0xC12A7328, 0xF81F, 0x11D2, bytes([0xBA,0x4B,0x00,0xA0,0xC9,0x3
 # ---------- 解释器模块 (C/C++ 25 / Java 26 SE) ----------
 # 模块 blob 放在 ESP 之后的"未分区空间", 内核运行时用自身 ATA PIO 按 LBA 读取
 # (按需载入, 空闲不驻留内存)。以下常量必须与 first/user/module.h / first/layout.h 完全一致。
-# 每模块窗口 1GB (2097152 扇区); 两模块共 2GB, 位于 4GB 磁盘高位, 远离 UEFI ESP(≤131105)。
+# 每模块窗口 1GB (2097152 扇区); 两模块共 2GB, 位于 4GB 磁盘高位, 远离 UEFI ESP
+# (LBA 34..34+ESP_SECTORS-1)。
 MOD_SECTORS  = 2097152      # 每个模块最多占用扇区 (1GB, 与 layout.h MOD_REGION_SECTORS 一致)
 MOD_CINT_LBA = 4000000      # 必须与 layout.h LBA_MOD_CINT 完全一致
 MOD_JVM_LBA  = 6097152      # 必须与 layout.h LBA_MOD_JVM 完全一致
@@ -72,18 +74,18 @@ def guid_bytes(d1, d2, d3, d4):
     return struct.pack('<IHH', d1, d2, d3) + d4
 
 # ---------- FAT32 构造 ----------
-# 内核 ATA 持久化区 (layout.h LBA 3800..4095) 按绝对 LBA 由内核直接访问。
-# 该区恰好落在 ESP 数据区簇 1702..1997 (几何随 pyfatfs 变化, 需动态计算),
+# 内核 ATA 持久化区 (layout.h LBA_USER_SB..FS 数据区末尾) 按绝对 LBA 由内核直接访问。
+# 该区恰好落在 ESP 数据区内 (具体簇号随 pyfatfs 几何变化, 需动态计算),
 # 若不保留, KERNEL.BIN (3.6MB) 的文件链必然覆盖这些簇 -> 内核写持久化会
 # 破坏磁盘上的 KERNEL.BIN, 下次按文件名引导读到损坏内核。故必须在写文件前
 # 把这些簇标为坏簇, 让 pyfatfs 分配器跳过 (PyFat.allocate_bytes 会跳过
 # BAD_CLUSTER)。
-PERSIST_LBA_START = 6000          # 与 layout.h LBA_USER_SB 一致
-PERSIST_LBA_END   = 8107          # 内核持久化区 + FS 数据区末尾 (6060+2048-1, 与 FS_DATA_SECS 一致)
+PERSIST_LBA_START = 7000          # 与 layout.h LBA_USER_SB 一致
+PERSIST_LBA_END   = 9107          # 内核持久化区 + FS 数据区末尾 (7060+2048-1, 与 FS_DATA_SECS 一致)
 
 def reserve_persistence_clusters(tmp_img):
-    """把全局磁盘 LBA 3800..4095 对应的 ESP 数据簇在 FAT 表 (两副本) 中直接
-    标为坏簇 (0x0FFFFFF7)。
+    """把全局磁盘 LBA PERSIST_LBA_START..END 对应的 ESP 数据簇在 FAT 表 (两副本) 中
+    直接标为坏簇 (0x0FFFFFF7)。
 
     必须在 pf.mkfs() + flush_fat() 之后、PyFatFS 打开写文件之前调用: PyFatFS
     打开时从磁盘重新解析 FAT, 读到坏簇后分配器 (allocate_bytes) 会跳过它们,
@@ -130,7 +132,7 @@ def build_fat32(efi_data, kernel_data):
       * 固定磁盘 ESP 必须是 FAT32 (UEFI 规范; FAT12/16 仅允许可移动介质)。
       * 文件布局: EFI/BOOT/BOOTX64.EFI (UEFI 应用) 与 KERNEL.BIN (内核,
         由 UEFI 加载器按文件名读取) —— OS-on-disk 形态的关键。
-      * 内核 ATA 持久化区 (layout.h LBA 3800..4095) 落在 ESP 声明范围内,
+      * 内核 ATA 持久化区 (layout.h LBA_USER_SB..FS 数据区末尾) 落在 ESP 声明范围内,
         但内核用自身 ATA PIO 按绝对 LBA 访问。为防止 FAT 把持久化簇分配给
         KERNEL.BIN 造成冲突 (内核写持久化 = 破坏磁盘上的内核文件), 构造时
         把对应簇标为坏簇, 分配器跳过它们 (reserve_persistence_clusters)。

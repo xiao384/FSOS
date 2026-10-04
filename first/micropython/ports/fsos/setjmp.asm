@@ -7,7 +7,7 @@
 ;
 ; 32 位 MinGW/COFF: C 符号 setjmp -> _setjmp (需加下划线)
 ; 64 位 MinGW/COFF: 符号名原样 setjmp
-%ifdef MINGW64
+%ifnidn __OUTPUT_FORMAT__, win32
 %define SETJMP_NAME setjmp
 %define LONGJMP_NAME longjmp
 %else
@@ -15,7 +15,13 @@
 %define LONGJMP_NAME _longjmp
 %endif
 
+%ifidn __OUTPUT_FORMAT__, elf64
+%define FSOS_64
+%endif
 %ifdef MINGW64
+%define FSOS_64
+%endif
+%ifdef FSOS_64
 ; ================= 64 位 (win64, MS x64 调用约定: rcx=env) =================
 bits 64
 section .text
@@ -23,7 +29,11 @@ section .text
 ; int setjmp(jmp_buf env)
 global SETJMP_NAME
 SETJMP_NAME:
-    mov rax, rcx               ; rax = env
+%ifdef MINGW64
+    mov rax, rcx
+%else
+    mov rax, rdi
+%endif
     mov [rax + 0],  rbx
     mov [rax + 8],  rbp
     mov [rax + 16], r12
@@ -34,14 +44,31 @@ SETJMP_NAME:
     mov [rax + 48], r10
     mov r10, [rsp]             ; 返回地址
     mov [rax + 56], r10
+%ifdef MINGW64
+    mov [rax + 64], rdi
+    mov [rax + 72], rsi
+%assign reg 6
+%rep 10
+    movdqu [rax + 80 + (reg-6)*16], xmm%+reg
+%assign reg reg+1
+%endrep
+%endif
     xor eax, eax               ; 首次返回 0
     ret
 
 ; void longjmp(jmp_buf env, int val)   (rcx=env, rdx=val)
 global LONGJMP_NAME
 LONGJMP_NAME:
-    mov rax, rcx               ; rax = env
-    mov r10, rdx               ; r10 = val
+%ifdef MINGW64
+    mov rax, rcx
+%else
+    mov rax, rdi
+%endif
+%ifdef MINGW64
+    mov r10d, edx
+%else
+    mov r10d, esi
+%endif
     test r10, r10
     jnz .val_ok
     mov r10d, 1                ; longjmp(env, 0) 也必须返回非零
@@ -52,6 +79,15 @@ LONGJMP_NAME:
     mov r13, [rax + 24]
     mov r14, [rax + 32]
     mov r15, [rax + 40]
+%ifdef MINGW64
+    mov rdi, [rax + 64]
+    mov rsi, [rax + 72]
+%assign reg 6
+%rep 10
+    movdqu xmm%+reg, [rax + 80 + (reg-6)*16]
+%assign reg reg+1
+%endrep
+%endif
     mov rsp, [rax + 48]
     mov r11, [rax + 56]
     mov eax, r10d              ; setjmp 返回 int, 低 32 位即可

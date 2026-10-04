@@ -27,4 +27,17 @@ int term_register_cmd(const char* name, const char* line);
 int         term_cmd_count(void);
 const char* term_cmd_name(int i);
 
+// Linux 进程 TTY 桥: Linux ELF 的 stdout/stderr 输出到终端窗口, stdin 读终端输入
+void term_tty_out(const char* s, int n);
+int  term_tty_in(char* dst, int max);
+
+// shell 环境变量查询 (execve 构造 envp 用)
+const char* env_get(const char* name);
+
+// 启动期 shell 自检 (由内核在 VFS 初始化后调用; 结果在 g_selftest_log, 供串口打印)
+void term_shell_selftest(void);
+extern char g_selftest_log[];
+extern int  g_selftest_log_len;
+extern int  g_selftest_fail;
+
 #endif // TERMINAL_H

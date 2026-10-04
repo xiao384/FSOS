@@ -2,18 +2,20 @@
 # bundle_pt.py - 把 apps/pt 的模块化源码拼成内核可用的单文件
 #
 # 为什么需要"拼合":
-#   内核里的 MicroPython 关闭了外部 import (MICROPY_ENABLE_EXTERNAL_IMPORT=0),
-#   且 mp_entry.c 是用 mp_exec_str 执行一整段源码字符串, 所以内核侧只能是
-#   一个自包含文件。而在仓库里我们又希望能像正常 Python 包那样分模块维护
-#   (core/ host/ kernel/ pkg/), 于是用一个拼合步骤把二者统一:
+#   内核终端只执行一段内嵌源码 (gen_frozen_fsos.c 里的 bt_py_source, 由
+#   mp_entry.c 用 mp_exec_str/compile 一次性编译), 所以内核侧最好是一个
+#   自包含文件 —— 文件区是扁平命名空间, 不保证多文件包一定齐全。而在仓库里
+#   我们又希望能像正常 Python 包那样分模块维护 (core/ host/ kernel/ pkg/),
+#   于是用一个拼合步骤把二者统一:
 #
 #       core/ + pkg/ + kernel/  ---->  pyroot/bt.py  ---->  gen_frozen_fsos.c
 #
 # 拼合规则:
 #   1) 按 BUNDLE_ORDER 顺序拼接, 保证"被依赖者在前";
-#   2) 删掉所有跨模块 import (core./pkg./kernel./host.), 因为拼合后这些
+#   2) 删掉顶层的跨模块 import (core./pkg./kernel./host.), 因为拼合后这些
 #      名字已是同一文件的全局名; 这就是 core/ptos.py 里注释强调
-#      "只能导入名字, 不能导入模块后再取属性" 的原因;
+#      "只能导入名字, 不能导入模块后再取属性" 的原因 (函数体内的 import
+#      属于可选依赖探测, 必须保留, 见 INTERNAL_IMPORT 的说明);
 #   3) 末尾追加 run(), 作为内核入口 (main_kernel.py 自身不自动运行,
 #      方便测试脚本只导入符号)。
 #
@@ -57,9 +59,17 @@ BUNDLE_ORDER = [
     'kernel/main_kernel.py',
 ]
 
-# 跨模块 import: 拼合时必须剔除
+# 跨模块 import: 拼合时必须剔除。
+# 重要: 只能剔除"顶层(第 0 列) import" —— 正则里绝不能出现前导 \s*。
+#   带 \s* 时, 函数体内部的缩进 import 也会被一并删掉, 但它的调用点还留着,
+#   拼合后那个名字根本不存在, 调用点于是抛 NameError; 而函数内 import 通常
+#   写在 try/except ImportError 里 (用来探测可选依赖), NameError 不在捕获
+#   范围内, 会一路击穿到内核 MicroPython 的 nlr —— 表现为"输入某条命令后
+#   终端打印异常并退回桌面"。历史事故: core/commands.py 的 theme_cmd。
+#   顶层 import 是模块间依赖声明 (拼合后天然消失); 函数内 import 是运行时
+#   探测 (必须原样保留)。
 INTERNAL_IMPORT = re.compile(
-    r'^\s*(?:from\s+(?:core|pkg|kernel|host)\b|'
+    r'^(?:from\s+(?:core|pkg|kernel|host)\b|'
     r'from\s+\.|'
     r'import\s+(?:core|pkg|kernel|host)\b)'
 )
@@ -187,7 +197,10 @@ def bundle():
 # 内嵌 MP 是 1.22 + ROM_LEVEL_MINIMUM:
 #   - MICROPY_PY_FSTRINGS=0        -> f-string 一律 SyntaxError
 #   - MICROPY_PY_BUILTINS_STR_UNICODE=0 -> str 字面量里 '\uXXXX'(>=0x100) 词法非法
-# 这两类问题 CPython compile 检测不到, 过去曾导致内嵌 BT 每次运行都 SyntaxError,
+#   - MICROPY_PY_BUILTINS_STR_OP_MODULO=0 -> 字符串 % 格式化运行期 TypeError
+#     (mpconfigport.h 里刻意不启用: str_modulo_format 约 44KB, 会把内核撑爆;
+#      它不是语法错误, CPython 编译期发现不了, 只能在打包期静态拦截)
+# 这三类问题 CPython compile 检测不到, 过去曾导致内嵌 BT 每次运行都 SyntaxError,
 # 终端显示 "Loading terminal..." 后永远起不来。故打包时直接拦截。
 def check_mp_compat(text):
     import tokenize as _tk
@@ -202,6 +215,7 @@ def check_mp_compat(text):
     # 2) str 字面量内 \u/\U >=0x100: 用 CPython tokenize 拿真实字符串 token
     try:
         import io as _io
+        prev = None                             # 上一个"有效"token (跳过注释/换行)
         for t in _tk.generate_tokens(_io.StringIO(text).readline):
             if t.type == _tk.STRING:
                 s = t.string
@@ -215,6 +229,18 @@ def check_mp_compat(text):
                     hexs = m.group(1) or m.group(2)
                     if int(hexs, 16) >= 0x100:
                         bad.append('L%d unicode-escape: %r' % (t.start[0], s[:90]))
+            if t.type in (_tk.COMMENT, _tk.NL, _tk.NEWLINE, _tk.INDENT,
+                          _tk.DEDENT, _tk.ENCODING, _tk.ENDMARKER):
+                continue                        # 这些 token 不参与运算, 不算"上一个操作数"
+            # 3) % 字符串格式化 ('%s' % x) -> 换字符串拼接或 str()
+            #    保守判定: 只有当 '%' 运算符的左操作数是一个字符串字面量 token 时
+            #    才报错。因此 '100%' 里的 % (属于字面量内部)、n % 2、(a + b) % 2
+            #    这类取模都不会误报 (宁可漏检也不误杀 —— 误杀会让打包直接中止)。
+            #    已知漏检: ('a' + 'b') % x、(fmt) % x 等左操作数不是字面量的写法。
+            if (t.type == _tk.OP and t.string == '%'
+                    and prev is not None and prev.type == _tk.STRING):
+                bad.append('L%d %% 格式化: %r' % (t.start[0], prev.string[:60]))
+            prev = t
     except Exception as e:
         print('  [!] MP compat tokenize 阶段异常(继续): %r' % e)
     if bad:

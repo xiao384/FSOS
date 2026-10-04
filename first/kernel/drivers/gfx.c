@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "vga.h"       // COL_UI_BASE (modern_ui 扩展色索引 160)
 #include "kheap.h"
+#include "serial.h"
 #include "io.h"          // outb/inb (串口调试)
 // UEFI 无 int10h 时 0xB0000 (VGA/MMIO 窗口) 读回的字形不可靠, 改用内核内置字体
 // (boot/uefi/font8x8.h 的 g_font8x8[96][8], 按 ch-0x20 索引), BIOS/UEFI 路径一致。
@@ -18,17 +19,31 @@
 
 // GOP 信息结构 (UEFI loader 写入物理 0x6400, 与 VBE 互斥, 二选一).
 // 前置声明, 供 gfx_init 的 UEFI 原生路径使用.
+//
+// ⚠️ 本定义与 boot/uefi/efi.h 的同名结构体是"引导器 <-> 内核"ABI, 必须逐字段
+//    一致 (字段顺序/偏移/总大小): 引导器按那份写, 内核按这份读, 改动必须同步两处。
+// +32 的 reserved 对应物理 0x6420 —— BIOS loader.asm 把 e820 探测到的物理内存
+// 总量写在这里, kernel/core/kernel.c 会无条件读取; 内核侧只保留占位,
+// 既不读也不写那 8 字节。
 #define GOP_INFO_ADDR   0x6400UL
 #define GOP_INFO_MAGIC  0x4C584647UL    // 'GFXL'
 typedef struct {
-    uint32_t magic;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;      // 每行字节数
-    uint32_t bpp;
-    uint32_t format;     // GOP PixelFormat: 0=RGBX 1=BGRX
-    uint64_t fb_addr;
+    uint32_t magic;      // +0
+    uint32_t width;      // +4
+    uint32_t height;     // +8
+    uint32_t pitch;      // +12  每行字节数
+    uint32_t bpp;        // +16
+    uint32_t format;     // +20  GOP PixelFormat: 0=RGBX 1=BGRX
+    uint64_t fb_addr;    // +24
+    uint64_t reserved;   // +32  物理 0x6420: BIOS e820 内存总量 (内核不得写入!)
+    uint64_t acpi_rsdp;  // +40  物理 0x6428: ACPI RSDP 副本地址
 } gop_info_t;
+
+// 锁定布局: 防止 acpi_rsdp 再次滑回 +32, 覆盖 BIOS 写入的 e820 总量 (0x6420)
+_Static_assert(offsetof(gop_info_t, fb_addr)   == 24, "gop_info_t.fb_addr ABI @0x6418");
+_Static_assert(offsetof(gop_info_t, reserved)  == 32, "gop_info_t.reserved must cover the e820 total @0x6420");
+_Static_assert(offsetof(gop_info_t, acpi_rsdp) == 40, "gop_info_t.acpi_rsdp ABI @0x6428");
+_Static_assert(sizeof(gop_info_t)              == 48, "gop_info_t must match boot/uefi/efi.h");
 
 
 
@@ -97,13 +112,21 @@ const uint32_t gfx_palette_ext[GFX_COLORS_EXT] = {
     0x17253A, /* FIELD_FOCUS */
     0x8AB4F8, /* legacy soft accent */
     0x334155, /* neutral */
-    0x1E293B  /* neutral 2 */
+    0x1E293B, /* neutral 2 */
+    0x071525  /* symbols on status colors */
 };
-// 取调色板真彩色: 索引 <32 查基础表, 160..165 查扩展表, 其余返回 0
+static uint32_t g_ui_colors[GFX_COLORS_EXT];
+static int g_ui_color_count;
+void gfx_set_ui_palette(const uint32_t* colors, int count) {
+    if(!colors || count<0 || count>GFX_COLORS_EXT)return;
+    for(int i=0;i<count;i++)g_ui_colors[i]=colors[i]&0xffffffu;
+    g_ui_color_count=count;
+}
+// UI indices resolve through the active theme without a driver-to-GUI dependency.
 static inline uint32_t palette_color(uint8_t idx) {
     if (idx < GFX_COLORS) return gfx_palette[idx];
     if (idx >= COL_UI_BASE && idx < COL_UI_BASE + GFX_COLORS_EXT)
-        return gfx_palette_ext[idx - COL_UI_BASE];
+        return idx-COL_UI_BASE<g_ui_color_count ? g_ui_colors[idx-COL_UI_BASE] : gfx_palette_ext[idx-COL_UI_BASE];
     return 0;
 }
 
@@ -112,14 +135,15 @@ static int      g_w = 0, g_h = 0, g_pitch = 0, g_bpp = 0, g_bpp_bytes = 0;
 static uint8_t  g_rshift = 16, g_gshift = 8, g_bshift = 0, g_rsize = 8;
 static uint8_t* g_back = 0;        // 后台缓冲 (内核堆)
 static void*    g_front = 0;       // 前台物理帧缓冲
-static int      g_font_scale = 1;  // 字体缩放 (LFB=2 提升清晰度, mode13h=1)
+static int      g_font_scale = 1;  // 字体缩放 (VBE LFB 按屏高 2/3/4; mode13h 与 GOP 原生=1)
 
-// 实际后台缓冲几何 (UEFI 原生路径下 != 逻辑分辨率):
-// 逻辑分辨率恒为 320x200 (apps 用 gfx_width/height 不变), 实际缓冲按 GOP 原生尺寸,
-// 由 g_scale 把逻辑坐标放大渲染进去 -> 原生分辨率 + 抗锯齿字体, apps 零改动.
+// 实际后台缓冲几何: 当前所有显示路径下都等于逻辑分辨率 (g_scale==1 且 g_off_*==0)。
+// 历史上这里曾计划让 UEFI 原生路径用 g_scale>1 把 320x200 逻辑画布放大到 GOP 原生
+// 尺寸 (配套抗锯齿字形), 该方案并未启用: 现在 GOP 路径直接把物理分辨率当作逻辑
+// 分辨率 (逻辑坐标 == 物理坐标), 因此 g_buf_* 与 g_w/g_h/g_pitch 始终一致。
 static int g_buf_w = 0, g_buf_h = 0, g_buf_pitch = 0;
-static int g_scale = 1;            // 逻辑像素 -> 原生像素倍数 (UEFI 原生路径 >1)
-static int g_off_x = 0, g_off_y = 0; // 逻辑坐标系在原生缓冲中的居中偏移
+static int g_scale = 1;            // 逻辑像素 -> 原生像素倍数 (所有路径恒为 1)
+static int g_off_x = 0, g_off_y = 0; // 逻辑坐标系在原生缓冲中的居中偏移 (恒为 0)
 static int g_native = 0;           // 1 = UEFI GOP 原生 32bpp 路径 (present 不再镜像放大)
 
 // ---- 脏区局部重绘: 绘制裁剪框 ----
@@ -144,6 +168,9 @@ void gfx_set_clip(int x0, int y0, int x1, int y1) {
     g_nclip_y1 = (y1 + 1) * sc - 1 + g_off_y;
 }
 void gfx_reset_clip(void) { g_clip_on = 0; }
+void gfx_get_clip(int* active,int* x0,int* y0,int* x1,int* y1){
+    *active=g_clip_on;*x0=g_clip_x0;*y0=g_clip_y0;*x1=g_clip_x1;*y1=g_clip_y1;
+}
 
 // 查询当前裁剪框是否与给定逻辑矩形相交 (无裁剪时恒真)。
 // 供 wm.c 在局部重绘时跳过完全位于脏区域之外的整幅绘制, 大幅降低无效迭代。
@@ -269,11 +296,25 @@ static void mode13_init(void) {
     }
 }
 
+// 分配后台缓冲 (可安全地重复调用)
 static void gfx_setup_backbuffer(void) {
-    g_back = (uint8_t*)kmalloc((size_t)g_buf_h * g_buf_pitch);
+    size_t need = (size_t)g_buf_h * g_buf_pitch;
+    // 二次调用 (如切换显示路径/分辨率) 时先释放旧缓冲: 既避免泄漏, 也避免
+    // g_back 指向已失效的内存。旧的缓冲一旦释放, g_back 必须立刻置 0,
+    // 这样分配失败时调用方靠 g_back==NULL 就能识别出来。
+    if (g_back) { kfree(g_back); g_back = 0; }
+    if (need == 0) return;               // 几何非法, 调用方检测 g_back==NULL
+    g_back = (uint8_t*)kmalloc(need);
     if (!g_back) return;                 // 分配失败, 调用方检测 g_back==NULL
-    for (size_t i = 0; i < (size_t)g_buf_h * g_buf_pitch; i++) g_back[i] = 0;
+    for (size_t i = 0; i < need; i++) g_back[i] = 0;
 }
+
+// 后台缓冲是全部绘制路径的前提 (put_px / put_px_real / alpha_blend_native /
+// gfx_clear_rgb 等都直接解引用 g_back)。连 mode13h (320x200 仅 64KB) 都分配
+// 失败时已无任何可用显示路径: 与其让内核在首次绘制时解引用 NULL 触发页故障
+// (现场极难定位), 不如打印明确信息后停机。
+// 定义放在串口输出原语之后 (此处仅前置声明)。
+static void gfx_fatal_no_backbuffer(void);
 
 void gfx_init_mode13(void) {
     g_lfb = 0; g_native = 0; g_scale = 1; g_off_x = 0; g_off_y = 0;
@@ -281,9 +322,14 @@ void gfx_init_mode13(void) {
     g_buf_w = 320; g_buf_h = 200; g_buf_pitch = 320;
     g_bpp = 8; g_bpp_bytes = 1;
     g_rshift = 0; g_gshift = 0; g_bshift = 0; g_rsize = 8;
+    g_font_scale = 1;                    // 320x200 不做字体放大 (与 compute_font_scale 一致);
+                                         // 也清掉 VBE/GOP 尝试失败时留下的缩放值, 否则
+                                         // 回退到 mode13h 后 vga 文本会被放大 2~4 倍
     mode13_init();                       // 编程 VGA + DAC 调色板 (6-bit)
     g_front = (void*)0xA0000UL;
     gfx_setup_backbuffer();
+    // 无后台缓冲时绝不能继续: 任何绘制都会解引用 NULL -> 内核页故障
+    if (!g_back) gfx_fatal_no_backbuffer();
 }
 
 // ---- VBE 线性帧缓冲信息块 (loader.asm 实模式写入物理 0x6400) ----
@@ -297,6 +343,10 @@ typedef struct {
     uint32_t format;      // 0=RGBX (R在高字节), 1=BGRX (B在高字节)
     uint64_t fb_addr;     // LFB 物理地址
 } vbe_info_t;
+
+// 本块必须正好占满 0x6400-0x641F: loader.asm 的 VBE 信息块写 32 字节, 紧随其后的
+// 0x6420 是 e820 物理内存总量 (kernel/core/kernel.c 无条件读取), 不能再被侵占。
+_Static_assert(sizeof(vbe_info_t) == 32, "vbe_info_t must stop at 0x6420 (e820 total)");
 
 // 串口调试输出 (前置声明, 定义在下方)
 void gfx_ser_str(const char* s);
@@ -343,8 +393,7 @@ static int gfx_init_lfb(const vbe_info_t* vi) {
 
 // 串口调试输出 (COM1)
 void gfx_ser_putc(char c) {
-    while ((inb(0x3FD) & 0x20) == 0) {}
-    outb(0x3F8, (uint8_t)c);
+    serial_debug_putc(c);
 }
 void gfx_ser_str(const char* s) { while (*s) gfx_ser_putc(*s++); }
 static void gfx_ser_hex(uint32_t v) {
@@ -352,7 +401,44 @@ static void gfx_ser_hex(uint32_t v) {
     for (int i = 28; i >= 0; i -= 4) gfx_ser_putc("0123456789ABCDEF"[(v >> i) & 0xF]);
 }
 
+// 无任何可用显示路径时的最后兜底 (见上方前置声明): 串口留证后停机。
+static void gfx_fatal_no_backbuffer(void) {
+    gfx_ser_str("[gfx] FATAL: backbuffer allocation failed (kmalloc returned NULL)\r\n");
+    gfx_ser_str("[gfx] no usable display path; halting instead of faulting on NULL g_back\r\n");
+    for (;;) { __asm__ volatile("cli; hlt"); }
+}
+
+static gfx_mode_t g_mode_table[GFX_MODE_MAX];
+static int g_mode_count = 0;
+
+static void gfx_mode_table_init(void) {
+    g_mode_count = 0;
+    uint16_t* count_ptr = (uint16_t*)(uintptr_t)GFX_MODE_COUNT_ADDR;
+    int cnt = (int)*count_ptr;
+    if (cnt > GFX_MODE_MAX) return;
+    if (cnt == 0) return;
+    gfx_mode_t* src = (gfx_mode_t*)(uintptr_t)GFX_MODE_TABLE_ADDR;
+    for (int i = 0; i < cnt; i++) {
+        gfx_mode_t m=src[i];
+        if(m.width<640 || m.height<480 || m.width>4096 || m.height>2160 || m.bpp!=32) continue;
+        int duplicate=0;
+        for(int j=0;j<g_mode_count;j++)
+            if(g_mode_table[j].width==m.width && g_mode_table[j].height==m.height) duplicate=1;
+        if(!duplicate) g_mode_table[g_mode_count++]=m;
+    }
+    // Stable ascending dimensions keep Settings navigation predictable after reboot.
+    for(int i=1;i<g_mode_count;i++) {
+        gfx_mode_t m=g_mode_table[i]; int j=i;
+        while(j>0 && (g_mode_table[j-1].width>m.width ||
+              (g_mode_table[j-1].width==m.width && g_mode_table[j-1].height>m.height))) {
+            g_mode_table[j]=g_mode_table[j-1];j--;
+        }
+        g_mode_table[j]=m;
+    }
+}
+
 void gfx_init(void) {
+    g_mode_count = 0;
     // 探测 VBE LFB 信息 (loader.asm vbe_setup 写入 0x6400, magic 'VBE2')。
     // 严格校验 magic + 几何, 避免未初始化垃圾值误入 LFB 路径。
     const vbe_info_t* vi = (const vbe_info_t*)(uintptr_t)VBE_INFO;
@@ -375,6 +461,7 @@ void gfx_init(void) {
             gfx_ser_str(" back="); gfx_ser_hex((uint32_t)(uintptr_t)g_back);
             gfx_ser_str(" front="); gfx_ser_hex((uint32_t)(uintptr_t)g_front);
             gfx_ser_str("\r\n");
+            gfx_mode_table_init();
             return;
         }
         gfx_ser_str("[gfx] LFB init failed, trying next path\r\n");
@@ -392,11 +479,12 @@ void gfx_init(void) {
                receive physical pixels so a 1920x1080 desktop is really 1920x1080. */
             int logical_w = (int)gi->width;
             int logical_h = (int)gi->height;
-            int ui_font_scale = (logical_w >= 1600 && logical_h >= 900) ? 2 :
-                                ((logical_w >= 1000 && logical_h >= 600) ? 1 : 1);
+            // 不再计算/打印 ui_font_scale: 该值从未被应用 (下面 g_font_scale 恒为 1),
+            // 旧的 "font_scale=0x2" 日志是假的。GOP 原生路径下逻辑坐标 == 物理坐标,
+            // 文本放大由 theme/CJK 层按最近邻块拷贝完成。
             gfx_ser_str("[gfx] activating GOP native path ");
             gfx_ser_hex((uint32_t)logical_w); gfx_ser_putc('x'); gfx_ser_hex((uint32_t)logical_h);
-            gfx_ser_str(" font_scale="); gfx_ser_hex((uint32_t)ui_font_scale); gfx_ser_str("\r\n");
+            gfx_ser_str("\r\n");
             g_native = 1;
             g_lfb = 1;
             g_w = logical_w; g_h = logical_h;
@@ -408,11 +496,19 @@ void gfx_init(void) {
             if (gi->format == 0) { g_rshift = 0;  g_gshift = 8; g_bshift = 16; }  // RGBX
             else                 { g_rshift = 16; g_gshift = 8; g_bshift = 0;  }  // BGRX
             g_front = (void*)(uintptr_t)gi->fb_addr;
-            g_scale = 1;
-            g_font_scale = 1;
+            g_scale = 1;        // 逻辑坐标 == 物理坐标 (g_scale>1 的 AA 路径当前未启用)
+            g_font_scale = 1;   // 1 = 文本不做额外放大 (theme/CJK 层自行按最近邻放大)
             g_off_x = 0;
             g_off_y = 0;
             gfx_setup_backbuffer();
+            if (!g_back) {
+                // 大屏后台缓冲很大 (2560x1600x4 ≈ 16MB), kmalloc 完全可能失败。
+                // 绝不能带着 g_back==NULL 继续: 首次绘制即 NULL 解引用 -> 内核 #PF。
+                gfx_ser_str("[gfx] GOP backbuffer alloc failed, falling back to mode13h\r\n");
+                gfx_init_mode13();   // 内部再失败会打印 FATAL 并停机
+                return;
+            }
+            // GOP does not publish the BIOS VBE table at 0x6500.
             return;
         }
     }
@@ -421,6 +517,26 @@ void gfx_init(void) {
     // 回退 mode13h 320x200x256 (QEMU/VMware 均安全)
     gfx_init_mode13();
 }
+
+int gfx_mode_count(void) { return g_mode_count; }
+
+int gfx_mode_get(int idx, gfx_mode_t* out) {
+    if (idx < 0 || idx >= g_mode_count || !out) return -1;
+    *out = g_mode_table[idx];
+    return 0;
+}
+
+int gfx_mode_current(void) {
+    for (int i = 0; i < g_mode_count; i++) {
+        if ((int)g_mode_table[i].width == g_w &&
+            (int)g_mode_table[i].height == g_h &&
+            (int)g_mode_table[i].bpp == g_bpp)
+            return i;
+    }
+    return -1;
+}
+
+int gfx_mode_runtime_switchable(void) { return 0; }
 
 int gfx_width(void)  { return g_w; }
 int gfx_height(void) { return g_h; }
@@ -495,6 +611,16 @@ static void gfx_glyph_plain(int x, int y, uint8_t ch,
 
 // 抗锯齿字形: 把 8x8 位图按 g_scale 放大, 用定点双线性覆盖混合 fg/bg -> 平滑边缘.
 // 直接写"原生"像素 (put_px_real), 绕过 put_px 的逻辑->原生块放大, 以获得子像素精度.
+//
+// ⚠️ 当前不可达 (仅为将来启用原生放大而保留): g_scale 在全部初始化路径上都被置为 1
+//    (mode13h / VBE LFB / UEFI GOP 原生), 且全文件再无其它赋值点, 因此本函数只可能
+//    被 gfx_draw_char_aa / gfx_text_rgb 在 g_scale>1 时调用 —— 而那个分支永不成立。
+//    同一族的现状:
+//      - gfx_glyph_aa / gfx_draw_char_aa 的 AA 分支: 完全不可达;
+//      - gfx_draw_char_over / gfx_draw_cjk_aa / gfx_draw_cjk_aa_over: 可被调用, 但在
+//        g_scale==1 时退化为无抗锯齿的直写 (覆盖度恒为 0 或满值), 不是真正的 AA 放大。
+//    也就是说: 屏幕上看到的文字并没有走抗锯齿路径, theme/CJK 层的"放大"是最近邻
+//    块拷贝。不要为了点亮它而擅自调大 g_scale —— 那会改变整个桌面坐标系的含义。
 static void gfx_glyph_aa(int x, int y, uint8_t ch,
                          uint8_t fr, uint8_t fg, uint8_t fb,
                          uint8_t br, uint8_t bg, uint8_t bb) {
@@ -1197,7 +1323,7 @@ void gfx_fill_round_rgb_aa(int x0, int y0, int x1, int y1, int rad,
         }
     for (int y = 0; y < cr; y++)
         for (int x = 0; x < cr; x++) {
-            int dx = x, dy = cr - y;
+            int dx = cr - x, dy = cr - y;
             int d2 = dx * dx + dy * dy;
             if (d2 <= r2) gfx_pixel_rgb(x1 - x, y0 + y, r, g, b);
             else if (d2 <= r2o) {
@@ -1207,7 +1333,7 @@ void gfx_fill_round_rgb_aa(int x0, int y0, int x1, int y1, int rad,
         }
     for (int y = 0; y < cr; y++)
         for (int x = 0; x < cr; x++) {
-            int dx = cr - x, dy = y;
+            int dx = cr - x, dy = cr - y;
             int d2 = dx * dx + dy * dy;
             if (d2 <= r2) gfx_pixel_rgb(x0 + x, y1 - y, r, g, b);
             else if (d2 <= r2o) {
@@ -1217,7 +1343,7 @@ void gfx_fill_round_rgb_aa(int x0, int y0, int x1, int y1, int rad,
         }
     for (int y = 0; y < cr; y++)
         for (int x = 0; x < cr; x++) {
-            int dx = x, dy = y;
+            int dx = cr - x, dy = cr - y;
             int d2 = dx * dx + dy * dy;
             if (d2 <= r2) gfx_pixel_rgb(x1 - x, y1 - y, r, g, b);
             else if (d2 <= r2o) {
@@ -1259,7 +1385,7 @@ void gfx_round_rect_rgb_aa(int x0, int y0, int x1, int y1, int rad,
         }
     for (int y = 0; y <= cr; y++)
         for (int x = 0; x <= cr; x++) {
-            int dx = x, dy = cr - y;
+            int dx = cr - x, dy = cr - y;
             int d2 = dx * dx + dy * dy;
             if (d2 >= r2i && d2 <= r2) gfx_pixel_rgb(x1 - x, y0 + y, r, g, b);
             else if (d2 > r2 && d2 <= r2o) {
@@ -1269,7 +1395,7 @@ void gfx_round_rect_rgb_aa(int x0, int y0, int x1, int y1, int rad,
         }
     for (int y = 0; y <= cr; y++)
         for (int x = 0; x <= cr; x++) {
-            int dx = cr - x, dy = y;
+            int dx = cr - x, dy = cr - y;
             int d2 = dx * dx + dy * dy;
             if (d2 >= r2i && d2 <= r2) gfx_pixel_rgb(x0 + x, y1 - y, r, g, b);
             else if (d2 > r2 && d2 <= r2o) {
@@ -1279,7 +1405,7 @@ void gfx_round_rect_rgb_aa(int x0, int y0, int x1, int y1, int rad,
         }
     for (int y = 0; y <= cr; y++)
         for (int x = 0; x <= cr; x++) {
-            int dx = x, dy = y;
+            int dx = cr - x, dy = cr - y;
             int d2 = dx * dx + dy * dy;
             if (d2 >= r2i && d2 <= r2) gfx_pixel_rgb(x1 - x, y1 - y, r, g, b);
             else if (d2 > r2 && d2 <= r2o) {

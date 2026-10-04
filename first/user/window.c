@@ -5,6 +5,7 @@
 #include "theme_api.h"
 #include "vga.h"
 #include "safe_callback.h"   // T3.3: 应用回调异常隔离
+#include "shell.h"           // desktop_topbar_h() for maximize/constrain
 
 static int g_maxz=1,g_focus=0,g_drag=-1,g_dox=0,g_doy=0;
 int wm_get_focus(void){return g_focus;} void wm_set_focus(int i){g_focus=i;}
@@ -24,123 +25,106 @@ static wm_anim_t g_wma[NAPP];
 static void fill_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_fill_round_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_fill_round_idx(x0,y0,x1,y1,r,c);}
 static void rect_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_round_rect_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_round_rect_idx(x0,y0,x1,y1,r,c);}
 static void txt(int x,int y,const char*s,uint8_t f,uint8_t b){cjk_ui_text(x,y,s,f,b);}
-static int btn_size(void){return SCREEN_H>=900?14:(SCREEN_H>=700?13:11);}
-
-// 整数平方根 (无 libc, 用于标题栏圆角裁切)
-static int igrad_sqrt(int v){ if(v<=0)return 0; int r=0; for(int b=1<<15;b;b>>=1){int t=r+b; if(t*t<=v)r=t;} return r; }
-
-int wm_win_btn_x(app_t*a,int btn){return a->x+22+btn*26;}
-
-// 标题栏按钮: 交通灯圆点 + 顶部高光 + 暗描边 + 清晰字形
-static void draw_win_btn(int bx,int by0,int by1,int bs,uint8_t col){
-    fill_round(bx,by0,bx+bs,by1,bs/2,col);
-    if(gfx_is_lfb()){
-        uint8_t r,g,b; gfx_idx_rgb(col,&r,&g,&b);
-        // 暗描边
-        uint8_t dr=(uint8_t)(r*60/100),dg=(uint8_t)(g*60/100),db=(uint8_t)(b*60/100);
-        gfx_round_rect_rgb_aa(bx,by0,bx+bs,by1,bs/2,dr,dg,db);
-        // 顶部高光
-        uint8_t hr=(uint8_t)(r+(255-r)*45/100),hg=(uint8_t)(g+(255-g)*45/100),hb=(uint8_t)(b+(255-b)*45/100);
-        gfx_fill_rgb(bx+3,by0+2,bx+bs-3,by0+bs/3,hr,hg,hb);
-    }
-    int cx=bx+bs/2, cy=by0+(by1-by0)/2;
-    int d=bs*28/100;
-    // 深色字形 (32,36,44)
-    if(cy-d<by0+2){ d=cy-by0-2; }
-    if(cy+d>by1-2){ d=by1-2-cy; }
-    gfx_line_aa(cx-d,cy-d,cx+d,cy+d,32,36,44);
-    gfx_line_aa(cx+d,cy-d,cx-d,cy+d,32,36,44);
+static int win_btn_offset(int btn){
+    int rad=theme_get_metric(METRIC_WIN_CONTROL_RADIUS);
+    int sp=theme_get_metric(METRIC_WIN_CONTROL_SPACING);
+    int ml=theme_get_metric(METRIC_WIN_CONTROL_MARGIN_LEFT);
+    return ml+btn*(2*rad+sp);
 }
-
-// 标题栏按钮: 最小化 (横线) / 最大化 (方框)
-static void draw_win_btn_sym(int bx,int by0,int by1,int bs,uint8_t col,int kind){
-    fill_round(bx,by0,bx+bs,by1,bs/2,col);
-    if(gfx_is_lfb()){
-        uint8_t r,g,b; gfx_idx_rgb(col,&r,&g,&b);
-        uint8_t dr=(uint8_t)(r*60/100),dg=(uint8_t)(g*60/100),db=(uint8_t)(b*60/100);
-        gfx_round_rect_rgb_aa(bx,by0,bx+bs,by1,bs/2,dr,dg,db);
-        uint8_t hr=(uint8_t)(r+(255-r)*45/100),hg=(uint8_t)(g+(255-g)*45/100),hb=(uint8_t)(b+(255-b)*45/100);
-        gfx_fill_rgb(bx+3,by0+2,bx+bs-3,by0+bs/3,hr,hg,hb);
-    }
-    if(kind==1){ // 最小化: 底部横线
-        gfx_line_aa(bx+4,by1-4,bx+bs-4,by1-4,32,36,44);
-        gfx_line_aa(bx+4,by1-3,bx+bs-4,by1-3,32,36,44);
-    } else {     // 最大化: 小圆角方框
-        gfx_round_rect_rgb_aa(bx+4,by0+4,bx+bs-4,by1-4,3,32,36,44);
-    }
+int wm_win_btn_x(app_t*a,int btn){return a->x+win_btn_offset(btn);}
+static void control_box(int l,int t,int r,int b,uint8_t ink){
+    gfx_fill_idx(l,t,r,t,ink);gfx_fill_idx(l,b,r,b,ink);
+    gfx_fill_idx(l,t,l,b,ink);gfx_fill_idx(r,t,r,b,ink);
 }
-
-void wm_draw_window(app_t*a,int focused){
-    int x,y,w,h,th=WM_TITLE_H;
-    wm_window_anim_get_geom(a,&x,&y,&w,&h);
-    uint8_t panel=theme_get_color_idx(COLOR_BG_PANEL);
-    uint8_t title=theme_get_color_idx(COLOR_BG_TITLE);
-    uint8_t border=theme_get_color_idx(focused?COLOR_BORDER_FOCUS:COLOR_BORDER);
-    uint8_t fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT);
-
-    // 1) 柔和投影 (聚焦全偏移, 失焦减半 — T3.6 背景窗口弱化)
-    if(!a->maximized){
-        uint8_t sh=theme_get_color_idx(COLOR_SHADOW);
-        int sox=focused?6:3, soy=focused?9:4;
-        fill_round(x+sox,y+soy,x+w+sox,y+h+soy,theme_get_radius(RADIUS_WINDOW_T),sh);
-    }
-
-    // 2) 窗口主体 (圆角)
-    int wr=a->maximized?0:theme_get_radius(RADIUS_WINDOW_T);
-    fill_round(x,y,x+w-1,y+h-1,wr,panel);
-
-    // 3) 标题栏渐变 (按圆角裁切顶部两角)
-    uint8_t tr,tg,tb; gfx_idx_rgb(title,&tr,&tg,&tb);
-    uint8_t lr,lg,lb,br,bg2,bb;
-    if(focused){
-        lr=(uint8_t)(tr+(255-tr)*40/100); lg=(uint8_t)(tg+(255-tg)*40/100); lb=(uint8_t)(tb+(255-tb)*40/100);
-        br=tr; bg2=tg; bb=tb;
-    } else {
-        uint8_t pr,pg,pb; gfx_idx_rgb(panel,&pr,&pg,&pb);
-        lr=(uint8_t)(tr+(pr-tr)*45/100); lg=(uint8_t)(tg+(pg-tg)*45/100); lb=(uint8_t)(tb+(pb-tb)*45/100);
-        br=(uint8_t)(tr+(pr-tr)*70/100); bg2=(uint8_t)(tg+(pg-tg)*70/100); bb=(uint8_t)(tb+(pb-tb)*70/100);
-        lr=(uint8_t)(lr*85/100); lg=(uint8_t)(lg*85/100); lb=(uint8_t)(lb*85/100);
-        br=(uint8_t)(br*85/100); bg2=(uint8_t)(bg2*85/100); bb=(uint8_t)(bb*85/100);
-    }
-    int rr=wr;
-    for(int yy=y; yy<=y+th; yy++){
-        int xl=x, xr=x+w-1;
-        if(rr>0 && yy<y+rr){
-            int dd=rr-(yy-y);
-            int lim=rr*rr-dd*dd;
-            int dx=lim>0?igrad_sqrt(lim):0;
-            int cut=rr-dx;
-            xl=x+cut; xr=x+w-1-cut;
+static void draw_control_symbol(int button,int cx,int cy,int radius,int maximized,uint8_t bg){
+    uint8_t ink=theme_get_color_idx(COLOR_ON_STATUS);
+    int q=radius-3;
+    if(q<2)q=2;
+    if(button==0){
+        for(int d=-q;d<=q;d++){
+            gfx_pixel_idx(cx+d,cy+d,ink);
+            gfx_pixel_idx(cx+d,cy-d,ink);
         }
-        if(xr<xl) continue;
-        int t=(yy-y)*256/((th>0)?th:1);
-        uint8_t R=(uint8_t)(lr+((int)br-lr)*t/256);
-        uint8_t G=(uint8_t)(lg+((int)bg2-lg)*t/256);
-        uint8_t B=(uint8_t)(lb+((int)bb-lb)*t/256);
-        gfx_fill_rgb(xl,yy,xr,yy,R,G,B);
+    }else if(button==1){
+        gfx_fill_idx(cx-q,cy,cx+q,cy,ink);
+    }else if(maximized){
+        control_box(cx-q+2,cy-q,cx+q,cy+q-2,ink);
+        gfx_fill_idx(cx-q,cy-q+2,cx+q-2,cy+q,bg);
+        control_box(cx-q,cy-q+2,cx+q-2,cy+q,ink);
+    }else{
+        control_box(cx-q,cy-q,cx+q,cy+q,ink);
     }
-
-    // 4) 边框 (聚焦=强调蓝, 失焦=灰)
-    if(!a->maximized) rect_round(x,y,x+w-1,y+h-1,theme_get_radius(RADIUS_WINDOW_T),border);
-    else rect_round(x,y,x+w-1,y+h-1,0,border);
-
-    // 5) 标题栏按钮
-    int bs=btn_size();
-    uint8_t danger=theme_get_color_idx(COLOR_DANGER),warn=theme_get_color_idx(COLOR_WARNING),ok=theme_get_color_idx(COLOR_SUCCESS);
-    int bx[3]={x+22,x+48,x+74};
-    int by0=y+(th-bs)/2, by1=y+(th+bs)/2;
-    draw_win_btn(bx[0],by0,by1,bs,danger);          // 关闭 ×
-    draw_win_btn_sym(bx[1],by0,by1,bs,warn,1);      // 最小化 —
-    draw_win_btn_sym(bx[2],by0,by1,bs,ok,2);        // 最大化 ▢
-
-    // 6) 标题文字 (居中, 聚焦亮/失焦柔)
-    int tw=cjk_ui_text_w(a->name),tx=x+(w-tw)/2;
-    if(tx<x+94){ tx=x+94; }
-    if(tx>w+x-24){ tx=x+94; }
-    txt(tx,y+(th-24)/2,a->name,focused?fg:soft,title);
-
-    // 7) 客户区 (保持原 inset API; 经 safe_callback 隔离异常)
-    if(a->draw && w>12 && h>th+12) safe_callback_draw(a,x+10,y+th+8,w-20,h-th-16);
+}
+void wm_focus_top(void){
+    int best=-1,z=-1;
+    for(int i=0;i<NAPP;i++)if(g_app[i].open&&!g_app[i].minimized&&g_app[i].z>z){best=i;z=g_app[i].z;}
+    wm_set_focus(best);
+}
+void wm_constrain(app_t*a){
+    if (a->snap_region != SNAP_NONE) return;  // Phase 4: Snap 几何已合法
+    int topbar_h=desktop_topbar_h();
+    int avail_h=WM_TASKBAR_Y-topbar_h;
+    int minw=VGA_W<240?VGA_W:240, minh=avail_h<160?avail_h:160;
+    if(a->w<minw)a->w=minw;if(a->h<minh)a->h=minh;
+    if(a->w>VGA_W)a->w=VGA_W;if(a->h>avail_h)a->h=avail_h;
+    if(a->x<0)a->x=0;if(a->y<topbar_h)a->y=topbar_h;
+    if(a->x+a->w>VGA_W)a->x=VGA_W-a->w;
+    if(a->y+a->h>WM_TASKBAR_Y)a->y=WM_TASKBAR_Y-a->h;
+}
+void wm_resize(app_t*a,int edges,int x,int y){
+    if(a->maximized)return;
+    int r=a->x+a->w,b=a->y+a->h, minw=VGA_W<240?VGA_W:240,minh=WM_TASKBAR_Y<160?WM_TASKBAR_Y:160;
+    if(x<0)x=0;if(x>VGA_W)x=VGA_W;if(y<0)y=0;if(y>WM_TASKBAR_Y)y=WM_TASKBAR_Y;
+    if(edges&HT_RESIZE_LEFT){if(x>r-minw)x=r-minw;a->x=x;a->w=r-x;}
+    if(edges&HT_RESIZE_RIGHT){a->w=x-a->x;if(a->w<minw)a->w=minw;}
+    if(edges&HT_RESIZE_TOP){if(y>b-minh)y=b-minh;a->y=y;a->h=b-y;}
+    if(edges&HT_RESIZE_BOTTOM){a->h=y-a->y;if(a->h<minh)a->h=minh;}
+    wm_constrain(a);
+}
+void wm_toggle_maximize(app_t*a){
+    int topbar_h=desktop_topbar_h();
+    if(a->maximized){a->x=a->ox;a->y=a->oy;a->w=a->ow;a->h=a->oh;a->maximized=0;}
+    else{a->ox=a->x;a->oy=a->y;a->ow=a->w;a->oh=a->h;a->x=0;a->y=topbar_h;a->w=VGA_W;a->h=WM_TASKBAR_Y-topbar_h;a->maximized=1;}
+    wm_constrain(a);
+}
+void wm_draw_window(app_t*a,int focused){
+    int x,y,w,h;wm_window_anim_get_geom(a,&x,&y,&w,&h);
+    int th=WM_TITLE_H,r=a->maximized?0:theme_get_radius(RADIUS_WINDOW_T);
+    uint8_t panel=theme_get_color_idx(COLOR_BG_PANEL),title=theme_get_color_idx(COLOR_BG_TITLE);
+    uint8_t fg=theme_get_color_idx(focused?COLOR_FG:COLOR_FG_SOFT);
+    if(!a->maximized)fill_round(x+3,y+5,x+w+3,y+h+5,r,theme_get_color_idx(COLOR_SHADOW));
+    fill_round(x,y,x+w-1,y+h-1,r,title);
+    gfx_fill_idx(x+1,y+th,x+w-2,y+h-r-1,panel);
+    fill_round(x+1,y+th,x+w-2,y+h-2,r,panel);
+    {uint8_t tr,tg,tb;gfx_idx_rgb(title,&tr,&tg,&tb);
+     if(gfx_is_lfb())gfx_fill_round_rgb_alpha(x,y,x+w-1,y+th-1,a->maximized?0:r,tr,tg,tb,theme_get_surface_alpha());
+     else fill_round(x,y,x+w-1,y+th-1,a->maximized?0:r,title);}
+    rect_round(x,y,x+w-1,y+h-1,r,theme_get_color_idx(focused?COLOR_BORDER_FOCUS:COLOR_BORDER));
+    int rad=theme_get_metric(METRIC_WIN_CONTROL_RADIUS);
+    int sp=theme_get_metric(METRIC_WIN_CONTROL_SPACING);
+    int ml=theme_get_metric(METRIC_WIN_CONTROL_MARGIN_LEFT);
+    int cy=y+th/2;
+    static const color_token_t ctrl_col[3]={COLOR_DANGER,COLOR_WARNING,COLOR_SUCCESS};
+    static const uint8_t ctrl_idx[3]={COL_LRED,COL_YELLOW,COL_LGREEN};
+    for(int i=0;i<3;i++){
+        int bx=x+win_btn_offset(i),cx=bx+rad;
+        uint8_t bg=gfx_is_lfb()?theme_get_color_idx(ctrl_col[i]):ctrl_idx[i];
+        uint8_t cr,cg,cb;gfx_idx_rgb(bg,&cr,&cg,&cb);
+        if(gfx_is_lfb())gfx_fill_round_rgb_aa(cx-rad,cy-rad,cx+rad,cy+rad,rad,cr,cg,cb);
+        else gfx_fill_round_idx(cx-rad,cy-rad,cx+rad,cy+rad,rad,ctrl_idx[i]);
+        // Symbols stay visible without hovering, including on inactive windows.
+        draw_control_symbol(i,cx,cy,rad,a->maximized,bg);
+    }
+    int ctrl_end=ml+3*(2*rad+sp);
+    cjk_ui_text_ellipsis(x+ctrl_end+8,y+(th-theme_get_font_h(FONT_TOKEN_BODY))/2,a->name,w-ctrl_end-16,fg,title);
+    if(a->draw&&w>20&&h>th+16){
+        int on,cx0,cy0,cx1,cy1;gfx_get_clip(&on,&cx0,&cy0,&cx1,&cy1);
+        int l=x+10,t=y+th+8,rr=x+w-11,bb=y+h-9;
+        if(on){if(l<cx0)l=cx0;if(t<cy0)t=cy0;if(rr>cx1)rr=cx1;if(bb>cy1)bb=cy1;}
+        gfx_set_clip(l,t,rr,bb);
+        safe_callback_draw(a,x+10,y+th+8,w-20,h-th-16);
+        if(on)gfx_set_clip(cx0,cy0,cx1,cy1);else gfx_reset_clip();
+    }
 }
 
 int wm_round_rect_hit(int mx,int my,int x,int y,int w,int h,int r){
@@ -151,7 +135,31 @@ int wm_round_rect_hit(int mx,int my,int x,int y,int w,int h,int r){
     int xb2=x+w-r,yb2=y+h-r;if(mx>=xb2&&my>=yb2){int dx=mx-xb2+1,dy=my-yb2+1;if(dx*dx+dy*dy>r*r)return 0;}
     return 1;
 }
-int wm_hit_test(app_t*a,int mx,int my,int*what){int x=a->x,y=a->y,w=a->w,h=a->h;if(!wm_round_rect_hit(mx,my,x,y,w,h,a->maximized?0:theme_get_radius(RADIUS_WINDOW_T))){*what=HT_NONE;return 0;}int th=WM_TITLE_H,bs=btn_size();if(my<y+th){for(int i=0;i<3;i++){int bx=wm_win_btn_x(a,i);if(mx>=bx-4&&mx<=bx+bs+4){*what=(i==0?HT_CLOSE:(i==1?HT_MIN:HT_MAX));return 1;}}*what=HT_TITLE;return 1;}*what=HT_CLIENT;return 1;}
+// 命中测试使用窗口的"最终"几何 (a->x/y/w/h), 而绘制使用 wm_window_anim_get_geom()
+// 的插值几何 (见下方 T3.4)。这是有意选择而非疏漏: 动画只持续约 150ms, 若命中区随
+// 动画缩放, 用户点击时目标会持续漂移, 反而更难命中; 用最终几何意味着"点向窗口要去的
+// 位置"。如需改为命中可见几何, 必须同时把标题栏按钮位置 (wm_win_btn_x) 也改为插值,
+// 否则按钮绘制位置与命中区会再次不一致。
+int wm_hit_test(app_t*a,int mx,int my,int*what){
+    *what=HT_NONE;
+    if(mx<a->x||my<a->y||mx>=a->x+a->w||my>=a->y+a->h)return 0;
+    if(!a->maximized){
+        int edges=0;
+        if(mx<a->x+5)edges|=HT_RESIZE_LEFT;else if(mx>=a->x+a->w-5)edges|=HT_RESIZE_RIGHT;
+        if(my<a->y+5)edges|=HT_RESIZE_TOP;else if(my>=a->y+a->h-5)edges|=HT_RESIZE_BOTTOM;
+        if(edges){*what=edges;return 1;}
+    }
+    if(my<a->y+WM_TITLE_H){
+        int rad=theme_get_metric(METRIC_WIN_CONTROL_RADIUS);
+        int cy=a->y+WM_TITLE_H/2;
+        for(int i=0;i<3;i++)if(my>=cy-rad&&my<=cy+rad&&
+            mx>=wm_win_btn_x(a,i)&&mx<=wm_win_btn_x(a,i)+2*rad){
+            *what=i==0?HT_CLOSE:i==1?HT_MIN:HT_MAX;return 1;
+        }
+        *what=HT_TITLE;
+    }else *what=HT_CLIENT;
+    return 1;
+}
 // ==================== T3.4: 窗口动画状态机实现 ====================
 static int wma_idx(app_t*a){for(int i=0;i<NAPP;i++)if(&g_app[i]==a)return i;return -1;}
 
@@ -189,7 +197,9 @@ void wm_window_anim_tick(void){
         if(g_wma[i].id==ANIM_INVALID) continue;
         if(anim_is_active(g_wma[i].id)) continue;
         g_wma[i].id=ANIM_INVALID;
-        if(g_wma[i].pending==WM_ANIM_MINIMIZE) g_app[i].minimized=1;
+        if(g_wma[i].pending==WM_ANIM_MINIMIZE){g_app[i].minimized=1;wm_focus_top();}
         g_wma[i].pending=WM_ANIM_NONE;
     }
 }
+
+void wm_window_anim_cancel(app_t*a){int idx=wma_idx(a);if(idx<0)return;anim_cancel(g_wma[idx].id);g_wma[idx].id=ANIM_INVALID;g_wma[idx].pending=WM_ANIM_NONE;}

@@ -18,41 +18,64 @@ section .text
 
     global syscall_entry
 syscall_entry:
-    ; 1. 切到内核栈, 在内核栈上保存用户栈 (不用全局变量, 避免多进程覆盖)
-    mov r10, rsp                      ; r10 = 用户栈 (r10 在参数映射中不用)
-    mov rsp, [rel g_syscall_kernel_rsp]  ; 切到当前进程的内核栈
-    push r10                          ; [rsp+0]  保存用户栈
-    push r11                          ; [rsp+8]  保存 RFLAGS (sysret 用)
-    push rcx                          ; [rsp+16] 保存返回 RIP (sysret 用)
-    push r9                           ; [rsp+24] 第 6 参数 (Linux r9)
-    push r8                           ; [rsp+32] 第 5 参数 (Linux r8)
-
-    ; 2. 参数映射 (System V -> MS x64 ABI):
-    ;   num = rax -> rcx    a1 = rdi -> rdx    a2 = rsi -> r8    a3 = rdx -> r9
-    mov r9,  rdx        ; a3 -> r9  (MS 第4参数)
-    mov r8,  rsi        ; a2 -> r8  (MS 第3参数)
-    mov rdx, rdi        ; a1 -> rdx (MS 第2参数)
-    mov rcx, rax        ; num -> rcx (MS 第1参数)
-
-    ; 3. Linux 第 5/6 参数 (r8,r9) 经栈传递 (MS ABI: a5=[rsp+32], a6=[rsp+40])
-    sub rsp, 48                         ; shadow(32) + a5(8) + a6(8)
-    mov rax, [rsp+48]                   ; 保存的 r8 (=5th arg 来源)
+    ; IF is masked by SFMASK. This scratch slot is consumed before C can
+    ; re-enable interrupts; persistent state lives on each process kernel stack.
+    mov [rel syscall_user_rsp], rsp
+    mov rsp, [rel g_syscall_kernel_rsp]
+    push qword [rel syscall_user_rsp]
+    push r11
+    push rcx
+    push r9
+    push r8
+    push r10
+    push rdx
+    push rsi
+    push rdi
+    cld
+%ifdef MINGW64
+    ; Seven C arguments: four registers, three stack slots, 32-byte shadow.
+    ; Nine saved words leave RSP%16=8, so reserve 56 bytes before CALL.
+    mov rcx, rax
+    mov rdx, [rsp]
+    mov r8, [rsp+8]
+    mov r9, [rsp+16]
+    sub rsp, 56
+    mov rax, [rsp+80]
     mov [rsp+32], rax
-    mov rax, [rsp+56]                   ; 保存的 r9 (=6th arg 来源)
+    mov rax, [rsp+88]
     mov [rsp+40], rax
-
-    ; 4. 调用 C 分发函数 (handle_syscall(num,a1,a2,a3,a4,a5,a6))
+    mov rax, [rsp+96]
+    mov [rsp+48], rax
     call handle_syscall
-    add rsp, 48
-
-    ; 5. 恢复 (rax 已是返回值)
-    pop r8                             ; 恢复用户 r8
-    pop r9                             ; 恢复用户 r9
-    pop rcx                            ; 返回 RIP
-    pop r11                            ; 返回 RFLAGS
-    pop r10                            ; 恢复用户栈指针
-    mov rsp, r10                       ; 切回用户栈
+    add rsp, 56
+%else
+    mov rdi, rax
+    mov rsi, [rsp]
+    mov rdx, [rsp+8]
+    mov rcx, [rsp+16]
+    mov r8, [rsp+24]
+    mov r9, [rsp+32]
+    sub rsp, 8
+    mov rax, [rsp+48]
+    mov [rsp], rax
+    call handle_syscall
+    add rsp, 8
+%endif
+    pop rdi
+    pop rsi
+    pop rdx
+    pop r10
+    pop r8
+    pop r9
+    pop rcx
+    pop r11
+    pop rsp
     o64 sysret
+
+section .bss
+align 8
+syscall_user_rsp: resq 1
+section .text
 
 ; ============================================================
 ; 位置无关的用户态代码模板 (ring3 执行)

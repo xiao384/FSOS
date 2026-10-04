@@ -37,14 +37,16 @@ int  user_setrole(int idx, uint8_t role);
 // 登录验证: 密码匹配返回 0, 否则 -1
 int  user_verify(int idx, const char* pass);
 
-/* 当前登录会话 (由 app 登录流程设置, 供终端/BT 跟随系统账户) */
+/* 当前登录会话 (由 app 登录流程设置, 供终端/BT 跟随系统账户):
+   user_session_set/user_session_name 的实现【在 user/app.c】, 不在 user.c */
 int  user_session(void);
 void user_session_set(int index);
 const char* user_session_name(void);
 
-/* 查找第一个管理员用户; 失败返回 -1 */
+/* 查找第一个管理员用户; 失败返回 -1 (实现在 user.c) */
 int  user_find_admin(void);
-/* 验证管理员密码 (任一管理员密码匹配即 root 提权通过) */
+/* 验证管理员密码 (任一管理员密码匹配即 root 提权通过); 匹配返回 0, 否则 -1。
+   密码为明文比对 (项目明确不做哈希, 见 crypto.h / REPAIR_NOTES.md) */
 int  user_verify_root(const char* pass);
 
 #endif // USER_H

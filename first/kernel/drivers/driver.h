@@ -14,7 +14,8 @@ typedef enum {
     DRV_BLOCK,         // 块设备 (磁盘)
     DRV_CHAR,          // 字符设备 (串口)
     DRV_BUS,           // 总线/中断控制
-    DRV_MISC           // 杂项 (计时器等)
+    DRV_MISC,          // 杂项 (计时器等)
+    DRV_NET            // 网络设备 (网卡)
 } drv_type_t;
 
 #define DRV_MAX 32

@@ -40,5 +40,6 @@ int  cjk_ui_text_ellipsis(int x, int y, const char* s, int max_w,
 
 // 单个字符是否 CJK (用于文本内缩进/取列)
 int  cjk_is_cjk(uint32_t cp);
+int  cjk_has_glyph(uint32_t cp);
 
 #endif // CJK_H

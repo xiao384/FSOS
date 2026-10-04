@@ -1,0 +1,43 @@
+{
+  "mcpServers": {
+    "Bing": {
+      "command": "npx.cmd",
+      "args": [
+        "bing-cn-mcp"
+      ],
+      "disabled": false,
+      "timeout": 60
+    },
+    "Everything": {
+      "command": "npx.cmd",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-everything"
+      ],
+      "disabled": false,
+      "timeout": 60
+    },
+    "GitHub": {
+      "command": "npx.cmd",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-github"
+      ],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "<YOUR_TOKEN>"
+      },
+      "disabled": false,
+      "timeout": 60
+    },
+    "Git-MCP": {
+      "command": "uvx",
+      "args": [
+        "--with",
+        "mcp==1.27.1",
+        "mcp-server-git"
+      ],
+      "disabled": false,
+      "timeout": 60
+    }
+  }
+}

@@ -181,24 +181,37 @@ int fs_write_in(uint32_t dir_lba, const char* name, const char* data) {
     return 0;
 }
 
-int fs_read_bin(const char* name, char* buf, int cap) {
-    return fs_read_bin_in(FS_DIR_LBA, name, buf, cap);
+// 统一读取: 自动判别 "二进制(4 字节长度前缀)" 与 "文本(无前缀, NUL 终止)" 两种落盘格式。
+// 判别依据: 前缀值合理且数据末尾有 NUL → 二进制; 否则按文本处理。
+int fs_read_any(const char* name, char* buf, int cap) {
+    return fs_read_any_in(FS_DIR_LBA, name, buf, cap);
 }
-int fs_read_bin_in(uint32_t dir_lba, const char* name, char* buf, int cap) {
-    if (!buf || cap <= 0) return -1;
+int fs_read_any_in(uint32_t dir_lba, const char* name, char* buf, int cap) {
+    if (!buf || cap <= 0 || !name) return -1;
     load_dir_buf(dir_lba, g_tbuf);
     fs_entry_t* e = find_in((fs_entry_t*)g_tbuf, name);
     if (!e || e->type == FS_TYPE_DIR) return -1;
+    uint16_t nsec = e->nsec ? e->nsec : 1;
+    if (nsec > FS_FILE_SECS) nsec = FS_FILE_SECS;
+    int raw = nsec * 512; if (raw > FS_MAX_SIZE) raw = FS_MAX_SIZE;
     fs_zero(g_io, FS_MAX_SIZE);
-    if (ata_read_sectors(e->lba, (uint8_t)e->nsec, g_io) != 0) return -2;
-    uint32_t len = (uint32_t)g_io[0] | ((uint32_t)g_io[1] << 8) |
-                   ((uint32_t)g_io[2] << 16) | ((uint32_t)g_io[3] << 24);
-    if (len == 0) len = (uint32_t)e->nsec * 512 - 4;   // 兼容旧文本文件 (无长度前缀)
-    if (len > (uint32_t)cap - 1) len = (uint32_t)cap - 1;
-    if (len > FS_MAX_SIZE - 4) len = FS_MAX_SIZE - 4;
-    for (uint32_t i = 0; i < len; i++) buf[i] = (char)g_io[4 + i];
+    if (ata_read_sectors(e->lba, (uint8_t)nsec, g_io) != 0) return -2;
+    uint32_t blen = (uint32_t)g_io[0] | ((uint32_t)g_io[1] << 8) |
+                    ((uint32_t)g_io[2] << 16) | ((uint32_t)g_io[3] << 24);
+    int off = 0, len = 0;
+    if (blen > 0 && (int)blen + 4 <= raw && g_io[4 + blen] == 0) { off = 4; len = (int)blen; }
+    else { while (len < raw && g_io[len]) len++; }
+    if (len > cap - 1) len = cap - 1;
+    for (int i = 0; i < len; i++) buf[i] = (char)g_io[off + i];
     buf[len] = 0;
-    return (int)len;
+    return len;
+}
+
+int fs_read_bin(const char* name, char* buf, int cap) {
+    return fs_read_any_in(FS_DIR_LBA, name, buf, cap);
+}
+int fs_read_bin_in(uint32_t dir_lba, const char* name, char* buf, int cap) {
+    return fs_read_any_in(dir_lba, name, buf, cap);
 }
 
 int fs_write_bin(const char* name, const char* data, int len) {
@@ -272,7 +285,20 @@ int fs_size_in(uint32_t dir_lba, const char* name) {
     fs_entry_t* e = find_in((fs_entry_t*)g_tbuf, name);
     if (!e) return -1;
     if (e->type == FS_TYPE_DIR) return 0;               // 目录无字节大小
-    return read_data(e->lba, e->nsec, g_io, FS_MAX_SIZE); // 复用 g_io 取长度
+    uint16_t nsec = e->nsec ? e->nsec : 1;
+    if (nsec > FS_FILE_SECS) nsec = FS_FILE_SECS;
+    int cap = nsec * 512;
+    if (cap > FS_MAX_SIZE) cap = FS_MAX_SIZE;
+    fs_zero(g_io, FS_MAX_SIZE);
+    if (ata_read_sectors(e->lba, (uint8_t)nsec, g_io) != 0) return -1;
+    // 二进制文件: 首 4 字节为长度前缀 (fs_write_bin 写入)
+    uint32_t blen = (uint32_t)g_io[0] | ((uint32_t)g_io[1] << 8) |
+                    ((uint32_t)g_io[2] << 16) | ((uint32_t)g_io[3] << 24);
+    if (blen > 0 && (int)blen + 4 <= cap && g_io[4 + blen] == 0) return (int)blen;
+    // 回退: 文本文件 (NUL 终止)
+    int len = 0;
+    while (len < cap && g_io[len]) len++;
+    return len;
 }
 
 int fs_stats(int* used_entries, int* used_sectors) {

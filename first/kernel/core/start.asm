@@ -88,7 +88,12 @@ _start:
 
     ; 调用 C 内核主函数 (System V x64: 第一个参数在 rdi)
     ; 自定义引导路径没有 multiboot 信息, 传 0
+%ifdef MINGW64
+    xor ecx, ecx
+    sub rsp, 32
+%else
     xor edi, edi
+%endif
     call KERNEL_MAIN
     ; 如果 kernel_main 返回，停机
     cli

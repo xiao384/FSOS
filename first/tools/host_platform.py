@@ -73,8 +73,8 @@ def _os_family():
 
 
 def _machine_arch_bits():
-    m = _pymod_pl.machine().lower()
-    if m in ("x86_64", "amd64", "x64", "x86-64"):
+    m = (_pymod_pl.machine() or os.environ.get("PROCESSOR_ARCHITECTURE", "")).lower()
+    if m in ("x86_64", "amd64", "x64", "x86-64", "arm64", "aarch64"):
         return 64
     if m in ("i386", "i486", "i586", "i686", "x86", "athlon"):
         return 32
@@ -141,12 +141,25 @@ def detect(platform=None):
         raise TypeError("platform must be None/str/tuple, got %r" % (platform,))
     facts = PlatformFacts(family, bits)
     qemu_cands = _QEMU_CANDIDATES_WIN if family == "windows" else _QEMU_CANDIDATES_POSIX
+    # The guest is x86_64 ELF on POSIX even when the host is Apple Silicon.
+    # Never select Apple's Mach-O compiler for a freestanding ELF kernel.
+    cross = family == "macos" or (family == "linux" and _pymod_pl.machine().lower() in ("arm64", "aarch64"))
+    prefixes = ["x86_64-elf-", "x86_64-linux-gnu-"] if cross else [""]
+    prefix = os.environ.get("FSOS_CROSS_PREFIX")
+    if prefix is None:
+        prefix = next((p for p in prefixes if facts.resolve_tool([p + "gcc"])), prefixes[0])
+    def tool(name, override):
+        return os.environ.get(override) or facts.resolve_tool([prefix + name])
     facts.tools = {
         "nasm": facts.resolve_tool(["nasm", "nasm.exe"]),
-        "cc": facts.resolve_tool(["gcc", "cc", "x86_64-linux-gnu-gcc", "clang", "gcc.exe"]),
-        "cxx": facts.resolve_tool(["g++", "c++", "clang++", "g++.exe"]),
-        "nm": facts.resolve_tool(["nm", "x86_64-linux-gnu-nm", "nm.exe"]),
-        "objcopy": facts.resolve_tool(["objcopy", "x86_64-linux-gnu-objcopy", "objcopy.exe"]),
+        "cc": tool("gcc", "FSOS_CC"),
+        "cxx": tool("g++", "FSOS_CXX"),
+        "nm": tool("nm", "FSOS_NM"),
+        "objcopy": tool("objcopy", "FSOS_OBJCOPY"),
+        # objdump 供 build_userland.py 计算节跨度 (kernel_build.py 不用)
+        "objdump": tool("objdump", "FSOS_OBJDUMP"),
+        "ar": tool("ar", "FSOS_AR"),
+        "make": facts.resolve_tool(["mingw32-make", "make"] if family == "windows" else ["make", "gmake"]),
         "python": facts.resolve_tool(["python", "python3", "python.exe"]),
         "qemu": facts.resolve_tool(_QEMU_NAMES, candidates=qemu_cands),
     }
@@ -170,20 +183,16 @@ class PlatformInjector:
         self.objcopy_remove = list(row["objcopy_remove"])
         self.shell = row["shell"]
         self.link_image_base = list(row.get("link_image_base", []))
+        self.link_freestanding = [] if facts.family == "windows" else ["-static", "-no-pie"]
 
     def is_windows(self):
         return self.facts.family == "windows"
 
     def shell_cmd(self, argv, **kw):
-        """按 shell 契约执行本地命令: Windows 经 cmd /c 包装 (规避 PowerShell
-        把 native stderr 当终止错误的陷阱), POSIX 直接 subprocess 调用。"""
-        if self.is_windows():
-            return subprocess.run(["cmd", "/c"] + list(argv), **kw)
+        """Execute argument vectors directly, including spaces and shell metacharacters."""
         return subprocess.run(list(argv), **kw)
 
     def check_output(self, argv, **kw):
-        if self.is_windows():
-            return subprocess.check_output(["cmd", "/c"] + list(argv), **kw)
         return subprocess.check_output(list(argv), **kw)
 
     def as_dict(self):

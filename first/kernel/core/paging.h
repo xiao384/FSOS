@@ -13,16 +13,27 @@
 #define PG_RW       0x002
 #define PG_USER     0x004
 #define PG_PS       0x080   // 大页 (2MB, PD 级)
+#define PG_OWNED    0x200   // Software bit: 4KB leaf owns a PMM reference.
 
-// 内存区域划分 (与 loader.asm 页表一致):
-//   0x00000000 - 0x1FFFFFFF (0-512MB)    : supervisor (内核)
-//   0x20000000 - 0xBFFFFFFF (512MB-3GB)  : user (用户空间)
-//   0xC0000000 - 0xFFFFFFFF (3GB-4GB)    : supervisor (设备/MMIO)
+// 内存区域划分 (与三条引导路径 loader.asm / iso_boot.asm / uefi/main.c 的页表一致):
+//   0x00000000 - 0x1FFFFFFF (0-512MB)    : supervisor, 0x83 (内核代码/堆/栈)
+//   0x20000000 - 0x3FFFFFFF (512MB-1GB)  : user,       0x87 (ring3 用户代码区, 唯一带 US 的段)
+//   0x40000000 - 0xBFFFFFFF (1GB-3GB)    : supervisor, 0x83 (解释器模块窗口)
+//   0xC0000000 - 0xFFFFFFFF (3GB-4GB)    : supervisor, 0x83 (设备/MMIO, 如 VBE LFB)
+// 注意: USER_SPACE_* 是"内核认可的合法用户虚拟地址范围", 比硬件上真正带 US 位的
+// 512MB-1GB 更宽 —— 用户页由 paging_map_4k 在该范围内按需建立并显式设置 US 位,
+// 未映射处访问会得到 #PF。不要把本注释误读为"512MB-3GB 都已在页表里标为 user"。
 #define KERNEL_SPACE_END   0x20000000ULL   // 512MB
 #define USER_SPACE_START   0x20000000ULL   // 512MB
 #define USER_SPACE_END     0xC0000000ULL   // 3GB
 #define USER_STACK_TOP     0x20010000ULL   // 用户栈顶 (512MB+64KB)
 #define USER_CODE_BASE     0x20020000ULL   // 用户代码加载地址 (512MB+128KB)
+// 用户堆 (SYS_BRK): 位于代码/栈之上, 供用户态 libc 的 malloc 使用 (上限 16MB)
+#define USER_HEAP_BASE     0x22000000ULL   // 512MB+32MB
+#define USER_HEAP_END      0x23000000ULL   // 512MB+48MB
+// ring3 图形服务器共享表面映射区 (Phase 2, sysgui): 每个窗口槽位间隔 128KB
+#define USER_SURFACE_BASE  0x24000000ULL   // 512MB+64MB
+#define USER_SURFACE_STEP  0x20000ULL
 
 // 4 级页表层级
 typedef enum {
@@ -41,9 +52,16 @@ uint64_t paging_get_cr3(void);
 // 切换地址空间 (加载新 CR3)
 void paging_switch(uint64_t cr3);
 
-// 克隆当前页表: 分配新 PML4, 复制所有项 (浅拷贝, 共享下级页表)
+// 克隆当前页表 (内核映射 + 用户页): 所有页表节点独立; 私有 4KB 用户页
+// (PG_OWNED) 复制到新帧 —— 父子进程不共享可写用户内存; 内核堆共享映射
+// (非 PG_OWNED) 与 2MB 大页仍共享。
 // 返回新 PML4 物理地址 (CR3 值), 0=失败
 uint64_t paging_clone_kernel(void);
+// fork 用: 复制当前整个地址空间 (内核映射 + 全部私有用户页); 返回新 CR3, 0=失败
+uint64_t paging_clone_full(void);
+// Release a cloned (inactive) address space and its owned leaf references.
+void paging_destroy(uint64_t cr3);
+int paging_unmap_4k(uint64_t vaddr);
 
 // 映射一个 4KB 页: vaddr -> paddr, flags 为 PG_* 组合
 // 自动创建中间页表 (PML4/PDPT/PD), 使用内核堆分配

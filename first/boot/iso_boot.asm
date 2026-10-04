@@ -11,7 +11,7 @@
 ;   3. 用 int13h 扩展读(AH=0x42, LBA 以 2048 字节扇区计)把 kernel.bin 读入 0x100000;
 ;   4. 建 4 级页表, 进 64 位长模式, 跳 KERNEL_ENTRY。
 ;
-; 构建时由 pack_iso.ps1 注入:
+; 构建时由 tools/build_iso.py (_assemble_iso_boot) 注入:
 ;   KERNEL_ENTRY : 内核入口 (64 位)
 ;   KERNEL_LBA   : kernel.bin 在 ISO 中的起始 LBA (2048 字节扇区)
 ;   KERNEL_SECT  : kernel.bin 占用的 ISO 扇区数 (ceil(size/2048))
@@ -19,7 +19,9 @@ bits 16
 org 0x7C00
 
 %ifndef KERNEL_ENTRY
-  %define KERNEL_ENTRY 0x101020
+  ; 仅兜底: 正式构建由 build_iso.py 用 nm 解析 _start 后经 -d 注入。
+  ; 三处兜底默认值必须一致 (loader.asm / 本文件 / uefi/main.c) = 0x100020。
+  %define KERNEL_ENTRY 0x100020
 %endif
 %ifndef KERNEL_LBA
   %define KERNEL_LBA 0
@@ -77,6 +79,22 @@ start:
     mov sp, 0x7C00
     mov [boot_drv], dl          ; 保存 BIOS 传入的启动盘号(CD-ROM)
     MARK 0x31                   ; '1' iso_boot 启动
+
+    ; ---- 显式作废低内存引导信息块 (0x6400 显示块 / 0x6420 e820 总量 / 0x6600 模式表计数) ----
+    ; 内核 gfx_init() 会无条件读取物理 0x6400: magic=='VBE2' -> 走 VBE LFB 路径,
+    ; magic=='GFXL' -> 走 UEFI GOP 路径 (见 kernel/drivers/gfx.c 与 boot/uefi/efi.h)。
+    ; 本加载器既不做 VBE 探测, 也不产出 GOP 信息, 若不显式清零, 该处由 SeaBIOS
+    ; 留下的低内存残留完全可能碰巧等于这两个 magic 之一 -> 内核会拿着一个伪造的
+    ; 分辨率/帧缓冲地址去画屏 -> 页故障或花屏。写 0 使 magic 校验必然失败, 内核
+    ; 确定性回退 mode13h (与 BIOS loader.asm 探测失败时的行为完全一致)。
+    ; 0x6600 是 VBE 模式表项数 (gfx.c GFX_MODE_COUNT_ADDR), 本路径不发布模式表。
+    ; 0x6420/0x6424 是内核无条件读取的"e820 物理内存总量"槽位 (kernel.c:136-140),
+    ; 本路径不做 e820 探测, 同样清零 -> 内核的 ">=64MB 才采纳" 保护会确定性地忽略
+    ; 它, 而不是把固件残留当成物理内存总量 (那会把内核堆上限压小)。
+    mov dword [0x6400], 0       ; magic = 0 (既非 'VBE2' 也非 'GFXL')
+    mov dword [0x6420], 0       ; e820 内存总量低 32 位 = 0
+    mov dword [0x6424], 0       ; e820 内存总量高 32 位 = 0
+    mov word  [0x6600], 0       ; VBE 模式表项数 = 0
 
 %ifndef BISECT_NO_EARLY
     ; 开启 A20 (快速端口)
@@ -166,6 +184,11 @@ RM_OFF equ (rm_unreal - start)
     mov ss, ax
     MARK 0x33                   ; '3' 进入 unreal 模式 (可访问高位内存)
     MARK 0x61                   ; 'a' 进入 CD 读阶段
+
+    ; 关键: 读取阶段必须关中断。PM<->RM 往返 (pm_copy_chunk 的 popf) 与 BIOS
+    ; 调用可能把 IF 置回 1; 此时若发生中断, 其服务程序会破坏 BIOS int13h 的内部
+    ; 状态 -> CD 读取永不返回 (挂死)。引导期一律 IF=0, BIOS 盘 I/O 走轮询。
+    cli
 
     ; ---- 用 int13h 扩展读把 kernel.bin 读入 0x100000 (高位内存) ----
     xor ebx, ebx               ; 已读扇区数(相对 KERNEL_LBA)
@@ -307,20 +330,51 @@ pm_start:
     ; 必须覆盖到 4GB 以包含 VMware SVGA 线性帧缓冲(高物理地址), 否则
     ; 内核访问 LFB 会 #PF -> 三连崩溃 (VMware: "tried to execute an invalid
     ; part of memory")。QEMU 的 std VGA 帧缓冲在 0xA0000(已覆盖), 不受影响。
-    mov dword [0x9000], 0xA003  ; PML4[0] -> PDPT
-    mov dword [0xA000], 0xB003  ; PDPT[0] -> PD0
-    mov dword [0xA008], 0xC003  ; PDPT[1] -> PD1
-    mov dword [0xA010], 0xD003  ; PDPT[2] -> PD2
-    mov dword [0xA018], 0xE003  ; PDPT[3] -> PD3
-    mov eax, 0x83               ; P + RW + PS(2MB 页)
+    ;
+    ; 权限约定 (三条引导路径必须完全一致, 勿单独修改本文件):
+    ;   0 - 512MB  : supervisor (P+RW+PS       = 0x83) —— 内核代码/堆/栈
+    ;   512MB - 1GB: user       (P+RW+US+PS    = 0x87) —— ring3 用户代码区
+    ;                (paging.h: USER_SPACE_START = 0x20000000)
+    ;   1GB - 4GB  : supervisor (0x83) —— 解释器模块窗口 + 帧缓冲等 MMIO
+    ; 与 BIOS loader.asm:252-269 及 UEFI boot/uefi/main.c 的 PD 填充相同:
+    ; 历史 bug 是本文件与 UEFI 路径把 512MB-1GB 也建成 supervisor, ring3 进程
+    ; 一取指就页故障; 而中间层 (PML4/PDPT) 还必须带 US 位 —— x86 要求从 PML4
+    ; 到叶子每一级都允许用户访问, 只给叶子置 US 是无效的。
+    mov dword [0x9000], 0xA007  ; PML4[0] -> PDPT (P+RW+US)
+    mov dword [0xA000], 0xB007  ; PDPT[0] -> PD0 (P+RW+US)  0~1GB
+    mov dword [0xA008], 0xC007  ; PDPT[1] -> PD1 (P+RW+US)  1~2GB
+    mov dword [0xA010], 0xD007  ; PDPT[2] -> PD2 (P+RW+US)  2~3GB
+    mov dword [0xA018], 0xE007  ; PDPT[3] -> PD3 (P+RW+US)  3~4GB
+
+    ; PD0 (0~1GB): 前 256 项 supervisor (0-512MB), 后 256 项 user (512MB-1GB)
+    mov eax, 0x83               ; P + RW + PS(2MB 页) —— supervisor
     mov edi, 0xB000
-    mov ecx, 512*4             ; 4 个 PD * 512 项 = 覆盖 0..4GB
-.build_pd:
+    mov ecx, 256                ; 256 项 * 2MB = 512MB supervisor
+.build_pd0_kern:
     mov [edi], eax
     add eax, 0x200000
     add edi, 8
     dec ecx
-    jnz .build_pd
+    jnz .build_pd0_kern
+    mov eax, 0x20000000 | 0x87  ; 512MB 起, P + RW + US + PS —— user
+    mov ecx, 256                ; 256 项 * 2MB = 512MB user
+.build_pd0_user:
+    mov [edi], eax
+    add eax, 0x200000
+    add edi, 8
+    dec ecx
+    jnz .build_pd0_user
+
+    ; PD1~PD3 (1~4GB): 全 supervisor (模块窗口 + 帧缓冲等 MMIO)
+    mov eax, 0x40000000 | 0x83  ; 1GB 起, supervisor
+    mov edi, 0xC000
+    mov ecx, 512*3             ; 3 个 PD * 512 项 = 覆盖 1~4GB
+.build_pd_rest:
+    mov [edi], eax
+    add eax, 0x200000
+    add edi, 8
+    dec ecx
+    jnz .build_pd_rest
     MARK 0x35                   ; '5' 页表构建完成
 
     ; ---- 启用长模式 ----

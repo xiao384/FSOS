@@ -27,14 +27,19 @@ start:
     or al, 0x02
     out 0x92, al
 
-    ; ---- 探测 int13h 扩展读 (AH=0x41), 决定 LBA/CHS 路径 ----
+    ; ---- 探测 int13h 扩展读 (AH=0x41): 结果存 ext_ok, 并作为 LBA/CHS 的判据 ----
     call probe_ext
 
     ; ---- 读取 loader 到 0x7E00 (LBA 1 起) ----
-    ; 硬盘 (dl>=0x80) 优先用 LBA 扩展读 (AH=0x42); 失败则回退 CHS (VMware 兼容)
-    ; 软盘/El Torito 仿真 (dl<0x80): SeaBIOS 仿真盘不支持 LBA 扩展读, 直接用 CHS
+    ; 判据 = 启动盘号 + 扩展读支持 (与 loader.asm 用 lba_ok 的判据保持一致):
+    ;   硬盘 (dl>=0x80) 且 AH=0x41 报告支持扩展读 -> 用 LBA (AH=0x42);
+    ;   软盘/El Torito 仿真 (dl<0x80) 或扩展读不可用 -> 直接用 CHS。
+    ; .lba_loader 内仍保留"AH=0x42 失败即回退 CHS"的兜底 (VMware/部分 BIOS 兼容)。
     cmp byte [boot_drv], 0x80
-    jae .lba_loader
+    jb .chs_loader
+    cmp byte [ext_ok], 0
+    jnz .lba_loader
+.chs_loader:
     call chs_read_loader
     jc boot_err
     jmp 0:0x7E00

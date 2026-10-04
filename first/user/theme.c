@@ -6,32 +6,37 @@
 // 默认深色主题 (spec 5.1.2): 深蓝/蓝黑背景 + 蓝色强调 + 高对比浅色文字。
 // 8bpp 降级复用 COL_WALL_F/COL_UI_*/COL_ACCENT 等既有色板。
 #include "theme_api.h"
+#include "gfx.h"
 #include "vga.h"    // COL_* 调色板索引
 
 // ---- 深色主题 LFB 真彩令牌表 (0x00RRGGBB) ----
 // 对齐概念图基准: 面板 #1e1e2e / 强调 #4a9eff / 槽灰 #3a3a4e
 static const uint32_t dark_colors_lfb[COLOR_COUNT] = {
-    [COLOR_BG]          = 0x00111118,  // 深色桌面 (比面板略深)
-    [COLOR_BG_PANEL]    = 0x001e1e2e,  // 面板/对话框 (概念图基准)
-    [COLOR_BG_TITLE]    = 0x00161626,  // 标题栏 (面板与输入框之间)
-    [COLOR_BG_TASKBAR]  = 0x00111122,  // 半透明感任务栏底色
-    [COLOR_BG_MENU]     = 0x001e1e2e,  // 开始菜单/弹出层 (与面板一致)
+    [COLOR_BG]          = 0x000C1422,  // 深色桌面 (比面板略深)
+    [COLOR_BG_PANEL]    = 0x00192332,  // 面板/对话框 (概念图基准)
+    [COLOR_BG_TITLE]    = 0x00212D3E,  // 标题栏 (明度 > 面板, 满足单调递增)
+    [COLOR_BG_TASKBAR]  = 0x00101928,  // 半透明感任务栏底色
+    [COLOR_BG_MENU]     = 0x00192332,  // 开始菜单/弹出层 (与面板一致)
     [COLOR_FG]          = 0x00F5F7FA,  // 主文字
     [COLOR_FG_SOFT]     = 0x0099A9BE,  // 次要文字
     [COLOR_FG_TITLE]    = 0x00FFFFFF,  // 标题文字
     [COLOR_ACCENT]      = 0x004a9eff,  // 强调蓝 (概念图基准)
-    [COLOR_ACCENT_SOFT] = 0x003a7ec0,  // 柔和强调
-    [COLOR_BORDER]      = 0x00303046,  // 边界 (概念图基准)
+    [COLOR_ACCENT_SOFT] = 0x002B405A,  // 柔和强调
+    [COLOR_BORDER]      = 0x0037475B,  // 边界 (概念图基准)
     [COLOR_BORDER_FOCUS]= 0x006bb5ff,  // 聚焦边界 (强调亮化)
     [COLOR_SHADOW]      = 0x00070710,  // 阴影
-    [COLOR_HOVER]       = 0x003a3a4e,  // 悬停层 (概念图槽灰)
+    [COLOR_HOVER]       = 0x002A3A50,  // 悬停层 (概念图槽灰)
     [COLOR_PRESSED]     = 0x002d6dbf,  // 按下层
     [COLOR_DISABLED]    = 0x00252533,  // 禁用层
     [COLOR_SUCCESS]     = 0x004CAF50,  // 成功绿 (在线色, 概念图 #4caf50)
     [COLOR_WARNING]     = 0x00FF9800,  // 警告橙
     [COLOR_DANGER]      = 0x00F44336,  // 危险红
-    [COLOR_FIELD]       = 0x00161626,  // 输入框背景 (概念图基准)
+    [COLOR_FIELD]       = 0x00121C2B,  // 输入框背景 (概念图基准)
     [COLOR_FIELD_FOCUS] = 0x00202030,  // 输入框聚焦
+    [COLOR_FSOS_ACCENT] = 0x006C5CE7,  // FSOS 品牌强调 (蓝紫)
+    [COLOR_ON_ACCENT]   = 0x00071525,
+    [COLOR_ON_STATUS]   = 0x00071525,
+    [COLOR_FSOS_LOGO]   = 0x0000D4AA,  // FSOS logo (青绿)
 };
 
 // ---- 深色主题 8bpp 调色板索引降级表 ----
@@ -40,8 +45,8 @@ static const uint8_t dark_colors_8bpp[COLOR_COUNT] = {
     [COLOR_BG]          = COL_WALL_F,          // 26 最深壁纸
     [COLOR_BG_PANEL]    = COL_UI_BG_SOFT,      // 163 夜色蓝灰
     [COLOR_BG_TITLE]    = COL_UI_TITLE_SOFT,   // 164 标题栏深蓝
-    [COLOR_BG_TASKBAR]  = COL_TASKBAR,         // 29 浅色玻璃替代
-    [COLOR_BG_MENU]     = COL_PANEL,           // 16 面板浅蓝灰
+    [COLOR_BG_TASKBAR]  = COL_UI_TITLE_SOFT,         // 29 浅色玻璃替代
+    [COLOR_BG_MENU]     = COL_UI_BG_SOFT,           // 16 面板浅蓝灰
     [COLOR_FG]          = COL_WHITE,           // 15
     [COLOR_FG_SOFT]     = COL_LGRAY,           // 7
     [COLOR_FG_TITLE]    = COL_WHITE,           // 15
@@ -58,6 +63,10 @@ static const uint8_t dark_colors_8bpp[COLOR_COUNT] = {
     [COLOR_DANGER]      = COL_LRED,            // 12
     [COLOR_FIELD]       = COL_FIELD,           // 20
     [COLOR_FIELD_FOCUS] = COL_PANEL_HI,        // 17
+    [COLOR_FSOS_ACCENT] = COL_ACCENT,          // 27
+    [COLOR_ON_ACCENT]   = COL_WHITE,
+    [COLOR_ON_STATUS]   = COL_BLACK,
+    [COLOR_FSOS_LOGO]   = COL_LGREEN,          // 10
 };
 
 // ---- 浅色主题 LFB 真彩令牌表 (备用, 默认不激活) ----
@@ -83,6 +92,10 @@ static const uint32_t light_colors_lfb[COLOR_COUNT] = {
     [COLOR_DANGER]      = 0x00F44336,  // 危险
     [COLOR_FIELD]       = 0x00FFFFFF,  // 输入框
     [COLOR_FIELD_FOCUS] = 0x00F3F5F8,  // 输入框聚焦
+    [COLOR_FSOS_ACCENT] = 0x005B4ED8,  // FSOS 品牌强调 (浅色背景适配)
+    [COLOR_ON_ACCENT]   = 0x00FFFFFF,
+    [COLOR_ON_STATUS]   = 0x00071525,
+    [COLOR_FSOS_LOGO]   = 0x0000B89A,  // FSOS logo (浅色背景适配)
 };
 
 // ---- 浅色主题 8bpp 调色板索引降级表 ----
@@ -108,6 +121,10 @@ static const uint8_t light_colors_8bpp[COLOR_COUNT] = {
     [COLOR_DANGER]      = COL_LRED,            // 12
     [COLOR_FIELD]       = COL_WHITE,           // 15
     [COLOR_FIELD_FOCUS] = COL_FIELD,           // 20
+    [COLOR_FSOS_ACCENT] = COL_ACCENT,          // 27
+    [COLOR_ON_ACCENT]   = COL_WHITE,
+    [COLOR_ON_STATUS]   = COL_BLACK,
+    [COLOR_FSOS_LOGO]   = COL_LGREEN,          // 10
 };
 
 // ---- 内部静态状态 ----
@@ -115,16 +132,32 @@ static theme_mode_t g_theme_mode = THEME_MODE_DARK;
 static int          g_is_lfb     = 0;
 static int          g_scale      = 1;
 static int          g_sf         = 1;   // 主题令牌均为逻辑像素；原生放大由 gfx_scale 负责
+static blur_level_t g_blur_level = BLUR_LEVEL_0;
 
-// ---- 字体规格表 (基础值, 不随主题变, 随 scale 缩放) ----
-// [font_token_t] = { width, height }
-static const int font_specs[FONT_TOKEN_COUNT][2] = {
-    [FONT_TOKEN_CJK]   = { 24, 24 },  // 1920x1080 UI 中文
-    [FONT_TOKEN_ASCII] = { 16, 16 },  // 1920x1080 UI ASCII
-    [FONT_TOKEN_TITLE] = { 16, 24 },  // 标题
-    [FONT_TOKEN_BODY]  = { 16, 24 },  // 正文
-    [FONT_TOKEN_SMALL] = { 12, 16 },  // 小号/状态栏
+static int g_accent_choice;
+static uint32_t g_revision;
+static uint32_t g_active_colors[COLOR_COUNT];
+_Static_assert(COLOR_COUNT<=GFX_COLORS_EXT,"UI palette must fit graphics token range");
+static const uint32_t accents[2][4]={
+    {0x4A9EFF,0xB4A0FF,0x50D6BD,0xFFC46B},
+    {0x2463A6,0x6F42A8,0x146D5E,0x86520B}
 };
+static void publish_palette(void) {
+    const uint32_t* colors=g_theme_mode==THEME_MODE_DARK?dark_colors_lfb:light_colors_lfb;
+    for(int i=0;i<COLOR_COUNT;i++)g_active_colors[i]=colors[i];
+    uint32_t accent=accents[g_theme_mode][g_accent_choice];
+    g_active_colors[COLOR_ACCENT]=accent;
+    g_active_colors[COLOR_BORDER_FOCUS]=accent;
+    gfx_set_ui_palette(g_active_colors,COLOR_COUNT);
+    g_revision++;
+}
+int theme_get_accent_choice(void){return g_accent_choice;}
+void theme_set_accent_choice(int choice){
+    if(choice<0||choice>=4||choice==g_accent_choice)return;
+    g_accent_choice=choice;publish_palette();
+}
+uint32_t theme_get_revision(void){return g_revision;}
+int theme_get_surface_alpha(void){return g_blur_level==BLUR_LEVEL_0?256:220;}
 
 // ==================== 接口实现 ====================
 
@@ -133,14 +166,16 @@ void theme_init(int is_lfb, int scale) {
     g_scale  = (scale >= 1) ? scale : 1;
     g_sf     = (g_is_lfb ? 1 : ((scale >= 3) ? 2 : 1));
     g_theme_mode = THEME_MODE_DARK;  // 默认深色
+    g_accent_choice=0;
+    // Bare-metal default: transparency only, never auto-enable live blur.
+    g_blur_level=g_is_lfb?BLUR_LEVEL_1:BLUR_LEVEL_0;
+    publish_palette();
 }
 
 uint32_t theme_get_color(color_token_t id) {
     if (id < 0 || id >= COLOR_COUNT) return 0;
     if (g_is_lfb) {
-        return (g_theme_mode == THEME_MODE_DARK)
-            ? dark_colors_lfb[id]
-            : light_colors_lfb[id];
+        return g_active_colors[id];
     }
     // 8bpp: 返回调色板索引 (扩展为 uint32_t 便于统一处理)
     return (g_theme_mode == THEME_MODE_DARK)
@@ -162,14 +197,14 @@ uint32_t theme_get_accent(void) {
 
 int theme_get_font_w(font_token_t id) {
     if (id < 0 || id >= FONT_TOKEN_COUNT) return 8;
-    return font_specs[id][0];
+    return id == FONT_TOKEN_CJK ? theme_get_font_h(FONT_TOKEN_BODY) : (gfx_height() >= 900 ? 12 : 8);
 }
 
 int theme_get_scale_factor(void) { return g_sf; }
 
 int theme_get_font_h(font_token_t id) {
     if (id < 0 || id >= FONT_TOKEN_COUNT) return 8;
-    return font_specs[id][1];
+    return gfx_height() >= 900 ? 24 : 16;
 }
 
 int theme_get_radius(radius_token_t id) {
@@ -223,17 +258,56 @@ int theme_get_anim_duration(anim_token_t id) {
 }
 
 int theme_get_blur_radius(void) {
-    // LFB 真彩且性能档允许 (scale>=2) 时启用毛玻璃模糊, 否则降级为半透明纯色
-    if (g_is_lfb && g_scale >= 2) return 8;
-    return 0;
+    // 按 blur_level 返回: Level 0/1 → 0 (半透明纯色), Level 2 → 4, Level 3 → 8
+    switch (g_blur_level) {
+        case BLUR_LEVEL_2: return 4;
+        case BLUR_LEVEL_3: return 8;
+        default:           return 0;
+    }
+}
+
+blur_level_t theme_get_blur_level(void) {
+    return g_blur_level;
+}
+
+void theme_set_blur_level(blur_level_t level) {
+    if (level < BLUR_LEVEL_0 || level > BLUR_LEVEL_3) return;
+    if (level == g_blur_level) return;
+    g_blur_level = level;
+    g_revision++;
+    // 调用方负责全屏重绘 (避免 compositor.h 循环依赖)
 }
 
 void theme_set_mode(theme_mode_t mode) {
-    if (mode == g_theme_mode) return;
+    if ((mode!=THEME_MODE_DARK && mode!=THEME_MODE_LIGHT) || mode == g_theme_mode) return;
     g_theme_mode = mode;
+    publish_palette();
     // 主题切换后需标记全屏脏, 由 compositor 处理 (Phase 3 接入)
 }
 
 theme_mode_t theme_get_mode(void) {
     return g_theme_mode;
+}
+int theme_get_metric(metric_token_t id) {
+    int large = gfx_height() >= 900;
+    switch(id) {
+    case METRIC_TITLE_HEIGHT: return large ? 44 : 32;
+    case METRIC_TASKBAR_HEIGHT: return theme_get_metric(METRIC_DOCK_HEIGHT)+theme_get_metric(METRIC_DOCK_MARGIN_BOTTOM)+4;
+    case METRIC_ROW_HEIGHT: return large ? 36 : 28;
+    case METRIC_ICON_SIZE: return large ? 48 : 32;
+    case METRIC_BORDER_WIDTH: return 1;
+    case METRIC_MARGIN: return large ? 12 : 8;
+    case METRIC_DOCK_HEIGHT: return large ? 64 : 56;
+    case METRIC_DOCK_MARGIN_BOTTOM: return large ? 8 : 6;
+    case METRIC_DOCK_ICON_SPACING: return large ? 14 : 12;
+    case METRIC_DOCK_ICON_SIZE: return large ? 48 : 40;
+    case METRIC_DOCK_MAGNIFY_FACTOR: return 150;
+    case METRIC_TOPBAR_HEIGHT: return large ? 28 : 24;
+    case METRIC_TOPBAR_PADDING_X: return large ? 14 : 12;
+    case METRIC_TOPBAR_ITEM_SPACING: return large ? 24 : 20;
+    case METRIC_WIN_CONTROL_RADIUS: return large ? 7 : 6;
+    case METRIC_WIN_CONTROL_SPACING: return large ? 10 : 8;
+    case METRIC_WIN_CONTROL_MARGIN_LEFT: return large ? 14 : 12;
+    default: return 0;
+    }
 }

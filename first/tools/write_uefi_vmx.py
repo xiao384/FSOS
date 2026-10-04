@@ -1,36 +1,12 @@
-#!/usr/bin/env python3
-# 生成干净的 ASCII-only UEFI VMX (避免中文注释在 VMware 解析时变成乱码导致 "找不到虚拟机")
-import os
-out_dir = r"E:\project\clion\project_system\output"
-vmx = """\
-.encoding = "UTF-8"
-config.version = "8"
-virtualHW.version = "10"
-virtualHW.productCompatibility = "hosted"
-memsize = "4096"
-displayName = "FSOS (UEFI boot)"
-guestOS = "other-64"
-firmware = "efi"
-uefi.secureBoot.enabled = "FALSE"
-numvcpus = "1"
-cpuid.coresPerSocket = "1"
-floppy0.present = "FALSE"
-ide0:0.present = "TRUE"
-ide0:0.fileName = "FSOS_UEFI.vmdk"
-ide0:0.deviceType = "disk"
-ide0:0.mode = "persistent"
-ide0:0.redo = ""
-serial0.present = "TRUE"
-serial0.fileType = "file"
-serial0.fileName = "vmware-uefi-serial.log"
-serial0.startConnected = "TRUE"
-serial0.yieldOnMsrRead = "TRUE"
-svga.autodetect = "TRUE"
-keyboard.typematic = "TRUE"
-msg.autoAnswer = "TRUE"
-uuid.action = "keep"
-"""
-path = os.path.join(out_dir, "FSOS_UEFI.vmx")
-with open(path, "w", encoding="ascii") as f:
-    f.write(vmx)
-print("wrote", path, os.path.getsize(path), "bytes")
+# write_uefi_vmx.py - 已废弃 (superseded), 本文件不再可执行。
+#
+# 历史: 本工具曾在第 4 行写死单机路径
+#   out_dir = r"E:\project\clion\project_system\output"
+# 用于手写一份 ASCII-only 的 FSOS_UEFI.vmx。该职责已由跨平台打包器接管:
+#
+#   生成 UEFI 磁盘 + vmdk + VMX:  python first/tools/fsos.py pack --uefi --vmdk
+#   (实现: first/tools/pack_uefi.py, 内部调用 make_uefi_disk.py 与 qemu-img,
+#    产物落在 first/output/Auto/FSOS_UEFI.{vmdk,vmx})
+#
+# 全仓检索确认没有任何构建/打包/验证脚本引用本文件 (仅 PROJECT_ANALYSIS.md 提到它),
+# 故只保留这条说明, 不再保留那份绑定单机路径的实现。

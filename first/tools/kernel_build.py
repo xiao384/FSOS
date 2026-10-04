@@ -17,6 +17,7 @@ import struct
 import sys
 import time
 import zlib
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from host_platform import detect, new  # noqa: E402
@@ -97,13 +98,25 @@ class IncrementalCache:
             return False
         return True
 
+    def command_matches(self, obj, argv):
+        try:
+            with open(obj + ".command.json", encoding="utf-8") as fh:
+                return json.load(fh) == argv
+        except (OSError, ValueError):
+            return False
+
+    def record_command(self, obj, argv):
+        with open(obj + ".command.json", "w", encoding="utf-8") as fh:
+            json.dump(argv, fh)
+
 
 class BuildContext:
-    def __init__(self, arch="x64", with_python=False, clean=False, run=False):
+    def __init__(self, arch="x64", with_python=True, clean=False, run=False, sandbox=True):
         self.arch = arch
         self.with_python = with_python
         self.clean = clean
         self.run = run
+        self.sandbox = sandbox
         self.facts = detect()
         self.inject = new(self.facts)
         self.layout = load_layout()
@@ -120,7 +133,10 @@ class BuildContext:
     def compile_flags(self):
         cfg = BuildConfig
         arch = cfg.flags_arch.get(self.arch_bits, cfg.flags_arch[64])
-        return (self.mflag + " " + arch + " " + cfg.flags_common).split()
+        # 沙盒开关必须在此显式注入: 否则 user/sandbox.h 的 #ifndef 兜底会让宏恒为 1,
+        # 规格中的构建期验收条件 (OFF 时产物与现状一致) 无法成立。
+        return (self.mflag + " " + arch + " " + cfg.flags_common + " " +
+                cfg.sandbox_define(self.sandbox)).split()
 
     def include_flags(self):
         dirs = [self.repo,
@@ -165,13 +181,14 @@ def _run(inject, argv, step, tool, capture=False, env=None):
 # ---------------------------------------------------------------------------
 def step_asm(ctx, log, cache, name, src, obj):
     inj = ctx.inject
-    argv = (["nasm", "-f", inj.asm_fmt] + inj.asm_defs + inj.nasm_dbg +
+    argv = ([ctx.facts.tools.get("nasm") or "nasm", "-f", inj.asm_fmt] + inj.asm_defs + inj.nasm_dbg +
             ["-i", ctx.repo, "-i", os.path.join(ctx.repo, "kernel", "core"),
              "-o", obj, src])
-    if not cache.needs_compile(src, obj):
+    if cache.command_matches(obj, argv) and not cache.needs_compile(src, obj):
         return obj
     log.begin("ASM", name + ".asm")
     _run(inj, argv, name + ".asm", "nasm")
+    cache.record_command(obj, argv)
     log.ok(os.path.basename(obj))
     return obj
 
@@ -186,10 +203,11 @@ def _compile(ctx, log, cache, src, obj, cxx):
             (BuildConfig.flags_cxx_extra.split() if cxx else []) +
             ["-MMD", "-MF", obj + ".d"] + ctx.include_flags() +
             ["-c", "-o", obj, src])
-    if not cache.needs_compile(src, obj):
+    if cache.command_matches(obj, argv) and not cache.needs_compile(src, obj):
         return obj
     log.begin(tool, os.path.basename(src))
     _run(ctx.inject, argv, os.path.basename(src), tool)
+    cache.record_command(obj, argv)
     log.ok(os.path.basename(obj))
     return obj
 
@@ -207,10 +225,17 @@ def step_cpp(ctx, log, cache, src, obj):
 # ---------------------------------------------------------------------------
 def step_link_kernel(ctx, log, objs):
     inj = ctx.inject
-    argv = (["g++", ctx.mflag] + inj.link_image_base +
+    # -Wl,--allow-multiple-definition 的存留理由 (不要轻易移除):
+    #   MicroPython 的 shared/libc/string0.c 会提供 memcpy/memset/strlen/strcmp 等,
+    #   而内核自有实现位于 kernel/core/string.c 与 kstring.c。该 .o 必然会因
+    #   MicroPython 内部的其他引用被拉入 (非仅因 libc 符号), 两套定义因此并存。
+    # 已消除的部分: 内核自有文件之间曾互相重复定义 strlen/strcmp/memcmp 且语义不一致,
+    # 现已各自唯一归属 (string.c / kstring.c 顶部均有说明)。若将来把 MicroPython libc
+    # 符号也做成可条件排除, 即可整体去掉该标志, 让重复定义重新成为硬错误。
+    argv = ([ctx.facts.tools.get("cxx") or "g++", ctx.mflag] + inj.link_image_base + inj.link_freestanding +
             ["-Wl,-m" + inj.ld_emu, "-T", os.path.join(ctx.repo, "linker.ld"),
              "-nostdlib", "-Wl,--gc-sections", "-Wl,--allow-multiple-definition",
-             "-lgcc", "-o", os.path.join(ctx.output_dir, "kernel.exe")] + objs)
+             "-o", os.path.join(ctx.output_dir, "kernel.exe")] + objs + ["-lgcc"])
     log.begin("LD", "Linking kernel.exe")
     _run(inj, argv, "link_kernel", "g++")
     log.ok("kernel.exe")
@@ -245,12 +270,12 @@ def step_extract_kernel(ctx, log, kernel_exe, tmpdir):
     reloc = os.path.join(tmpdir, "kernel_tmp.exe")
     full = os.path.join(tmpdir, "kernel_full.bin")
     out = os.path.join(ctx.output_dir, "kernel.bin")
-    argv = ["objcopy"]
+    argv = [ctx.facts.tools.get("objcopy") or "objcopy"]
     for sec in inj.objcopy_remove:
         argv += ["--remove-section", sec]
     argv += ["--strip-debug", kernel_exe, reloc]
     _run(inj, argv, "objcopy_strip", "objcopy")
-    _run(inj, ["objcopy", "-O", "binary", reloc, full], "objcopy_bin", "objcopy")
+    _run(inj, [ctx.facts.tools.get("objcopy") or "objcopy", "-O", "binary", reloc, full], "objcopy_bin", "objcopy")
     with open(full, "rb") as fh:
         data = fh.read()
     idx = data.find(ENTRY_MAGIC)
@@ -274,15 +299,11 @@ def step_extract_kernel(ctx, log, kernel_exe, tmpdir):
 # 步骤 2b: MicroPython 子构建 (桩路径或 --with-python 完整构建)
 # ---------------------------------------------------------------------------
 def _mp_make_env(ctx):
-    """MicroPython 子构建在 Windows 上需要注入的环境:
-    - makefile (mkenv.mk) 写死 PYTHON=python3, 本机无 python3 且 Store 的 python
-      别名在 make 子进程里无法激活, 故用 `py` 启动器 (C:\\Windows\\py.exe, 真实 exe) 覆盖;
-    - 依赖 touch/sed/cat 等 Unix 工具, 注入 Git for Windows 的 usr/bin 到 PATH。"""
+    """Use the running Python interpreter; Windows also needs Git's POSIX tools."""
     import shutil as _sh
     env = os.environ.copy()
-    extra = []
+    extra = ['PYTHON="' + sys.executable.replace("\\", "/") + '"']
     if ctx.inject.is_windows():
-        extra = ["PYTHON=py"]
         if _sh.which("touch") is None:
             for cand in ("D:/Git/usr/bin", "C:/Program Files/Git/usr/bin",
                         "C:/Git/usr/bin", "D:/Program Files/Git/usr/bin"):
@@ -293,8 +314,7 @@ def _mp_make_env(ctx):
 
 
 def step_micropython(ctx, log, cache, tmp):
-    """无 --with-python 时编译 mp_stub.c 轻量桩; 有 --with-python 时调用
-    bundle_pt.py --frozen + make 构建 MicroPython 子项目。端口缺失给出指引并中止。"""
+    """Build MicroPython by default; only explicit no-Python builds use the stub."""
     if not ctx.with_python:
         stub_c = os.path.join(ctx.repo, "mp_port", "mp_stub.c")
         obj = os.path.join(tmp, "mp_stub.o")
@@ -314,7 +334,7 @@ def step_micropython(ctx, log, cache, tmp):
         log.ok()
 
     log.begin("MP", "Building MicroPython (make)")
-    make = ctx.facts.tools.get("make") or "mingw32-make"
+    make = ctx.facts.tools.get("make") or "make"
     if ctx.inject.is_windows():
         for cand in ("mingw32-make", "make"):
             p = ctx.facts.resolve_tool([cand])
@@ -322,10 +342,26 @@ def step_micropython(ctx, log, cache, tmp):
                 make = p
                 break
     mp_env, mp_extra = _mp_make_env(ctx)
-    _run(ctx.inject, [make, "-C", port_dir] + mp_extra, "mp_build", "make", env=mp_env)
+    mp_build = getattr(ctx, "mp_build_dir", os.path.join(port_dir, "build"))
+    mp_extra += ["BUILD=" + mp_build.replace("\\", "/"),
+                 "CC=" + (ctx.facts.tools.get("cc") or "gcc").replace("\\", "/"),
+                 "AR=" + (ctx.facts.tools.get("ar") or "ar").replace("\\", "/"),
+                 "NASM_FMT=" + ctx.inject.asm_fmt,
+                 "NASM_DEF=" + " ".join(ctx.inject.asm_defs)]
+    os.makedirs(mp_build, exist_ok=True)
+    signature_path = os.path.join(mp_build, "fsos-toolchain.json")
+    signature = json.dumps(mp_extra, sort_keys=True)
+    try:
+        with open(signature_path, encoding="utf-8") as stream:
+            rebuild = stream.read() != signature
+    except OSError:
+        rebuild = True
+    _run(ctx.inject, [make, "-C", port_dir] + (["-B"] if rebuild else []) + mp_extra,
+         "mp_build", "make", env=mp_env)
+    with open(signature_path, "w", encoding="utf-8") as stream:
+        stream.write(signature)
     log.ok()
 
-    mp_build = os.path.join(port_dir, "build")
     objs = []
     if os.path.isdir(mp_build):
         for fn in sorted(os.listdir(mp_build)):
@@ -352,7 +388,7 @@ def step_modules(ctx, log, tmpdir):
         objs = []
         for s in ("mod_rt.c", m + "_mod.c"):
             obj = os.path.join(tmpdir, "mod_%s_%s.o" % (m, os.path.splitext(s)[0]))
-            argv = (["gcc", "-ffreestanding", "-nostdlib", "-fno-pie",
+            argv = ([ctx.facts.tools.get("cc") or "gcc", "-ffreestanding", "-nostdlib", "-fno-pie",
                      "-fno-stack-protector", "-mno-red-zone",
                      "-fno-asynchronous-unwind-tables", "-Os",
                      "-I", os.path.join(ctx.repo, "user"),
@@ -364,13 +400,13 @@ def step_modules(ctx, log, tmpdir):
             objs.append(obj)
         elf = os.path.join(tmpdir, m + ".elf")
         ld = os.path.join(mod_src, "mod_%s.ld" % m)
-        argv = (["g++", "-nostdlib", "-nodefaultlibs"] + inj.link_image_base +
+        argv = ([ctx.facts.tools.get("cxx") or "g++", "-nostdlib", "-nodefaultlibs"] + inj.link_image_base + inj.link_freestanding +
                 ["-Wl,-m" + inj.ld_emu, "-T", ld, "-Wl,--gc-sections",
-                 "-Wl,--build-id=none", "-lgcc", "-o", elf] + objs)
+                 "-Wl,--build-id=none", "-o", elf] + objs + ["-lgcc"])
         log.begin("MOD", "Linking %s module" % m)
         _run(inj, argv, "link_mod_" + m, "g++")
         mod_path = os.path.join(ctx.output_dir, m.upper() + ".MOD")
-        _run(inj, ["objcopy", "-O", "binary", elf, mod_path],
+        _run(inj, [ctx.facts.tools.get("objcopy") or "objcopy", "-O", "binary", elf, mod_path],
              "objcopy_mod_" + m, "objcopy")
         size = os.path.getsize(mod_path)
         if size > BuildConfig.MOD_MAX_BYTES:
@@ -383,17 +419,9 @@ def step_modules(ctx, log, tmpdir):
 
 def _patch_mod(ctx, mod_path):
     """回填 size/crc32 到模块头 (与 tools/patch_mod.py 同语义, 直接内联避免子进程)。"""
-    with open(mod_path, "r+b") as fh:
-        head = fh.read(20)
-        if len(head) < 20:
-            return
-        size = os.path.getsize(mod_path)
-        fh.seek(12)
-        fh.write(struct.pack("<I", size))
-        with open(mod_path, "rb") as rf:
-            crc = zlib.crc32(rf.read()) & 0xFFFFFFFF
-        fh.seek(16)
-        fh.write(struct.pack("<I", crc))
+    from patch_mod import patch_module
+    patch_module(mod_path)
+
 
 
 # ---------------------------------------------------------------------------
@@ -405,16 +433,25 @@ def step_boot_sectors(ctx, log, kernel_lba, entry, sectors, out_dir):
     loader_asm = os.path.join(ctx.repo, "boot", "loader.asm")
     boot = os.path.join(out_dir, "boot.bin")
     loader = os.path.join(out_dir, "loader.bin")
-    _run(aix, ["nasm", "-f", "bin", "-d", "LOADER_SECTORS=%d" % ctx.loader_sectors,
+    _run(aix, [ctx.facts.tools.get("nasm") or "nasm", "-f", "bin", "-d", "LOADER_SECTORS=%d" % ctx.loader_sectors,
                "-i", ctx.repo, "-i", os.path.join(ctx.repo, "boot"),
                "-o", boot, boot_asm], "boot.asm", "nasm")
     if os.path.getsize(boot) != BuildConfig.BOOT_SECTOR_BYTES:
         raise BuildError("boot_size", "nasm", os.path.getsize(boot))
-    _run(aix, ["nasm", "-f", "bin", "-d", "KERNEL_LBA=%d" % kernel_lba,
+    _run(aix, [ctx.facts.tools.get("nasm") or "nasm", "-f", "bin", "-d", "KERNEL_LBA=%d" % kernel_lba,
                "-d", "KERNEL_ENTRY=0x%X" % entry,
                "-d", "KERNEL_SECTORS=%d" % sectors,
+               # 保存的显示分辨率位于 sysconf 区。历史上 loader.asm 把该 LBA 硬编码为 6020,
+               # 而数据区已从 6000 迁移到 7000 (layout.h LBA_SYSCONF=7020) —— 迁移时漏改了
+               # 引导加载器里的字面量, 导致读到的扇区魔数不匹配、用户设置的分辨率被静默忽略。
+               # 现由 layout.h 注入, 杜绝再次漂移。
+               "-d", "SYSCONF_LBA=%d" % ctx.layout.LBA_SYSCONF,
                "-d", "DEBUG", "-i", ctx.repo, "-i", os.path.join(ctx.repo, "boot"),
                "-o", loader, loader_asm], "loader.asm", "nasm")
+    loader_max = ctx.loader_sectors * 512
+    if os.path.getsize(loader) > loader_max:
+        # 过去 loader.bin 超长会在拼装镜像时被静默截断 (ljust/[:n]), 丢失的尾部无人察觉。
+        raise BuildError("loader_size", "nasm", os.path.getsize(loader))
     log.begin("NASM", "Assembling boot.asm / loader.asm")
     log.ok("boot.bin %dB, loader.bin %dB" %
            (os.path.getsize(boot), os.path.getsize(loader)))
@@ -461,10 +498,10 @@ def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modu
         pad = sectors * 512 - len(kb)
         fh.write(kb + (b"\0" * pad if pad > 0 else b""))
         for key, path in (("CINT", "CINT.MOD"), ("JVM", "JVM.MOD")):
-            if path not in modules:
-                continue
+            if key not in modules:
+                raise BuildError("missing_module_" + key, "image", 1)
             lba = layout["LBA_MOD_" + key]
-            with open(modules[path], "rb") as mf:
+            with open(modules[key], "rb") as mf:
                 m = mf.read()
             m = m.ljust((len(m) + 511) // 512 * 512, b"\0")
             off = lba * 512
@@ -473,6 +510,26 @@ def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modu
             fh.seek(off)
             fh.write(m)
             log.ok("LBA %d: %s (%d bytes)" % (lba, path, len(m)))
+        # ---- 大二进制 (静态 busybox): 写入原始区, 供 Linuxulator 按扇区流式加载 ----
+        big = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "vendor", "busybox.x86_64")
+        if os.path.isfile(big):
+            with open(big, "rb") as bf:
+                bdata = bf.read()
+            hdr_lba = getattr(layout, "LBA_BIGBIN_HDR", 9300)
+            bin_lba = getattr(layout, "LBA_BIGBIN", 9312)
+            nhdr = struct.pack("<4sI", b"FSBI", len(bdata))
+            fh.seek(hdr_lba * 512)
+            fh.write(nhdr.ljust(512, b"\0"))
+            padded = bdata.ljust((len(bdata) + 511) // 512 * 512, b"\0")
+            if (bin_lba * 512) + len(padded) > floppy_size:
+                raise BuildError("bigbin_overflow", "image", bin_lba)
+            fh.seek(bin_lba * 512)
+            fh.write(padded)
+            log.ok("LBA %d: busybox.x86_64 (%d bytes, %d sectors)"
+                   % (bin_lba, len(bdata), len(padded) // 512))
+        else:
+            log.ok("busybox.x86_64 not vendored (skip; run tools/fetch_busybox.py)")
     log.ok("image.img %d bytes (boot + loader + %d kernel sectors + modules)"
            % (floppy_size, sectors))
     return img, sectors, end
@@ -482,6 +539,12 @@ def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modu
 # build 子命令主入口
 # ---------------------------------------------------------------------------
 def build_kernel(ctx):
+    required = ["cc", "cxx", "nasm", "nm", "objcopy"]
+    if ctx.with_python:
+        required += ["make", "ar"]
+    for tool in required:
+        if not ctx.facts.tools.get(tool):
+            raise BuildError("missing_target_tool", tool, EXIT_TOOLS)
     ctx.ensure_dirs()
     if ctx.clean:
         ctx.clean_dirs()
@@ -498,7 +561,7 @@ def build_kernel(ctx):
                              os.path.join(tmp, n + ".obj")))
 
     # 2. 白名单目录 C/C++ 编译
-    for d in ("kernel/core", "kernel/drivers", "user"):
+    for d in ("kernel/core", "kernel/drivers", "user", "platform"):
         dpath = os.path.join(ctx.repo, d)
         for fn in sorted(os.listdir(dpath)):
             s = os.path.join(dpath, fn)

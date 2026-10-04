@@ -4,6 +4,7 @@
 #include "vga.h"
 #include "io.h"
 #include "gfx.h"       // gfx_font_scale() / gfx_scale()
+
 #include <stddef.h>
 // UEFI 无 int10h 时 0xB0000 (VGA/MMIO 窗口) 读回的字形不可靠, 改用内核内置字体
 // (boot/uefi/font8x8.h 的 g_font8x8[96][8], 按 ch-0x20 索引), BIOS/UEFI 路径一致。
@@ -23,7 +24,6 @@ void vga_init(void) {
     gfx_init();            // 统一显示初始化: VBE LFB (640x480x32) 或回退 mode13h
     check_font();
     vga_clear(COL_BLUE);
-
 }
 
 void vga_clear(uint8_t color) {

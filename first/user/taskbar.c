@@ -1,146 +1,111 @@
-// taskbar.c - FSOS concept-style floating Dock
+// FSOS macOS-style Dock. Centered floating, semi-transparent acrylic + magnify.
 #include "taskbar.h"
 #include "gfx.h"
-#include "vga.h"
 #include "cjk.h"
-#include "theme.h"
 #include "theme_api.h"
-#include "kb.h"
 #include "shell.h"
-static void txt(int x,int y,const char*s,uint8_t f,uint8_t b){cjk_ui_text(x,y,s,f,b);}
-static void fill_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_fill_round_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_fill_round_idx(x0,y0,x1,y1,r,c);}
-static void rect_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_round_rect_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_round_rect_idx(x0,y0,x1,y1,r,c);}
-void taskbar_init(void){}
-void taskbar_get_rect(int*x,int*y,int*w,int*h){*x=0;*y=WM_TASKBAR_Y;*w=VGA_W;*h=WM_TASKBAR_H;}
-
-typedef struct { int action; int kind; } dock_item_t;
-static const dock_item_t g_dock[]={{0,ICON_DESKTOP},{6,ICON_SOFTWARE},{ACT_TERMINAL,ICON_TERMINAL},{4,9},{3,ICON_USERMGR},{7,11},{5,ICON_DESKTOP}};
-#define NDOCK ((int)(sizeof(g_dock)/sizeof(g_dock[0])))
-
-// 固定项 action -> g_app[] 下标映射表 (-1 = 非应用项: 开始菜单/电源)
-static int dock_app_ref(int dock_idx){
-    if(dock_idx<0||dock_idx>=NDOCK) return -1;
-    int act=g_dock[dock_idx].action;
-    if(act==ACT_TERMINAL) return 8;             // 终端 = g_app[8]
-    if(act>=0&&act<NAPP) return act;            // 其余固定项 action 即 g_app 下标
-    return -1;
-}
-
-static int icon_tile(void){return 48;}
-static int icon_gap(void){return theme_get_padding(PADDING_MD);}
-static int icon_kind(int i){
-    switch (i) {
-        case 0: return 15;  // 关于
-        case 1: return 1;   // 用户
-        case 2: return 13;  // 时钟
-        case 3: return 14;  // 设置
-        case 4: return 9;   // 开发
-        case 5: return 6;   // 编辑器
-        case 6: return 10;  // 文件管理器
-        case 7: return 11;  // 磁盘工具
-        case 8: return 4;   // 终端
-        default: return ICON_DESKTOP;
-    }
-}
-
-// 合并后的 Dock 项 (固定项与运行项去重并集)
-typedef struct { int action; int kind; int app_ref; int running; int focused; int is_start; } dock_merged_t;
-
-// 构建去重合并列表: 先固定项, 再追加未在固定项中的运行应用, 返回项数
-static int dock_build_merged(dock_merged_t* m){
-    int n=0, focus=wm_get_focus();
-    for(int i=0;i<NDOCK;i++){
-        int ar=dock_app_ref(i);
-        m[n].action=g_dock[i].action;
-        m[n].kind=g_dock[i].kind;
-        m[n].app_ref=ar;
-        m[n].is_start=(g_dock[i].action==0)?1:0;
-        m[n].running=0; m[n].focused=0;
-        if(ar>=0&&ar<NAPP&&g_app[ar].open){
-            m[n].running=1;
-            if(focus==ar&&!g_app[ar].minimized) m[n].focused=1;
-        }
-        if(m[n].is_start&&g_start_open) m[n].focused=1;
-        n++;
-    }
-    for(int i=0;i<NAPP;i++){
-        if(!g_app[i].open) continue;
-        int found=0;
-        for(int j=0;j<n;j++) if(m[j].app_ref==i){found=1;break;}
-        if(found) continue;
-        m[n].action=i; m[n].kind=icon_kind(i); m[n].app_ref=i;
-        m[n].is_start=0; m[n].running=1;
-        m[n].focused=(focus==i&&!g_app[i].minimized)?1:0;
-        n++;
-    }
+#include "icon.h"
+static anim_id_t hover_anim=ANIM_INVALID,press_anim=ANIM_INVALID;
+static int hovered=-1000,pressed=-1000;
+void taskbar_feedback(int action){pressed=action;anim_cancel(press_anim);press_anim=anim_create(ANIM_BUTTON_PRESS,100);}
+static const int pinned[]={6,5,8,4,3};
+static int kind(int app){static const int k[NAPP]={15,1,13,14,9,ICON_KIND_EDITOR,10,11,4,3};return app>=0&&app<NAPP?k[app]:16;}
+static int items(int* out){
+    int n=0;out[n++]=ACT_START;out[n++]=ACT_SEARCH;
+    for(int i=0;i<5;i++)out[n++]=pinned[i];
+    for(int i=0;i<NAPP;i++)if(g_app[i].open){int found=0;for(int j=2;j<n;j++)if(out[j]==i)found=1;if(!found)out[n++]=i;}
     return n;
 }
-
-// 按合并项数计算 Dock 几何 (绘制/命中单一来源)
-static void dock_geometry_n(int nm,int*x,int*y,int*w,int*h){
-    int W=VGA_W;
-    int tile=icon_tile(),gap=icon_gap(),pad=theme_get_padding(PADDING_PANEL);
-    int content=nm*(tile+gap);
-    *w=pad*2+content;
-    if(*w<420)*w=420;
-    int maxw=W-28; if(*w>maxw)*w=maxw;
-    *h=(SCREEN_H>=900)?78:((SCREEN_H>=650)?66:54);
-    *x=(W-*w)/2; *y=WM_TASKBAR_Y+(WM_TASKBAR_H-*h)/2;
+static void geometry(int n,int*x,int*tile){
+    int spacing=theme_get_metric(METRIC_DOCK_ICON_SPACING);
+    int base_size=theme_get_metric(METRIC_DOCK_ICON_SIZE);
+    int total_w=n*(base_size+spacing)+spacing;
+    if(total_w>VGA_W*90/100){
+        int avail=VGA_W*90/100-spacing;
+        tile[0]=avail/n-spacing; if(tile[0]<16)tile[0]=16;
+    } else tile[0]=base_size;
+    *x=(VGA_W-n*(tile[0]+spacing)-spacing)/2+spacing/2;
+    if(*x<0)*x=0;
 }
-
+static int dock_y(void){return SCREEN_H-theme_get_metric(METRIC_DOCK_HEIGHT)-theme_get_metric(METRIC_DOCK_MARGIN_BOTTOM);}
+static int dock_w(int n,int tile){
+    int spacing=theme_get_metric(METRIC_DOCK_ICON_SPACING);
+    return n*(tile+spacing)+spacing;
+}
+static int dock_magnify(int hovered_idx,int base_size,int dist){
+    if(hovered_idx<0||!anim_is_active(hover_anim))return base_size;
+    int factor=theme_get_metric(METRIC_DOCK_MAGNIFY_FACTOR);
+    int prog=anim_get_progress(hover_anim);
+    // Phase 7: 相邻图标连带放大 (decay=0.5, 按距离衰减)
+    int decayed_factor=factor;
+    if(dist>0){
+        // decay^dist ≈ 1/(2^dist), 简化为整数运算
+        int scale=1;
+        for(int d=0;d<dist;d++)scale*=2;
+        decayed_factor=100+(factor-100)/scale;
+    }
+    return base_size+(base_size*decayed_factor/100-base_size)*prog/1000;
+}
+void taskbar_init(void){}
+void taskbar_get_rect(int*x,int*y,int*w,int*h){
+    int list[NAPP+2],n=items(list),tile;geometry(n,x,&tile);
+    int spacing=theme_get_metric(METRIC_DOCK_ICON_SPACING);
+    *w=dock_w(n,tile);*y=dock_y();*h=theme_get_metric(METRIC_DOCK_HEIGHT);
+    *x=(VGA_W-*w)/2;
+}
 void taskbar_draw(int mx,int my){
-    dock_merged_t m[NDOCK+NAPP];
-    int nm=dock_build_merged(m);
-    int x,y,w,h;dock_geometry_n(nm,&x,&y,&w,&h);
-    uint8_t fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT),accent=theme_get_color_idx(COLOR_ACCENT);
-    // macOS 玻璃 Dock: 毛玻璃(Dock 区域背景模糊) + 半透明深色面板 + 亮描边 + 顶部内高光
-    int dock_r = theme_get_radius(RADIUS_PANEL_T);
-    int blur = theme_get_blur_radius();
-    if(blur>0){
-        gfx_blur_rgb(x,y,x+w-1,y+h-1,blur);                 // 背景模糊
-        gfx_fill_round_rgb_alpha(x,y,x+w,y+h,dock_r, 14,18,30, 150);   // 较低 alpha 让模糊背景透出
-    } else {
-        gfx_fill_round_rgb_alpha(x,y,x+w,y+h,dock_r, 14,18,30, 176);   // 8bpp/性能不足降级: 半透明纯色
+    int list[NAPP+2],n=items(list),x,tile;geometry(n,&x,&tile);
+    int hit=taskbar_hit_action(mx,my);if(hit!=hovered){hovered=hit;anim_cancel(hover_anim);hover_anim=anim_create(ANIM_HOVER,120);}
+    int spacing=theme_get_metric(METRIC_DOCK_ICON_SPACING);
+    int dw=dock_w(n,tile),dx=(VGA_W-dw)/2,dy=dock_y(),dh=theme_get_metric(METRIC_DOCK_HEIGHT);
+    uint8_t bg=theme_get_color_idx(COLOR_BG_TASKBAR),fg=theme_get_color_idx(COLOR_FG),accent=theme_get_color_idx(COLOR_ACCENT);
+    uint8_t r,g,b;gfx_idx_rgb(bg,&r,&g,&b);
+    int rad=theme_get_radius(RADIUS_PANEL_T);
+    if(gfx_is_lfb())gfx_fill_round_rgb_alpha(dx,dy,dx+dw-1,dy+dh-1,rad,r,g,b,theme_get_surface_alpha());
+    else gfx_fill_round_idx(dx,dy,dx+dw-1,dy+dh-1,rad,bg);
+    uint8_t sr,sg,sb;gfx_idx_rgb(theme_get_color_idx(COLOR_SHADOW),&sr,&sg,&sb);
+    if(gfx_is_lfb())gfx_fill_round_rgb_alpha(dx+2,dy+4,dx+dw-1,dy+dh+2,rad,sr,sg,sb,80);
+    // Phase 7: 找到悬停图标索引用于相邻放大
+    int hover_idx=-1;
+    if(hovered>=0){
+        for(int i=0;i<n;i++)if(list[i]==hovered){hover_idx=i;break;}
     }
-    gfx_round_rect_rgb_aa(x,y,x+w,y+h,dock_r, 104,124,158);
-    gfx_fill_rgb_alpha(x+8,y+2,x+w-8,y+3, 255,255,255, 30);
-    uint8_t ar,ag,ab; gfx_idx_rgb(accent,&ar,&ag,&ab);
-    int tile=icon_tile(),gap=icon_gap(),cur=x+12,iy=y+(h-34)/2;
-    for(int i=0;i<nm;i++){
-        if(cur+tile>x+w-8) break;
-        int hv=(mx>=cur&&mx<cur+tile&&my>=y&&my<y+h);
-        if(m[i].focused)      gfx_fill_round_rgb_alpha(cur,y+6,cur+tile,y+h-6,14,ar,ag,ab,70);   // 焦点: 强调蓝高亮
-        else if(hv)           gfx_fill_round_rgb_alpha(cur,y+6,cur+tile,y+h-6,14,255,255,255,34); // 悬停: 白色高亮
-        if(m[i].is_start){
-            int q=10;
-            fill_round(cur+17,y+19,cur+17+q,y+29,3,m[i].focused?fg:soft);
-            fill_round(cur+31,y+19,cur+31+q,y+29,3,m[i].focused?fg:soft);
-            fill_round(cur+17,y+33,cur+17+q,y+43,3,m[i].focused?fg:soft);
-            fill_round(cur+31,y+33,cur+31+q,y+43,3,m[i].focused?fg:soft);
-        } else {
-            draw_icon_big(m[i].kind,cur+8,iy,34);
+    for(int i=0;i<n;i++){
+        int xx=dx+spacing/2+i*(tile+spacing),act=list[i];
+        int active=act==ACT_START?g_start_open:act>=0&&wm_get_focus()==act&&!g_app[act].minimized;
+        int hover=mx>=xx&&mx<xx+tile&&my>=dy&&my<dy+dh;
+        int size=tile;
+        // Phase 7: 悬停图标及相邻图标连带放大
+        if(hover_idx>=0){
+            int dist=i-hover_idx;if(dist<0)dist=-dist;
+            if(dist<=2)size=dock_magnify(act,tile,dist);
         }
-        // 运行指示: 所有运行中应用底部小圆点 (含最小化)
-        if(m[i].running) gfx_disc_aa(cur+tile/2,y+h-9,2,ar,ag,ab);
-        cur+=tile+gap;
-        if(i==NDOCK-1&&nm>NDOCK){   // 固定项与运行项分隔线
-            gfx_line_aa(cur-2,y+14,cur-2,y+h-14,96,116,150);cur+=6;
+        if(act==pressed&&anim_is_active(press_anim))size-=2;
+        if(size<10)size=10;
+        int ix=xx+(tile-size)/2,iy=dy+(dh-size)/2;
+        if(active||hover){
+            uint8_t hl=theme_get_color_idx(active?COLOR_ACCENT_SOFT:COLOR_HOVER);
+            uint8_t hr,hg,hb;gfx_idx_rgb(hl,&hr,&hg,&hb);
+            if(gfx_is_lfb())gfx_fill_round_rgb_alpha(xx,dy+2,xx+tile-1,dy+dh-3,6,hr,hg,hb,active?200:120);
+            else gfx_fill_round_idx(xx,dy+2,xx+tile-1,dy+dh-3,6,hl);
+        }
+        if(act==ACT_START)draw_icon_big(16,ix,iy,size);
+        else if(act==ACT_SEARCH)draw_icon_big(ICON_KIND_SEARCH,ix,iy,size);
+        else draw_icon_big(kind(act),ix,iy,size);
+        if(act>=0&&g_app[act].open){
+            int dot_x=xx+tile/2,dot_y=dy+dh-4;
+            gfx_fill_round_idx(dot_x-2,dot_y-1,dot_x+2,dot_y+1,1,active?accent:fg);
         }
     }
 }
-
-
-int taskbar_hit_action(int mx, int my){
-    dock_merged_t m[NDOCK+NAPP];
-    int nm=dock_build_merged(m);
-    int x,y,w,h; dock_geometry_n(nm,&x,&y,&w,&h);
-    if(mx<x || mx>x+w || my<y || my>y+h) return -1;
-    int tile=icon_tile(), gap=icon_gap(), cur=x+12;
-    for(int i=0;i<nm;i++){
-        if(cur+tile>x+w-8) break;
-        if(mx>=cur && mx<cur+tile) return m[i].action;
-        cur+=tile+gap;
-        if(i==NDOCK-1&&nm>NDOCK) cur+=6;
+int taskbar_hit_action(int mx,int my){
+    int list[NAPP+2],n=items(list),x,tile;geometry(n,&x,&tile);
+    int spacing=theme_get_metric(METRIC_DOCK_ICON_SPACING);
+    int dw=dock_w(n,tile),dx=(VGA_W-dw)/2,dy=dock_y(),dh=theme_get_metric(METRIC_DOCK_HEIGHT);
+    if(my<dy||my>=dy+dh||mx<dx||mx>=dx+dw)return -1;
+    for(int i=0;i<n;i++){
+        int xx=dx+spacing/2+i*(tile+spacing);
+        if(mx>=xx&&mx<xx+tile)return list[i];
     }
     return -1;
 }

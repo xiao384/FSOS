@@ -17,7 +17,12 @@
    - `host/backend_pyside6.py` — PySide6 桌面窗口（**按你的建议，用 PySide6 取代了原 tkinter**）
    - `core/backend.py:CliBackend` — 纯命令行（无 GUI 依赖，用于测试/无界面环境）
 3. **内核兼容性**。所有被打包进内核的源码（core + pkg + kernel）满足：
-   - 不使用 f-string / `str.format` / `%` 格式化（MicroPython 处于 `ROM_LEVEL_MINIMUM`）；
+   - 不使用 f-string / `%` 格式化（MicroPython 处于 `ROM_LEVEL_MINIMUM`：
+     前者是 SyntaxError，后者因关闭 `MICROPY_PY_BUILTINS_STR_OP_MODULO` 而
+     抛 TypeError）；`tools/bundle_pt.py` 的 `check_mp_compat()` 在打包时
+     静态拦截这两类写法，避免再次出错；
+   - 不使用 `str.format`（同样不在 ROM_LEVEL_MINIMUM 的字符串方法集里），
+     需要拼接时一律用 `+` 与 `str()`；
    - 不依赖非内置模块（`os/json/platform/subprocess/time` 一律 `try/except ImportError` 探测）；
    - 解码 zip 与 base64 用本项目自带的纯 Python 实现（`pkg/inflate.py`、`pkg/b64.py`），
      因为内核 MicroPython 没有 `zlib`/`binascii`/`zipfile`。
@@ -33,7 +38,8 @@ apps/pt/
 │   ├── config.py       # 全局状态 (config 对象) + krn/fs 插槽
 │   ├── backend.py      # 后端接口 + CliBackend
 │   ├── ptos.py         # SYSTEM_OS 类 (原 system_os.py 改造, 对话框走后端)
-│   └── commands.py     # 命令分发 (原 commands.py 改造, 新增包管理命令)
+│   ├── commands.py     # 命令分发 (原 commands.py 改造, 新增包管理命令)
+│   └── fs_host.py      # 宿主机文件区 (os 实现, 删除进 .trash 回收站)
 ├── pkg/                # 包格式 (宿主机/内核共用)
 │   ├── b64.py          # 纯 Python base64
 │   ├── inflate.py      # 纯 Python DEFLATE 解压
@@ -52,7 +58,7 @@ apps/pt/
 │   └── main_host.py    # 宿主机入口 (python main_host.py / --cli)
 ├── packages/           # 随内核内嵌的示例包
 │   └── hello/          #   main.py + README.TXT (+ PKG.DESC 描述)
-└── users_data.json     # 用户库 (与原项目同结构)
+└── users_data.json     # 宿主机登录用的演示数据 (非真实凭据, 见下)
 ```
 
 ---
@@ -63,7 +69,7 @@ apps/pt/
 |---|---|
 | `ui.py` 用 `tk.Toplevel/after` 做登录与主窗口切换 | `host/ui_pyside6.py` 用 `QApplication/QDialog/QMainWindow`，单窗口 |
 | `system_os.py` 内嵌大量 `tk` 对话框 | `core/ptos.py` 改调 `backend` 接口，业务逻辑与 GUI 解耦 |
-| `theme.py` 导出 tk 小部件工厂 | `host/theme.py` 导出配色表 + QSS（`objectName` 统一套色） |
+| `theme.py` 导出 tk 小部件工厂 | `host/theme.py` 导出配色表 + QSS（按 `QWidget` 类型选择器统一套色） |
 | `Auto-output` 用 `pyautogui/pyperclip` | 桌面自动化留在 `backend_pyside6.paste()`，内核/CLI 后端返回"不可用" |
 | 文件操作直接 `os` | 经 `config.fs`（宿主机 `HostFS` / 内核 `KrnFS`） |
 | 无包管理 | 新增 `unzip / install / pkg / run` 命令 |
@@ -84,6 +90,13 @@ users [list|add|modify|delete]          sudo [root|<cmd>]
 open <路径>  ls  pwd  cd <路径>  mkdir <路径>  rm <文件>
 auto-output <1|2>                       reboot bash
 theme <dark|light>                      切换终端配色 (仅宿主机 PySide6 版有效)
+---- 系统终端补齐 (内核 krn 桥能力) ----
+whoami                                  当前身份 (内核: 登录会话用户)
+hostname [名字]                         查看 / 设置主机名
+drivers                                 列出内核已注册驱动
+cat <文件>                              直接查看文件内容
+reboot                                  重启系统 (root, 需确认)
+cls                                     clear 的别名
 ---- 包管理 ----
 pkg list                                列出内嵌包与已安装包
 pkg remove <包名>                       卸载
@@ -95,11 +108,24 @@ run build.sh                           逐行执行 FSOS Shell 脚本
 run HELLO.ELF                          启动 Linux PIE ELF
 ```
 
-> **配色切换**：`theme dark` / `theme light` 在内核版（ASCII 终端）仅记录偏好并提示，
-> 在宿主机 PySide6 版会**立即实时换肤**。`theme.py` 提供 `dark` / `light` 两套，
-> `get_theme()` 优先返回手动选定的主题（`config.theme`），未指定时跟随系统。
+> **配色切换**：`theme dark` / `theme light` 在内核版（ASCII 终端）与纯 CLI 版
+> 只把选择记到 `config.theme`（内核屏没有 GUI 可换肤），在宿主机 PySide6 版会
+> **立即实时换肤** —— 后者由 `host/ui_pyside6.py` 通过
+> `core.commands.register_theme_hook()` 注入换肤回调，`core/` 本身不 import
+> 任何 `host.*`（内核拼合版没有 host 模块，残留调用会 NameError）。
+> `theme.py` 提供 `dark` / `light` 两套，`get_theme()` 优先返回手动选定的主题
+> （`config.theme`），未指定时跟随系统。
 > 原项目的 `Better terminal_dark.py` 旧文件**不在同步清单内**，本仓库不使用它。
->
+
+> **演示凭据（重要）**：本目录的 `users_data.json` 只服务于**宿主机** PySide6 版
+> 的登录/用户管理演示，是**演示数据, 不是真实凭据**，也没有安全保证：
+> 两个账户的密码都是明文占位串 `<demo-disabled>`（故意不可当作口令使用，
+> 也不会被当成"默认密码"）。本项目**有意**不做口令哈希，明文存储是产品决定；
+> 真要用宿主机版，请自行修改该文件的密码。
+> 内核版终端不使用它 —— 内核账户由 `krn.users()` / `kernel/core/user.c` 管理，
+> 默认账号见 `first/README.md`。
+> `_upstream/users_data.json` 是原项目的逐字节镜像（由 `sync_pt.py` 校验），
+> 不参与运行，不要拿它当配置。
 
 内核里 `install hello` 会从内嵌包解出 `main.py` / `README.TXT` 到文件区，
 `run hello` 再执行其入口。
@@ -122,7 +148,8 @@ python tools/bundle_pt.py --frozen
 python pack_iso.ps1
 ```
 
-测试：`python tools/test_pt.py`（34 项自检，无需任何 GUI 依赖）。
+测试：`python tools/test_pt.py`（宿主机 CPython 下运行，逐项自检上述模块、
+命令分发与拼合产物 `pyroot/bt.py` 的端到端运行，无需任何 GUI 依赖）。
 
 ---
 
@@ -146,8 +173,17 @@ python pack_iso.ps1
 
 ## 六、内核限制（已知约束）
 
-- 文件区为扁平命名空间，单文件 <= 4KB，最多 16 个文件，文件名 <= 24 字符，
-  且只能存文本（以首个 NUL 截断）。因此包内二进制文件无法放入。
-- `pkg remove` 在内核里实际是"清空文件 + 从索引移除"（目录项仍占用一个槽位），
-  因为内核 `krn` 没有删除文件的接口；宿主机 `HostFS` 走 `.trash` 回收站。
-- 超过上述上限的包无法安装，install 会明确报错而不是静默截断。
+- **文件区真实上限**（唯一定义在 `kernel/core/filesys.h`，并由 `krn_bridge.c`
+  暴露给 Python）：扁平命名空间，**单文件 <= 16KB**（`FS_MAX_SIZE`，
+  `FS_FILE_SECS=32` 扇区），**最多 64 个文件**（`FS_MAX_FILES`），
+  文件名 <= 23 字符（`FS_NAME_SZ=24` 含 NUL），且文本模式只能存文本
+  （以首个 NUL 截断；ELF 等二进制走 `fs_read_bin/fs_write_bin`）。
+- **打包器的额外限制**（`pkg/ptpkg.py` 的常量，比文件区更保守，安装时会先行
+  校验并明确报错，而不是静默截断）：单个包最多 16 个文件
+  （`install_zip` 的条目数检查），单文件 <= 4KB（`MAX_FILE_BYTES`）。
+  即：16KB 的单文件用 `cat`/编辑器没问题，但用 `install` 装包会被拒。
+- `pkg remove` / `rm` 在内核里是**真正删除**：`krn.del_file()`
+  （`krn_bridge.c` → `fs_remove()`）会释放目录项与数据槽位，
+  `KrnFS.delete()` 直接调它；宿主机 `HostFS` 则移入 `.trash` 回收站。
+  （早期文档说"内核没有删除文件的接口、只能清空内容"，已过期。）
+- 上述上限之外的情况 `install` / `unzip` 都会明确报错而不是静默截断。

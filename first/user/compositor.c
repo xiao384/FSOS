@@ -4,6 +4,9 @@
 // 设计依据: .codeartsdoer/specs/gui_framework/design.md 2.4.1
 #include "compositor.h"
 #include "gfx.h"       // gfx_flip
+#include "theme_api.h"  // Theme revision invalidates cached surfaces.
+#include "surface_cache.h" // Phase 5: Surface Cache
+#include "idt.h"       // get_ticks for FPS monitoring
 
 // ---- 内部状态 ----
 static rect_t  g_regions[DIRTY_REGION_MAX];
@@ -14,6 +17,15 @@ static draw_callback_t g_draw_all = 0;
 // 屏幕尺寸缓存 (避免每帧查询)
 static int g_screen_w = 0;
 static int g_screen_h = 0;
+
+// Count actual compositions. Idle ticks never increase effects or override user choice.
+static uint32_t g_frame_count,g_fps_sample_start,g_theme_revision;
+static int g_fps;
+void compositor_tick_fps(void) {
+    uint32_t now=get_ticks(),elapsed=now-g_fps_sample_start;
+    if(elapsed>=1000){g_fps=(int)((uint64_t)g_frame_count*1000/elapsed);g_frame_count=0;g_fps_sample_start=now;}
+}
+int compositor_get_fps(void){return g_fps;}
 
 // ---- 矩形辅助 ----
 static int rects_overlap(const rect_t* a, const rect_t* b) {
@@ -39,6 +51,11 @@ void compositor_init(draw_callback_t draw_all) {
     g_draw_all = draw_all;
     g_screen_w = gfx_width();
     g_screen_h = gfx_height();
+    // Phase 5: 初始化 Surface Cache + 帧率监测
+    surface_cache_init(gfx_is_lfb());
+    g_frame_count = 0;
+    g_fps_sample_start = get_ticks();
+    g_fps=0;g_theme_revision=theme_get_revision();
 }
 
 void compositor_invalidate(int x, int y, int w, int h) {
@@ -71,6 +88,9 @@ void compositor_invalidate_all(void) {
 }
 
 int compositor_has_dirty(void) {
+    if(g_theme_revision!=theme_get_revision()) {
+        g_theme_revision=theme_get_revision();surface_cache_clear();compositor_invalidate_all();
+    }
     return g_full_invalidate || g_count > 0;
 }
 
@@ -110,11 +130,24 @@ void compositor_merge(void) {
                     g_regions[j] = g_regions[g_count - 1];
                     g_count--;
                     merged = 1;
-                    if (g_count <= 1) return;
+                    if (g_count <= 1) goto merge_done;
                     break;
                 }
             }
             if (merged) break;
+        }
+    }
+
+merge_done:
+    // Phase 5: 脏区域覆盖超过屏幕 70% 时退化为全屏重绘
+    {
+        long total_area = 0;
+        long screen_area = (long)g_screen_w * g_screen_h;
+        for (int i = 0; i < g_count; i++) {
+            total_area += (long)g_regions[i].w * g_regions[i].h;
+        }
+        if (screen_area > 0 && total_area * 10 >= screen_area * 7) {
+            compositor_invalidate_all();
         }
     }
 }
@@ -126,19 +159,23 @@ void compositor_clear(void) {
 
 void compositor_compose(void) {
     if (!g_draw_all) return;
-    if (!compositor_has_dirty()) return;
-
-    if (g_full_invalidate) {
-        // 全屏绘制
-        g_draw_all(0);
-    } else {
-        // 合并后遍历脏区域绘制
-        compositor_merge();
-        for (int i = 0; i < g_count; i++) {
-            g_draw_all(&g_regions[i]);
-        }
+    if (!compositor_has_dirty()) {
+        // Phase 5: 即使无脏区域也推进帧率监测
+        compositor_tick_fps();
+        return;
     }
+
+    // Merge may promote damage to a full redraw; check after merging.
+    compositor_merge();
+    rect_t regions[DIRTY_REGION_MAX];int count=g_count,full=g_full_invalidate;
+    for(int i=0;i<count;i++)regions[i]=g_regions[i];
+    // Consume before callbacks so invalidation raised while drawing survives.
     compositor_clear();
+    if(full)g_draw_all(0);
+    else for(int i=0;i<count;i++)g_draw_all(&regions[i]);
+    g_frame_count++;
+    // Record actual rendered frames; preserve the user's effects preference.
+    compositor_tick_fps();
 }
 
 void compositor_flip(void) {

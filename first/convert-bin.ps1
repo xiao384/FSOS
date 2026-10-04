@@ -1,5 +1,6 @@
 Add-Type -AssemblyName System.Drawing
-$out = "e:\project\clion\project_system\first\output\fbverify"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$out = Join-Path $ScriptDir "output\fbverify"
 $pal = New-Object 'byte[][]' 256
 for ($i = 0; $i -lt 256; $i++) { $pal[$i] = @(0,0,0) }
 function SetPal($idx,$r,$g,$b) { $pal[$idx] = @([byte]([Math]::Min(63,$r)*255/63), [byte]([Math]::Min(63,$g)*255/63), [byte]([Math]::Min(63,$b)*255/63)) }

@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # first project - MinGW 构建脚本 (薄转发壳, 转发到 fsos.py build)
 #
 # 原实现: 465 行 PowerShell 构建编排 (NASM + GCC + LD + objcopy + 模块链接)。
@@ -13,7 +13,8 @@
 #   -Arch x86        : 32 位保护模式内核  -> --arch x86
 #   -Clean           : 清理后全量构建     -> --clean
 #   -Run             : 构建后启动 QEMU    -> --run
-#   -WithPython      : 链接 MicroPython   -> --with-python
+#   -NoPython        : 轻量桩构建 (不链接 MicroPython) -> --no-python
+#                       默认(无开关)交付构建已接入 MicroPython 运行时
 #
 # 注意: PowerShell 5.1 的 -Clean 会触发 Remove-Item bug,
 #       建议手动清理目录后用不带 -Clean 的构建。
@@ -23,21 +24,33 @@ param(
     [string]$Arch = "x64",
     [switch]$Clean,
     [switch]$Run,
-    [switch]$WithPython
+    [switch]$WithPython,
+    [switch]$NoPython
 )
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $FsosPy = Join-Path $ScriptDir "tools\fsos.py"
 
-# 定位 Python: 优先 PATH, 回退到已知安装位置
+# 定位 Python: 优先 PATH, 再试 py 启动器, 最后搜用户级/全局安装目录 (不绑定用户名)
 $py = Get-Command python -ErrorAction SilentlyContinue
 if (-not $py) {
-    $pyCands = @(
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\python.exe",
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe",
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+    $py = Get-Command py -ErrorAction SilentlyContinue
+}
+if (-not $py) {
+    $pyCands = @()
+    $pyRoots = @(
+        "$env:LOCALAPPDATA\Programs\Python",
+        "$env:ProgramFiles\Python",
+        "${env:ProgramFiles(x86)}\Python"
     )
+    foreach ($v in @("Python314", "Python313", "Python312", "Python311", "Python310", "Python39")) {
+        foreach ($root in $pyRoots) {
+            if (-not $root) { continue }
+            $c = Join-Path $root "$v\python.exe"
+            if (Test-Path $c) { $pyCands += $c }
+        }
+    }
     foreach ($c in $pyCands) {
         if (Test-Path $c) { $py = [PSCustomObject]@{ Source = $c }; break }
     }
@@ -51,7 +64,9 @@ if (-not $py) {
 $cmdArgs = @("--platform", "win32", "build", "--arch", $Arch)
 if ($Clean)     { $cmdArgs += "--clean" }
 if ($Run)       { $cmdArgs += "--run" }
-if ($WithPython) { $cmdArgs += "--with-python" }
+# 默认交付构建已接入运行时; -NoPython 才退回轻量桩构建 (与 fsos.py 语义一致)。
+# 保留 -WithPython 开关仅为向后兼容, 其行为与默认一致。
+if ($NoPython)   { $cmdArgs += "--no-python" }
 
 Write-Host ("[build-mingw] Forwarding to fsos.py {0} ..." -f ($cmdArgs -join ' ')) -ForegroundColor Cyan
 & $py.Source $FsosPy @cmdArgs

@@ -8,6 +8,8 @@
 #include "mod_abi.h"
 #include "ata.h"
 #include "kheap.h"
+#include "pmm.h"
+#include "paging.h"
 #include "filesys.h"
 #include "io.h"
 #include "idt.h"       // get_ticks() (PIT, 1ms/次)
@@ -70,7 +72,7 @@ static int   sc_file_exists(const char* name) {
         if (mod_strcmp(names[i], name) == 0) return 1;
     return 0;
 }
-static void  sc_log(const char* s) { while (*s) s_putc(*s++); }
+static void  sc_log(const char* s) { while (*s) console_emit(*s++); }
 static uint64_t sc_tick_ms(void) { return (uint64_t)get_ticks(); } // PIT 毫秒计数
 
 static uint32_t g_exec_deadline = 0;
@@ -79,6 +81,11 @@ static int sc_poll(void) {
     if ((int32_t)(get_ticks() - g_exec_deadline) >= 0) return -1;
     return 0;
 }
+
+// 公开接口: 供 lang.c Python 路径对齐 C/C++ 模块的 10 秒超时预算 (spec 5.2.8 / task 4.8)
+void module_exec_begin(uint32_t timeout_ms) { g_exec_deadline = get_ticks() + timeout_ms; }
+void module_exec_end(void)                  { g_exec_deadline = 0; }
+int  module_exec_expired(void)              { return sc_poll(); }
 
 // IEEE 802.3 CRC32 (供模块完整性校验)
 static uint32_t mod_crc32(const uint8_t* data, uint32_t len) {
@@ -112,58 +119,39 @@ static mod_syscalls_t g_sc = {
 // ---- 载入并运行 ----
 static int do_load(const char* which, uintptr_t va, uint32_t lba,
                    const char* src, const char* proc_name) {
-    char* p = (char*)va;
-
-    // 1) 先读首扇区拿到头部
-    if (ata_read_sectors(lba, 1, (void*)va) != 0) {
-        s_putc('!'); sc_log(which); sc_log(" module read FAIL\r\n");
-        return -3;
+    /* Fixed virtual addresses do not require physical RAM at 1/2GB.
+       Back only the validated payload with owned physical pages. */
+    uint64_t sector[64];
+    if(ata_read_sectors(lba,1,sector)!=0){sc_log("Module read failed\n");return -3;}
+    mod_header_t header=*(mod_header_t*)sector;
+    if(header.magic!=MOD_MAGIC||header.version!=MOD_ABI_VERSION){sc_log("Module ABI/header mismatch\n");return -4;}
+    if(header.size<MOD_HDRSZ||header.size>2u*1024u*1024u||
+       header.entry_off<MOD_HDRSZ||header.entry_off>=header.size){sc_log("Invalid module size/entry\n");return -5;}
+    unsigned pages=(header.size+4095u)/4096u,mapped=0;
+    int rc=-3;
+    for(;mapped<pages;mapped++){
+        uint64_t frame=pmm_alloc_frame();
+        if(!frame)break;
+        if(paging_map_4k(va+(uint64_t)mapped*4096,frame,PG_RW|PG_OWNED)!=0){pmm_free_frame(frame);break;}
     }
-    mod_header_t* h = (mod_header_t*)va;
-    if (h->magic != MOD_MAGIC) {
-        sc_log(which); sc_log(" module magic mismatch (not loaded?)\r\n");
-        return -4;
+    if(mapped!=pages){sc_log("Module memory allocation failed\n");goto cleanup;}
+    if(ata_read_chunked(lba,(header.size+511u)/512u,(void*)va)!=0){sc_log("Module read failed\n");goto cleanup;}
+    for(unsigned i=0;i<MOD_HDRSZ;i++)if(((const unsigned char*)va)[i]!=((const unsigned char*)&header)[i]){
+        sc_log("Module header changed during load\n");goto cleanup;
     }
-    if (h->version != MOD_ABI_VERSION) {
-        sc_log(which); sc_log(" module ABI version mismatch\r\n");
-        return -5;
+    if(header.crc32!=mod_crc32((const uint8_t*)va+MOD_HDRSZ,header.size-MOD_HDRSZ)){
+        sc_log("Module CRC mismatch\n");rc=-6;goto cleanup;
     }
-
-    // 2) 按头部 size 计算需载入扇区数 (无 size 则读满 MOD_SECTORS 作为上界)
-    uint32_t total = MOD_SECTORS;
-    if (h->size != 0) {
-        uint32_t s = (h->size + 511) / 512;
-        if (s > MOD_SECTORS) s = MOD_SECTORS;
-        total = s;
+    (void)which;
+    g_exec_deadline=get_ticks()+10000;
+    rc=((mod_entry_t)(uintptr_t)(va+header.entry_off))(&g_sc,src,proc_name);
+    g_exec_deadline=0;
+cleanup:
+    for(unsigned i=0;i<mapped;i++){
+        volatile unsigned char*p=(volatile unsigned char*)(va+(uint64_t)i*4096);
+        for(unsigned j=0;j<4096;j++)p[j]=0;
+        paging_unmap_4k(va+(uint64_t)i*4096);
     }
-
-    // 3) 仅清零"实际使用的区域"(GB 级窗口下避免清零整段), 再整块读入 blob
-    for (uint64_t i = 0; i < (uint64_t)total * 512; i++) p[i] = 0;
-    if (ata_read_chunked(lba, total, (void*)va) != 0) {
-        s_putc('!'); sc_log(which); sc_log(" module read FAIL\r\n");
-        return -3;
-    }
-
-    // 4) 可选 CRC32 校验 ([MOD_HDRSZ, size))
-    if (h->crc32 != 0 && h->size > MOD_HDRSZ) {
-        uint32_t c = mod_crc32((const uint8_t*)va + MOD_HDRSZ, h->size - MOD_HDRSZ);
-        if (c != h->crc32) {
-            sc_log(which); sc_log(" module CRC mismatch\r\n");
-            return -6;
-        }
-    }
-
-    // 5) 跳入入口执行
-    typedef int (*entry_fn_t)(const void*, const char*, const char*);
-    entry_fn_t entry = (entry_fn_t)(uintptr_t)(va + h->entry_off);
-    // 解释器是协作式的：模块循环通过 sc->poll() 检查时间预算，
-    // 防止一个错误的 while(1) 把整个桌面线程永久锁死。
-    g_exec_deadline = get_ticks() + 10000;
-    int rc = entry(&g_sc, src, proc_name);
-    g_exec_deadline = 0;
-
-    // 6) 运行后释放: 仅清零实际使用区域, 空闲内核零占用
-    for (uint64_t i = 0; i < (uint64_t)total * 512; i++) p[i] = 0;
     return rc;
 }
 

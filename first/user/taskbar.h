@@ -10,6 +10,7 @@
 // ==================== 任务栏接口 ====================
 
 void taskbar_init(void);
+void taskbar_feedback(int action);
 void taskbar_draw(int mx, int my);
 
 // 返回任务栏固定入口命中的动作；-1 表示未命中。

@@ -4,7 +4,7 @@
 //   用户卡: 头像 + 名称 + 在线指示 + 时间 + 日期(含星期)
 //           + 三枚动作按钮 (切换用户 / 锁定 / 电源)
 //   系统信息: 内存使用 / 磁盘使用 (标签 + 真实数值 + 进度条) / 网络连接
-//   快捷操作: Wi-Fi / 蓝牙 / 夜间模式 开关
+//   快捷操作: 网络 / 蓝牙 / 夜间模式 开关
 //   收起面板
 //
 // 说明:
@@ -27,11 +27,15 @@
 #include "layout.h"
 #include "user.h"
 #include "wm.h"
+#include "net.h"
+#include "bt.h"
 #include <stdint.h>
 
 // ==================== 状态 ====================
 static int g_target = 0, g_open = 0;
 static int g_wifi = 1, g_bt = 0, g_night = 0;
+static net_status_t g_nst;                       // 网络状态缓存 (绘制/命中时刷新)
+static int g_bt_dev = 0;                         // 蓝牙已发现设备数 (缓存)
 static anim_id_t g_anim = ANIM_INVALID;
 static uint32_t g_disk_used_kb = 0, g_disk_total_kb = 1;   // 磁盘统计缓存
 
@@ -237,10 +241,25 @@ static void refresh_disk(void) {
     if (g_disk_total_kb == 0) g_disk_total_kb = 1;
 }
 
+// 开关表示协议栈启用状态；连接状态单独显示。
+static void refresh_net(void) {
+    net_get_status(&g_nst);
+    g_wifi = g_nst.nic_present && g_nst.enabled;
+}
+
+// 拉取真实蓝牙状态
+static void refresh_bt(void) {
+    bt_status_t st;
+    bt_get_status(&st);
+    g_bt = st.powered ? 1 : 0;
+    g_bt_dev = st.n_devices;
+}
+
 void sidebar_init(void) {
-    g_target = g_open = 1;   // 默认展开 (首次进入桌面即呈现控制面板)
+    g_target = g_open = 0;   // 默认展开 (首次进入桌面即呈现控制面板)
     g_anim = ANIM_INVALID;
-    g_wifi = 1; g_bt = 0;
+    refresh_net();
+    refresh_bt();
     g_night = (theme_get_mode() == THEME_MODE_DARK) ? 1 : 0;   // 与系统主题同步
     refresh_disk();
 }
@@ -254,9 +273,7 @@ void sidebar_toggle(void) { sidebar_set_open(!g_target); }
 int sidebar_is_open(void) { return g_target || g_anim != ANIM_INVALID; }
 
 void sidebar_toggle_rect(int* x, int* y, int* w, int* h) {
-    // 热区 = 顶栏右侧状态簇 (wifi/音量/电池/日期时间), macOS 控制中心交互习惯
-    *x = desktop_topbar_cluster_x() - 22; *y = 0;
-    *w = VGA_W - *x - 10; *h = desktop_topbar_h();
+    *w=VGA_W>=600?140:64;*x=VGA_W-*w;*y=WM_TASKBAR_Y;*h=WM_TASKBAR_H;
 }
 
 static int prog(void) {
@@ -327,7 +344,7 @@ void sidebar_draw(int mx, int my) {
 
     uint8_t sr, sg, sb; rgb2(success, &sr, &sg, &sb);
     drgb(tx0 + 3, row2 + cw / 2, 3, sr, sg, sb);
-    txt(tx0 + 12, row2, "在线", success, panel);
+    txt(tx0 + 12, row2, "本地", success, panel);
 
     // 三枚动作按钮 (切换用户 / 锁定 / 电源)
     int bw = act_bw(&L), bby = act_row_y(&L), bbh = L.act_h;
@@ -375,13 +392,21 @@ void sidebar_draw(int mx, int my) {
         bar(ix + 22, ry + cw, iw - 22, rpct[i], hover, accent);
     }
 
-    // 网络连接
+    // 网络连接 (显示真实状态: 无网卡 / 无 IP / 已连接+IP)
+    refresh_net();
     int rnet = rows_top + 2 * rh2;
     ico_wifi(ix + 8, rnet + 8, 8, soft);
     txt(ix + 22, rnet, "网络连接", fg, panel);
     {
-        const char* ns = g_wifi ? "已连接" : "未连接";
-        uint8_t nc = g_wifi ? success : soft;
+        char b[24];
+        const char* ns = "未连接";
+        uint8_t nc = soft;
+        int has_ip = !(g_nst.ip[0] == 0 && g_nst.ip[1] == 0 && g_nst.ip[2] == 0 && g_nst.ip[3] == 0);
+        if (!g_nst.nic_present) { ns = "无网卡"; }
+        else if (!g_nst.enabled) { ns = "已关闭"; }
+        else if (!g_nst.link_up) { ns = "链路未连接"; }
+        else if (has_ip) { ns = net_ip_str(g_nst.ip, b); nc = fg; }
+        else { ns = net_dhcp_progress()<0 ? "获取地址失败" : "正在获取地址"; }
         txt(ix + iw - cjk_ui_text_w(ns), rnet, ns, nc, panel);
     }
 
@@ -389,7 +414,8 @@ void sidebar_draw(int mx, int my) {
     card(x + pad, L.qk, w - pad * 2, L.qk_h);
     section_head(ix, iw, L.qk + 10, "快捷操作", fg, soft, panel, accent);
 
-    const char* qn[3] = { "Wi-Fi", "蓝牙", "深色模式" };
+    refresh_bt();
+    const char* qn[3] = { "网络", "蓝牙", "深色模式" };
     int qst[3] = { g_wifi, g_bt, g_night };
     int tx = qk_toggle_x(&L);
     for (int i = 0; i < 3; i++) {
@@ -398,7 +424,20 @@ void sidebar_draw(int mx, int my) {
         else if (i == 1) ico_bt(ix + 8, ry + 9, soft);
         else ico_moon(ix + 8, ry + 9, soft, panel);
         txt(ix + 22, ry, qn[i], fg, panel);
-        toggle(tx, ry - 3, qst[i]);
+        if (i == 1) {
+            // 蓝牙: 右侧显示"查询中"或已发现设备数
+            char b[16]; int o = 0;
+            if (bt_scanning()) { const char* s = "查询中"; while (*s) b[o++] = *s++; }
+            else if (g_bt_dev > 0) {
+                int v = g_bt_dev > 99 ? 99 : g_bt_dev;
+                if (v >= 10) b[o++] = (char)('0' + v / 10);
+                b[o++] = (char)('0' + v % 10);
+                const char* s = " 台"; while (*s) b[o++] = *s++;
+            }
+            b[o] = 0;
+            if (o) txt(tx - 16 - cjk_ui_text_w(b), ry, b, soft, panel);
+        }
+        if (i == 0 || i == 1 || i == 2) toggle(tx, ry - 3, qst[i]);  // 三项均为真实开关
     }
 
     // ---------------- 收起面板 ----------------
@@ -436,9 +475,19 @@ int sidebar_on_click(int mx, int my) {
         int ry = qk_row_y(&L, i);
         if (mx >= tx && mx <= tx + 46 && my >= ry - 6 && my <= ry + 30) {
             if (i == 0) {
-                g_wifi = !g_wifi;                      // Wi-Fi 联动网络状态显示
+                refresh_net();
+                net_set_enabled(!g_nst.enabled);
+                refresh_net();
+                compositor_invalidate_all();
             } else if (i == 1) {
-                g_bt = !g_bt;                          // 蓝牙开关
+                bt_status_t bs;bt_get_status(&bs);
+                if(!bs.pairing){
+                    if(bs.powered||bs.initializing)bt_power_off();
+                    else bt_power_on();
+                }
+                refresh_bt();
+                compositor_invalidate_all();
+                g_force_redraw = 1;
             } else {
                 g_night = !g_night;                    // 深色模式: 联动系统主题并全屏重绘
                 theme_set_mode(g_night ? THEME_MODE_DARK : THEME_MODE_LIGHT);

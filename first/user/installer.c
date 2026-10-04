@@ -9,8 +9,9 @@
 //   - 键盘: Tab / 方向键 切换焦点, Enter 进入下一步/确认, Esc 取消(重启不写盘)。
 //   文本框聚焦后直接键入字符(密码框显示 '*')。
 //
-// 写入前会在内存镜像副本里补上: 用户库(超级块 + 管理员 + 可选 guest)
-// 与 sysconf 的主机名, 使安装出的系统直接带有自定义账户与主机名。
+// 写入前会把定制数据作为 RAM 补丁叠加到写盘缓冲上 (只读镜像 install_image 始终不改写):
+// 用户库(超级块 + 管理员 + 可选 guest) 与 sysconf 的主机名, 使安装出的系统直接带有
+// 自定义账户与主机名; 由于源镜像不变, 按 Back 回来重装也天然幂等。
 
 #include "installer.h"
 #include "gfx.h"
@@ -19,14 +20,27 @@
 #include "mouse.h"
 #include "ata.h"
 #include "io.h"
+#include "serial.h"      // 安装载荷缺失时的串口诊断
 #include "layout.h"
 #include <stdint.h>
 
-extern const uint8_t  install_image[];
-extern const uint32_t install_image_size;   // 镜像字节数
+// 内嵌"待安装镜像"(由 boot/install_payload.asm 的 .rodata 提供)。
+//
+// ⚠️ 必须声明为 weak, 理由是一个真实的构建阻塞缺陷:
+//   当前构建链 (kernel_build.py / CMakeLists.txt) **既不汇编** boot/install_payload.asm,
+//   工作区也**不存在**它 %include 的 install_inc.inc (已全仓检索确认), 链接脚本也没有
+//   PROVIDE 这两个符号。因此普通 extern 声明会让整个内核以
+//   "undefined reference to `install_image'" 链接失败 —— 与安装器是否被调用无关。
+//   声明为 weak 后, 缺失时取值为 NULL/0, 由下面的 installer_run() 显式检测并如实报错。
+//
+// 真要恢复图形安装器, 需要让构建链生成 install_inc.inc 并汇编该 .asm; 但要注意
+// image.img 现在是 4GB 稀疏镜像, **不能再整体 incbin 进内核**(旧实现嵌的是 1.44MB 软盘镜像),
+// 这正是该路径被遗留下来的历史原因。
+extern const uint8_t  install_image[] __attribute__((weak));
+extern const uint32_t install_image_size __attribute__((weak));   // 镜像字节数
 
 #define SECTOR      512
-#define MARKER_LBA  (DISK_SECTORS - 1)               // 4095: 安装标记扇区
+#define MARKER_LBA  (DISK_SECTORS - 1)               // 磁盘最后一扇区 (旧注释的 4095 已过时)
 #define HOST_OFF    (LBA_SYSCONF * SECTOR + 8)        // sysconf.hostname
 #define SB_OFF      (LBA_USER_SB  * SECTOR)           // 用户库超级块
 #define REC_OFF     (LBA_USER_REC * SECTOR)           // 用户记录区
@@ -62,13 +76,14 @@ static int      g_nctl = 0;
 static uint8_t  g_cur_btn = COL_LGREEN;   // 当前按钮配色基
 
 // ---- 小工具 ----
-// 把 src 拼到 dst 末尾 (dst 以 '\0' 结尾), 返回写入的字符数。
-static int sprintf_cat(char* dst, const char* src) {
-    int n = 0; while (dst[n]) n++;          // 找到当前结尾
-    int w = 0;
-    while (src[w]) { dst[n++] = src[w++]; }
-    dst[n] = 0;
-    return w;
+// 限长追加: 把 src 追加到 dst 的 *n 处 (最多 max 字节, max<=0 表示整串),
+// 始终保持 '\0' 结尾且绝不越过 dst[cap-1]。原 sprintf_cat() 没有长度上限, 依赖调用方
+// 自己保证目标已终止 —— 摘要页正是因此读到过未初始化的栈数据, 这里换成有界版本。
+static void copy_into(char* dst, int cap, int* n, const char* src, int max) {
+    if (cap <= 0) return;
+    int i = 0;
+    while (src && src[i] && (max <= 0 || i < max) && *n < cap - 1) dst[(*n)++] = src[i++];
+    dst[*n] = 0;
 }
 
 static void reboot(void) {
@@ -264,6 +279,61 @@ static void cpy(uint8_t* dst, const char* src, int n) {
     for (int i = 0; i < n && src[i]; i++) dst[i] = (uint8_t)src[i];
 }
 
+// ---- 安装镜像补丁 (见 write 阶段的说明) ----
+// install_image 定义在 boot/install_payload.asm 的 .rodata, 是只读的镜像数据:
+//   * 原实现直接 (uint8_t*)install_image 后写入, 属于对 const 数据的就地篡改;
+//   * 一旦用户按 Back 回到前面的页面再点 Install, 就是在已经打过补丁的镜像上再打一次;
+//   * 取消勾选 guest 也擦不掉上一次写进去的 guest 记录 —— 而 kernel/core/user.c:72-75
+//     是按记录里的 magic==0x55 重新统计用户数的 (并不信任超级块的 count), 残留记录
+//     会被当成一个真实可登录的 guest 账户。
+// 现在改为: 定制数据先算进下面几块 RAM 补丁, 分块写盘时再叠加到临时拷贝上,
+// 源镜像从头到尾只读, 因此重复安装天然幂等, 也不会写到 .rodata。
+#define IMG_CHUNK     64                        // 每次写盘的扇区数 (与原实现一致)
+#define PATCH_REC_LEN (32 * 2)                  // 用户记录区前两条: 管理员 + guest
+typedef struct { uint32_t off; int len; uint8_t* src; } img_patch_t;
+
+static uint8_t   g_p_host[16];                  // sysconf 主机名 (HOST_OFF)
+static uint8_t   g_p_sb[8];                     // 用户库超级块 "USR1" + 用户数 (SB_OFF)
+static uint8_t   g_p_rec[PATCH_REC_LEN];        // 用户记录 (REC_OFF)
+static img_patch_t g_patch[3];
+static int       g_npatch;
+static uint8_t   g_stage[IMG_CHUNK * SECTOR];   // 单块暂存 (32KB .bss)
+
+// 按当前向导输入重建 RAM 补丁表 (可重复调用; 每次都从零重建, 不含上次的残留)
+static void prepare_patches(const char* host, const char* admin, const char* adminpw, int want_guest) {
+    int n = 0;
+    // 1) 主机名: 与原实现同语义 (最多 15 字节, 遇 NUL 停止, 不补零)
+    if (host && host[0]) {
+        cpy(g_p_host, host, 15);
+        int l = 0; while (l < 15 && g_p_host[l]) l++;
+        g_patch[n].off = HOST_OFF; g_patch[n].len = l; g_patch[n].src = g_p_host; n++;
+    }
+    // 2) 超级块: magic + 用户数 (1 = 仅管理员; 2 = 管理员 + guest)
+    g_p_sb[0] = 'U'; g_p_sb[1] = 'S'; g_p_sb[2] = 'R'; g_p_sb[3] = '1';
+    g_p_sb[4] = (uint8_t)(want_guest ? 2 : 1);
+    g_patch[n].off = SB_OFF; g_patch[n].len = 5; g_patch[n].src = g_p_sb; n++;
+    // 3) 用户记录: [0] = 管理员, [1] = guest 或整条清零 (未勾选时抹掉镜像里的残留记录)
+    for (int i = 0; i < PATCH_REC_LEN; i++) g_p_rec[i] = 0;
+    set_rec(g_p_rec, 0, ROOT_ROLE, admin, adminpw);
+    if (want_guest) set_rec(g_p_rec, 1, GUEST_ROLE, "guest", "guest");
+    g_patch[n].off = REC_OFF; g_patch[n].len = PATCH_REC_LEN; g_patch[n].src = g_p_rec; n++;
+    g_npatch = n;
+}
+
+// 把与暂存块 [lba0, lba0+nsect) 相交的补丁字节叠加到 dst 上 (越界的补丁自然不生效)
+static void apply_patches(uint8_t* dst, int lba0, int nsect) {
+    // 用 64 位算偏移: 即使镜像很大也不会在 "lba * 512" 上回绕
+    uint64_t c0 = (uint64_t)lba0 * SECTOR;
+    uint64_t c1 = c0 + (uint64_t)nsect * SECTOR;
+    for (int i = 0; i < g_npatch; i++) {
+        uint64_t p0 = (uint64_t)g_patch[i].off, p1 = p0 + (uint64_t)g_patch[i].len;
+        if (p1 <= c0 || p0 >= c1) continue;                 // 与本块不相交
+        uint64_t s = (p0 > c0) ? p0 : c0;
+        uint64_t e = (p1 < c1) ? p1 : c1;
+        for (uint64_t k = s; k < e; k++) dst[k - c0] = g_patch[i].src[k - p0];
+    }
+}
+
 // ---- 各页 ----
 
 // 页 0: 欢迎
@@ -300,9 +370,11 @@ static int page_account(char* admin, char* adminpw, ctl_t* guest_chk) {
     static ctl_t t_adminpw = { CT_TEXT, 40, 78, 150, "Password :", 0, 0, 1, 0, 1 };
     t_adminpw.x = SX(40); t_adminpw.y = SY(78); t_adminpw.w = SX(150);
     t_adminpw.buf = adminpw; t_adminpw.max = 16;
-    static ctl_t chk_guest = { CT_CHECK, 40, 108, 0, "Create a guest account", 0, 0, 0, 0, 1 };
-    chk_guest.x = SX(40); chk_guest.y = SY(108);
-    *guest_chk = chk_guest;
+    // guest 复选框的 checked 属于"用户输入", 由调用方 (installer_run 的 guest_chk) 持有。
+    // 这里只更新几何, 不能整块 *guest_chk = chk_guest 覆盖: 那样每次重新进入本页
+    // (例如从主机名页按 Back 回来) 都会把 checked 重置成模板值 0, 用户刚勾选的
+    // "创建 guest" 会被静默丢弃, 摘要页与最终写盘结果也跟着变。
+    guest_chk->x = SX(40); guest_chk->y = SY(108);
     static ctl_t btn_next = { CT_BUTTON, 230, 165, 70, "Next", 0, 0, 0, 0, 1 };
     btn_next.x = SX(230); btn_next.y = SY(165); btn_next.w = SX(70);
     static ctl_t btn_back = { CT_BUTTON, 150, 165, 70, "Back", 0, 0, 0, 0, 1 };
@@ -435,6 +507,24 @@ static void progress(int pct) {
 
 void installer_run(void) {
 
+    // ---- 载荷缺失: 如实报错并停机, 不解引用 NULL, 也不静默返回 ----
+    // installer_run 的契约是"永不返回"(装完/取消都 reboot)。若这里 return,
+    // kernel.c 会继续打印 "system installed, continue boot" 并启动一个**未安装**的系统,
+    // 让缺失的载荷看起来像安装成功。因此选择明确停机。
+    if (install_image == 0 || install_image_size == 0) {
+        serial_debug_puts("[installer] FATAL: embedded install payload missing\r\n");
+        serial_debug_puts("[installer] install_image / install_image_size are undefined\r\n");
+        serial_debug_puts("[installer] boot/install_payload.asm is not assembled by any build\r\n");
+        serial_debug_puts("[installer] step and its install_inc.inc does not exist.\r\n");
+        fill(0, 0, SW - 1, SH - 1, BG);
+        title();
+        text(30, 80,  "Installer payload not embedded.", COL_RED,   BG);
+        text(30, 100, "This build cannot install to disk.", COL_WHITE, BG);
+        text(30, 120, "See boot/install_payload.asm.", COL_LGRAY, BG);
+        gfx_flip();
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+
     mouse_init();
 
     // 状态缓冲
@@ -443,8 +533,11 @@ void installer_run(void) {
     char host[16];    for (int i = 0; i < 16; i++) host[i] = 0;
     const char* def = "fsos";
     for (int i = 0; def[i] && i < 15; i++) host[i] = def[i];
+    // guest 账户默认"不勾选"(FIX 8): 安装出的系统只带用户自己填的管理员账户。
+    // 需要 guest 的用户可以在账户页显式勾选 —— 该状态保存在本结构里, 跨页返回不丢
+    // (page_account 现在只更新几何, 不再整块覆盖本结构)。
     ctl_t guest_chk = { CT_CHECK, 40, 108, 0, "Create a guest account", 0, 0, 0, 0, 1 };
-    guest_chk.checked = 1;
+    guest_chk.checked = 0;
     char summary[64];
 
     int page = 0;
@@ -463,13 +556,15 @@ void installer_run(void) {
             if (r == 1) page = 1; else page = 3;
         } else if (page == 3) {
             int disk_ok = (ata_probe() == 0);
-            // 构造摘要 (一行)
+            // 构造摘要 (一行)。摘要必须反映账户页的真实勾选状态, 而 guest 默认不创建。
+            // 拼接一律走 copy_into() 限长, 不会写越界 —— 原实现用 sprintf_cat 扫描
+            // summary[] 未初始化的尾部, 管理员名占满 14 字符时会读越界。
             int n = 0;
-            for (int i = 0; admin[i] && i < 14; i++) summary[n++] = admin[i];
-            n += sprintf_cat(summary + n, " (admin)");
-            n += sprintf_cat(summary + n, " | host: ");
-            for (int i = 0; host[i] && i < 14; i++) summary[n++] = host[i];
-            summary[n] = 0;
+            copy_into(summary, sizeof summary, &n, admin, 14);
+            copy_into(summary, sizeof summary, &n, " (admin) | host: ", 0);
+            copy_into(summary, sizeof summary, &n, host, 14);
+            copy_into(summary, sizeof summary, &n,
+                      guest_chk.checked ? " | guest: yes" : " | guest: no", 0);
             int r = page_diskinfo(disk_ok, summary);
             if (r == -2) reboot();
             if (r == 2) page = 2; else page = 6;   // 去二次确认页
@@ -491,16 +586,10 @@ void installer_run(void) {
                 for (;;) __asm__ volatile("pause");
             }
 
-            // 在镜像副本里补用户库与主机名
-            uint8_t* img = (uint8_t*)(uintptr_t)install_image;
-            if (host[0]) cpy(img + HOST_OFF, host, 15);
-            img[SB_OFF + 0] = 'U'; img[SB_OFF + 1] = 'S';
-            img[SB_OFF + 2] = 'R'; img[SB_OFF + 3] = '1';
-            img[SB_OFF + 4] = guest_chk.checked ? 2 : 1;
-            set_rec(img + REC_OFF, 0, ROOT_ROLE, admin, adminpw);
-            if (guest_chk.checked) {
-                set_rec(img + REC_OFF, 1, GUEST_ROLE, "guest", "guest");
-            }
+            // 定制数据只装进 RAM 补丁表, 不再改写只读镜像 (见 prepare_patches 说明)。
+            // 未勾选 guest 时, 补丁会把记录区第 2 条整条清零, 避免上一轮安装残留的
+            // guest/guest 记录被 user.c 的 magic 扫描当成真实账户。
+            prepare_patches(host, admin, adminpw, guest_chk.checked);
 
             int total = (int)(install_image_size / SECTOR);
             // 容量自检: 镜像扇区数不得超过磁盘容量, 且安装标记扇区必须在盘内。
@@ -511,11 +600,15 @@ void installer_run(void) {
                 gfx_flip();
                 for (;;) __asm__ volatile("pause");
             }
-            int chunk = 64;
+            int chunk = IMG_CHUNK;
             for (int lba = 0; lba < total; lba += chunk) {
                 int nn = (total - lba < chunk) ? (total - lba) : chunk;
-                if (ata_write_sectors((uint32_t)lba, (uint8_t)nn,
-                                     img + (uintptr_t)lba * SECTOR) != 0) {
+                // 先把本块从只读镜像拷进 RAM 暂存区, 再叠加补丁后写盘:
+                // 镜像本身 (install_image) 全程只读, 重复安装不会累积修改。
+                int bytes = nn * SECTOR;
+                for (int i = 0; i < bytes; i++) g_stage[i] = install_image[(uintptr_t)lba * SECTOR + i];
+                apply_patches(g_stage, lba, nn);
+                if (ata_write_sectors((uint32_t)lba, (uint8_t)nn, g_stage) != 0) {
                     text(40, 150, "ERROR: disk write failed.", COL_RED, BG);
                     gfx_flip();
                     for (;;) __asm__ volatile("pause");

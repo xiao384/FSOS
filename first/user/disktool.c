@@ -117,11 +117,15 @@ int disktool_key(int k){
         } else {
             g_dt_armed=0; g_dt_msg[0]=0;
         }
-        return 1;
+        return 1;   // 待确认态吞掉所有按键 (确认/取消都由这里处理)
     }
     if(k=='f'||k=='F'){ g_dt_armed=1; g_dt_msg[0]=0; return 1; }
     if(k=='r'||k=='R'){ g_dt_msg[0]=0; return 1; }
-    return 1;
+    // 只消费自己真正处理的按键: 其余 (Win/Alt+Tab/F1 等) 交回 WM 全局快捷键,
+    // 否则所有按键都会被本窗口吞掉, 全局快捷键在磁盘工具获得焦点时全部失效。
+    return 0;
 }
 
+// 本窗口为纯键盘操作 (F 格式化 / R 刷新 / 待确认时 Y 或其它键取消), 不实现鼠标交互;
+// 返回 0 = 未消费鼠标事件, 底部的按键提示即操作说明。
 int disktool_on_mouse(int mx,int my,int ldown){ (void)mx; (void)my; (void)ldown; return 0; }

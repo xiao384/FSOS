@@ -20,9 +20,14 @@
 static int py_init(void) { return 0; }
 static int py_run(const char* src, const char* proc_name) {
     (void)proc_name;
-    if (src) return mp_fsos_run_str(src);   // 来自"开发"应用的 .py 文件
-    mp_fsos_run_buffered();                 // T4.2: 交互式 Python (缓冲式, 不清屏)
-    return 0;
+    // 对齐 module.c 的 10 秒执行预算 (spec 5.2.8 / task 4.8):
+    // 保证死循环程序可超时退出并恢复桌面, 不改变既有成功路径行为。
+    module_exec_begin(10000);
+    int rc;
+    if (src) rc = mp_fsos_run_str(src);        // 来自"开发"应用的 .py 文件
+    else     { mp_fsos_run_buffered(); rc = 0; } // 交互式 Python (缓冲式, 不清屏)
+    module_exec_end();
+    return rc;
 }
 static void py_shutdown(void) { /* REPL 退出即释放 */ }
 
@@ -46,10 +51,10 @@ void lang_init(void) {
         "Python", "MicroPython 解释器", 0, -1, py_init, py_run, py_shutdown
     };
     g_rt[g_n++] = (lang_runtime_t){
-        "C/C++",  "C/C++ 25 (可加载模块)", 0, -1, mod_init, c_run, mod_shutdown
+        "C/C++",  "C/C++ 子集解释器 (可加载模块)", 0, -1, mod_init, c_run, mod_shutdown
     };
     g_rt[g_n++] = (lang_runtime_t){
-        "Java",   "Java 26 SE (可加载模块)", 0, -1, mod_init, j_run, mod_shutdown
+        "Java",   "Java 子集解释器 (可加载模块)", 0, -1, mod_init, j_run, mod_shutdown
     };
 }
 

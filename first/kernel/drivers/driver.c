@@ -7,13 +7,13 @@
 #include "mouse.h"
 #include "ata.h"
 #include "idt.h"     // idt_init / pic_init / pit_init
+#include "serial.h"
 #include "io.h"
 
 // 本地调试输出: 直接写 COM1 (0x3F8), 等待 THRE。用于在 VMware 下定位崩溃驱动。
 static void dbg_serial(const char* s) {
     while (*s) {
-        while (!(inb(0x3FD) & 0x20)) { /* 等 THRE */ }
-        outb(0x3F8, (uint8_t)*s++);
+        serial_debug_putc(*s++);
     }
 }
 
@@ -28,6 +28,7 @@ const char* drv_type_str(drv_type_t t) {
         case DRV_CHAR:     return "char";
         case DRV_BUS:      return "bus";
         case DRV_MISC:     return "misc";
+        case DRV_NET:      return "net";
         default:           return "?";
     }
 }
@@ -47,6 +48,9 @@ static int d_serial(void) { return 0; }             // 已在 kernel_main 最早
 static int d_idt(void)    { idt_init(); return 0; }
 static int d_pic(void)    { pic_init();  return 0; }
 static int d_pit(void)    { pit_init(1000); return 0; }
+// 网卡 (e1000, PCI): 需在 pic/idt 之后 (PCI 配置空间本身不依赖中断, 纯轮询)
+extern int net_e1000_init(void);
+static int d_e1000(void)  { return net_e1000_init(); }
 
 static int drv_strcmp(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
@@ -78,6 +82,7 @@ void drv_init_all(void) {
     add_builtin("mouse",  DRV_INPUT,   d_mouse,  "PS/2 mouse");
     add_builtin("ata",    DRV_BLOCK,   d_ata,    "ATA PIO LBA28 block device");
     add_builtin("serial", DRV_CHAR,    d_serial, "COM1 serial console (debug)");
+    add_builtin("e1000",  DRV_NET,     d_e1000,  "Intel e1000 NIC (PCI, polled)");
 
     // 自动初始化全部内置驱动 (带串口标记, 用于定位 VMware 下崩溃的驱动)
     for (int i = 0; i < g_ndrv; i++) {

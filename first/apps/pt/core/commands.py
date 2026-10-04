@@ -34,6 +34,30 @@ _USAGE = {
     'theme': '用法: theme <dark|light>',
 }
 
+# ============================================================
+# theme 命令的宿主换肤钩子
+#
+# theme 的实现绝不能直接引用 host.* 里的名字:
+#   tools/bundle_pt.py 拼合内核单文件时会剔除顶层跨模块 import (host/ 根本
+#   不在拼合范围内), 而函数体内残留的调用点会抛 NameError —— NameError 不在
+#   "try/except ImportError" 的覆盖范围内, 会一路击穿到内核 MicroPython 的
+#   nlr (历史事故: 内核终端里输入 theme dark 打印异常并退回桌面)。
+# 因此这里只保留一个"可选钩子", 不 import 任何 host 名字:
+#   - 宿主机 PySide6 版由 host/ui_pyside6.py 调 register_theme_hook() 注入,
+#     注入后 theme 命令立即实时换肤;
+#   - 内核拼合版 / 纯 CLI 版没有 UI, 钩子保持 None, theme 命令退化为
+#     "把选择记到 config.theme"。config 是拼合前后的同一个全局对象, 所以
+#     这条路径不依赖任何可能被剔除的名字。
+# ============================================================
+THEME_NAMES = ('dark', 'light')      # 与 host/theme.py 的 THEMES 键一致
+_theme_hook = None
+
+
+def register_theme_hook(func):
+    """宿主机注册换肤回调: func(name) -> bool, 返回是否切换成功。"""
+    global _theme_hook
+    _theme_hook = func
+
 
 def run_cmd_text(text_input):
     # lstrip('\xef\xbb\xbf'): 从文件/管道喂入命令时常带 UTF-8 BOM, 不去掉会让
@@ -126,31 +150,21 @@ def run_cmd_text(text_input):
 
 
 def theme_cmd(args):
-    """theme <dark|light> : 切换终端配色 (仅宿主机 PySide6 版有效)"""
+    """theme <dark|light> : 切换终端配色 (宿主机 PySide6 版会立即换肤)
+
+    只依赖 THEME_NAMES / config / _theme_hook 三个本文件内的名字, 因此拼合
+    进内核后行为同样确定 (见上方钩子说明)。"""
     a = (args or '').strip().lower()
-    if a not in ('dark', 'light'):
-        from host.theme import available_themes
-        return '用法: theme <' + '|'.join(available_themes()) + '>'
-    # 设定主题 (config.theme 会被 host/theme.get_theme 优先使用)
-    try:
-        from host.theme import set_theme
-        ok = set_theme(a)
-    except ImportError:
-        # 内核版拼合时不含 host 模块: 退回 config 上记一个标记, 但无 UI 可换肤
+    if a not in THEME_NAMES:
+        return '用法: theme <' + '|'.join(THEME_NAMES) + '>'
+    # 落点: config.theme —— host/theme.get_theme() 优先读它, 下次取色即生效
+    config.theme = a
+    if _theme_hook is not None:
         try:
-            from core.config import config
-            config.theme = a
-            ok = True
-        except ImportError:
-            ok = False
-    if not ok:
-        return '主题切换失败'
-    # 若宿主机 UI 已启动, 立即重新套用样式 (通过 host/ui 暴露的回调)
-    try:
-        from host.ui_pyside6 import apply_theme_now
-        apply_theme_now()
-    except (ImportError, Exception):
-        pass
+            if not _theme_hook(a):
+                return '主题切换失败'
+        except Exception:
+            return '主题切换失败'
     return '终端配色已切换为: ' + a
 
 

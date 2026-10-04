@@ -83,7 +83,19 @@ def cmd_clean(args):
 # build
 # ---------------------------------------------------------------------------
 def cmd_build(args):
-    ctx = BuildContext(arch=args.arch, with_python=args.with_python, clean=args.clean)
+    # Phase 1: 先构建用户态程序 (userland/*.c -> kernel/core/user_elf.h)。
+    # 内核通过 #include "user_elf.h" 依赖该产物, 因此必须在编译内核之前生成。
+    # 设置 FSOS_SKIP_USERLAND=1 可跳过 (无 MinGW/仅构建内核时)。
+    if not os.environ.get("FSOS_SKIP_USERLAND"):
+        rc = subprocess.call([sys.executable, os.path.join(HERE, "build_userland.py")])
+        if rc != 0:
+            print("[build] 用户态构建失败 (tools/build_userland.py)", file=sys.stderr)
+            return EXIT_BUILD
+
+    # 交付构建默认接入 MicroPython 运行时 (spec 5.2.1); --no-python 才退回轻量桩构建。
+    with_python = not getattr(args, "no_python", False)
+    ctx = BuildContext(arch=args.arch, with_python=with_python, clean=args.clean,
+                       sandbox=not getattr(args, "no_sandbox", False))
     try:
         result = build_kernel(ctx)
     except BuildError as e:
@@ -221,24 +233,39 @@ def _fix_vmware_vmx():
 # pack (组4); 未实现时给出指引
 # ---------------------------------------------------------------------------
 def cmd_pack(args):
+    # 目标推导 (修正: 过去只传 --vmdk 时三个分支全为假, 命令什么都不做却返回 0,
+    # 而 make_hdd_vm.ps1 正是转发 `pack --vmdk` -> "成功但没有产物" 的静默陷阱)。
+    #
+    # 当前唯一会产出 vmdk 的组件是 pack_uefi.py (经 qemu-img convert -O vmdk),
+    # 因此 --vmdk 隐式启用 UEFI 打包, 并明确告知用户, 而不是假装有独立的 vmdk 打包器。
+    # 不带任何目标参数时保持既有语义: 默认打 ISO。
+    explicit = args.iso or args.uefi or args.vmdk or args.all
+    want_uefi = args.uefi or args.all or args.vmdk
+    want_iso = args.iso or args.all or not explicit
+
+    if args.vmdk and not args.uefi and not args.all:
+        print("[pack] --vmdk 由 pack_uefi 组件产出 (磁盘 + VMX + VMDK); 隐式启用 UEFI 打包")
+
     rc = 0
-    if args.uefi or args.all:
+    if want_uefi:
         try:
             from pack_uefi import pack_uefi_main
             rc = pack_uefi_main(args) or rc
         except ImportError:
             print("[pack] pack_uefi.py 未实现", file=sys.stderr)
-            if not args.iso:
-                return EXIT_ARGS
-    if args.iso or args.all or (not args.uefi and not args.vmdk):
+            return EXIT_ARGS
+    if want_iso:
         try:
             from build_iso import pack_main
             rc = pack_main(args) or rc
         except ImportError:
             print("[pack] build_iso.py 未实现", file=sys.stderr)
-            if not args.uefi:
-                return EXIT_ARGS
-    if args.uefi or args.all:
+            return EXIT_ARGS
+    if not want_uefi and not want_iso:
+        # 没有任何打包目标: 明确失败, 不再静默返回成功
+        print("[pack] 未选择打包目标; 可用 --iso / --uefi / --vmdk / --all", file=sys.stderr)
+        return EXIT_ARGS
+    if want_uefi:
         _fix_vmware_vmx()
     return rc
 
@@ -272,8 +299,13 @@ def main(argv=None):
 
     pb = sub.add_parser("build", help="构建可引导镜像 (boot+loader+kernel+模块)")
     pb.add_argument("--arch", choices=["x64", "x86"], default="x64")
-    pb.add_argument("--with-python", action="store_true", help="构建并链接 MicroPython")
+    pb.add_argument("--with-python", action="store_true",
+                    help="(兼容保留) 链接 MicroPython；现为默认行为")
+    pb.add_argument("--no-python", dest="no_python", action="store_true",
+                    help="轻量桩构建：不链接 MicroPython（运行能力不可用，界面给可读提示）")
     pb.add_argument("--clean", action="store_true", help="清理中间/产物目录后全量构建")
+    pb.add_argument("--no-sandbox", dest="no_sandbox", action="store_true",
+                    help="关闭沙盒安全机制 (注入 -DFSOS_SANDBOX_ENABLED=0)")
     pb.add_argument("--run", action="store_true", help="构建完成后直接启动 QEMU")
     pb.set_defaults(func=cmd_build)
 
@@ -286,10 +318,11 @@ def main(argv=None):
     pv.set_defaults(func=cmd_verify)
 
     pp = sub.add_parser("pack", help="打包 ISO / UEFI / vmdk 产物")
-    pp.add_argument("--iso", action="store_true")
-    pp.add_argument("--uefi", action="store_true")
-    pp.add_argument("--vmdk", action="store_true")
-    pp.add_argument("--all", action="store_true")
+    pp.add_argument("--iso", action="store_true", help="生成 El Torito 可启动 ISO")
+    pp.add_argument("--uefi", action="store_true", help="生成 UEFI 磁盘 (uefi_disk.img) 及 VMware 产物")
+    pp.add_argument("--vmdk", action="store_true",
+                    help="生成可启动 vmdk/VMX (由 UEFI 组件产出, 隐式包含 --uefi)")
+    pp.add_argument("--all", action="store_true", help="ISO + UEFI 全部产出")
     pp.add_argument("--mode", choices=["noemul", "floppy"], default="noemul")
     pp.set_defaults(func=cmd_pack)
 

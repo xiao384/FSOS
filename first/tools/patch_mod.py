@@ -1,40 +1,32 @@
-#!/usr/bin/env python3
-# patch_mod.py - 为解释器模块 blob 回填头部字段
-#
-# 模块源码 (modules/*_mod.c) 编译链接后, 头部 mod_header_t 的 size / crc32 在编译期
-# 未知, 留 0。本脚本在 objcopy 生成裸 blob 后:
-#   * size  = 整个 blob 字节数 (含头部)
-#   * crc32 = blob[32:size) 的 IEEE CRC32 (供内核加载器校验完整性)
-#   * version = 1, entry_off = 32 (MOD_HDRSZ)
-# 头部其余字段保持源码常量。
-import sys, struct
+"""Patch module size/body CRC while preserving the compiled ABI and entry."""
+import struct
+import sys
+import zlib
+from pathlib import Path
+
 
 def crc32(data):
-    crc = 0xFFFFFFFF
-    for b in data:
-        crc ^= b
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xEDB88320 if crc & 1 else crc >> 1
-    return crc ^ 0xFFFFFFFF
+    return zlib.crc32(data) & 0xffffffff
+
+
+def patch_module(path):
+    blob = bytearray(Path(path).read_bytes())
+    if len(blob) < 32 or struct.unpack_from("<Q", blob)[0] != 0x4f534d31:
+        raise ValueError("Invalid module header: " + str(path))
+    entry = struct.unpack_from("<I", blob, 12)[0]
+    if not 32 <= entry < len(blob):
+        raise ValueError("Module entry outside payload")
+    struct.pack_into("<II", blob, 16, len(blob), crc32(blob[32:]))
+    Path(path).write_bytes(blob)
+
 
 def main():
     if len(sys.argv) < 2:
-        print("usage: patch_mod.py <modfile> [...]")
-        sys.exit(2)
-    for p in sys.argv[1:]:
-        with open(p, 'rb') as f:
-            b = bytearray(f.read())
-        if len(b) < 32:
-            print('skip (too small):', p); continue
-        if struct.unpack('<Q', b[0:8])[0] != 0x4F534D31:
-            print('skip (bad magic):', p); continue
-        size = len(b)
-        crc = crc32(bytes(b[32:size]))
-        # 头部布局: version@8 entry_off@12 size@16 crc32@20 flags@24 reserved@28
-        struct.pack_into('<IIIII', b, 8, 1, 32, size, crc, 0)
-        with open(p, 'wb') as f:
-            f.write(b)
-        print('patched %s  size=%d  crc=0x%08X' % (p, size, crc))
+        raise SystemExit("usage: patch_mod.py <module> [...]")
+    for path in sys.argv[1:]:
+        patch_module(path)
+        print("patched", path)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

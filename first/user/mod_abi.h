@@ -22,8 +22,8 @@ struct mod_syscalls;              // 前向声明 (mod_entry_t 用到, 定义见
 //   version   = MOD_ABI_VERSION (ABI 不兼容时内核拒绝加载)
 //   entry_off = module_entry 相对 blob 基址的偏移 (恒为 MOD_HDRSZ)
 //   size      = 整个 blob 字节数 (含头部); 由构建脚本在 objcopy 后回填,
-//               内核据此精确读取扇区数, 0 表示"未知 -> 读取最大 MOD_SECTORS"
-//   crc32     = [MOD_HDRSZ, size) 的 IEEE CRC32; 0 表示跳过校验
+//               内核据此精确读取扇区数；0 或超出 2MB 上限均拒绝
+//   crc32     = [MOD_HDRSZ, size) 的 IEEE CRC32，加载时必须匹配
 //   flags     = 保留
 typedef struct {
     uint64_t magic;

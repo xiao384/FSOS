@@ -55,12 +55,15 @@ static int gui_pressed = 0;
 // ---- 按键环形缓冲 (中断写入, 用户读取) ----
 #define KB_BUF_SIZE 64
 static volatile int  g_kb_buf[KB_BUF_SIZE];
+static volatile int g_kb_modbuf[KB_BUF_SIZE];
+static int g_key_mods;
 static volatile int  g_kb_head = 0;
 static volatile int  g_kb_tail = 0;
 
 static int buf_get(void) {
     if (g_kb_head == g_kb_tail) return 0;
     int k = g_kb_buf[g_kb_tail];
+    g_key_mods=g_kb_modbuf[g_kb_tail];
     g_kb_tail = (g_kb_tail + 1) % KB_BUF_SIZE;
     return k;
 }
@@ -69,6 +72,7 @@ static void buf_put(int k) {
     int next = (g_kb_head + 1) % KB_BUF_SIZE;
     if (next != g_kb_tail) {
         g_kb_buf[g_kb_head] = k;
+        g_kb_modbuf[g_kb_head]=(shift_pressed?KB_MOD_SHIFT:0)|(ctrl_pressed?KB_MOD_CTRL:0)|(alt_pressed?KB_MOD_ALT:0)|(gui_pressed?KB_MOD_GUI:0);
         g_kb_head = next;
     }
 }
@@ -172,20 +176,14 @@ static void kb_irq_handler(void) {
     ps2_drain_all();
 }
 
-int kb_mods(void) {
-    int m = 0;
-    if (shift_pressed) m |= KB_MOD_SHIFT;
-    if (ctrl_pressed)  m |= KB_MOD_CTRL;
-    if (alt_pressed)   m |= KB_MOD_ALT;
-    if (gui_pressed)   m |= KB_MOD_GUI;
-    return m;
-}
+int kb_mods(void) { return g_key_mods; }
 
 void kb_init(void) {
     shift_pressed = 0;
     ctrl_pressed = 0;
     alt_pressed = 0;
     gui_pressed = 0;
+    g_key_mods=0;
     g_kb_head = 0;
     g_kb_tail = 0;
     g_kb_extended = 0;

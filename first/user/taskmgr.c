@@ -248,7 +248,52 @@ void taskmgr_run(void) {
                 int r = proc_resume(sel);
                 if (r == 0) set_status(status, "进程已恢复");
                 else if (r == -1) set_status(status, "系统必要进程：不能恢复");
+                // -2: 已结束的程序进程 (内存在 proc_kill 时已释放) 或索引无效。
+                // proc_resume 不再伪造内存复活已终止的进程, 所以这里必须给出提示,
+                // 否则按键毫无反馈。
+                else set_status(status, "已结束进程不可恢复");
             }
         }
     }
 }
+
+/* Nonmodal desktop adapter. The existing registry is explicitly presented as
+   services; its synthetic CPU estimates are not shown as process telemetry. */
+#include "window.h"
+static int tm_sel,tm_top,tm_confirm,tm_x,tm_y,tm_w,tm_h;
+static uint32_t tm_last;static char tm_status[48];
+void taskmgr_open(void){proc_init();tm_sel=tm_top=tm_confirm=0;tm_status[0]=0;tm_last=get_ticks();}
+void taskmgr_draw(int x,int y,int w,int h){
+    tm_x=x;tm_y=y;tm_w=w;tm_h=h;
+    uint8_t bg=theme_get_color_idx(COLOR_BG_PANEL),fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT),hover=theme_get_color_idx(COLOR_HOVER);
+    int row=theme_get_metric(METRIC_ROW_HEIGHT),fh=theme_get_font_h(FONT_TOKEN_BODY);
+    gfx_fill_idx(x,y,x+w-1,y+h-1,bg);
+    char mem[24];uitoa((uint32_t)(phys_mem_used_bytes()/1024),mem,0);
+    cjk_ui_text(x+8,y+4,"内存使用 KB",soft,bg);cjk_ui_text(x+128,y+4,mem,fg,bg);
+    cjk_ui_text(x+8,y+row+4,"系统服务",fg,bg);
+    int rows=(h-3*row)/row;if(rows<1)rows=1;
+    if(tm_sel<tm_top)tm_top=tm_sel;if(tm_sel>=tm_top+rows)tm_top=tm_sel-rows+1;
+    for(int i=tm_top;i<proc_count()&&i<tm_top+rows;i++){
+        proc_t*p=proc_get(i);int yy=y+2*row+(i-tm_top)*row;uint8_t rb=i==tm_sel?hover:bg;
+        gfx_fill_round_idx(x+4,yy,x+w-5,yy+row-2,4,rb);
+        cjk_ui_text_ellipsis(x+12,yy+(row-fh)/2,p->name,w-110,fg,rb);
+        cjk_ui_text_ellipsis(x+w-90,yy+(row-fh)/2,proc_state_str(p->state),80,soft,rb);
+    }
+    cjk_ui_text_ellipsis(x+8,y+h-row+4,tm_status[0]?tm_status:"K 结束 · R 恢复 · Esc 关闭",w-16,soft,bg);
+}
+int taskmgr_key(int key){
+    int n=proc_count();if(!n)return 1;
+    if(key==KEY_ESC){if(tm_confirm){tm_confirm=0;tm_status[0]=0;return 1;}return GUI_KEY_CLOSE;}
+    if(tm_confirm&&key==KEY_ENTER){int rc=proc_kill(tm_sel);set_status(tm_status,rc==0?"已结束":"无法结束此服务");tm_confirm=0;return 1;}
+    if(key==KEY_UP||key==KEY_WHEEL_UP){if(tm_sel>0)tm_sel--;tm_confirm=0;tm_status[0]=0;}
+    if(key==KEY_DOWN||key==KEY_WHEEL_DOWN){if(tm_sel<n-1)tm_sel++;tm_confirm=0;tm_status[0]=0;}
+    if(key=='k'||key==KEY_DEL){if(proc_get(tm_sel)->killable){tm_confirm=1;set_status(tm_status,"Enter 结束 · Esc 取消");}else set_status(tm_status,"系统必要服务");}
+    if(key=='r'){int rr=proc_resume(tm_sel);set_status(tm_status, rr==0?"已恢复":(rr==-1?"系统必要进程：不能恢复":"已结束进程不可恢复"));tm_confirm=0;}
+    return 1;
+}
+int taskmgr_on_mouse(int x,int y,int down){
+    if(!down||x<tm_x||x>=tm_x+tm_w)return 0;int row=theme_get_metric(METRIC_ROW_HEIGHT);
+    if(y<tm_y+2*row||y>=tm_y+tm_h-row)return 0;int i=tm_top+(y-tm_y-2*row)/row;
+    if(i<proc_count()){tm_sel=i;tm_confirm=0;tm_status[0]=0;}return 1;
+}
+int taskmgr_tick(void){uint32_t now=get_ticks();if(now-tm_last<500)return 0;tm_last=now;return 1;}

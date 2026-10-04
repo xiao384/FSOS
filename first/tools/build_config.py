@@ -18,7 +18,7 @@ QEMU_MIN = "6.0"
 # ---------------------------------------------------------------------------
 MOD_MAX_BYTES = 2 * 1024 * 1024      # 解释器模块上限 2MB (防 GB 级空洞回归)
 BOOT_SECTOR_BYTES = 512              # 引导扇区固定 512B
-KERNEL_MAX_WARN = 5991               # 内核扇区上限 (layout.h KERNEL_MAX_SECTORS=6000-9, 仅提示)
+KERNEL_MAX_WARN = 6991               # 内核扇区上限 (layout.h KERNEL_MAX_SECTORS=7000-9, 仅提示)
 
 # ---------------------------------------------------------------------------
 # 跨平台一致编译标志集: 三平台完全相同 (仅工具名/路径随平台变化)
@@ -27,13 +27,25 @@ KERNEL_MAX_WARN = 5991               # 内核扇区上限 (layout.h KERNEL_MAX_S
 flags_as = "-g"                                   # NASM 调试; 具体 -F 由注入层给
 flags_common = (
     "-ffreestanding -nostdlib -nostartfiles "
-    "-fno-pie -fno-stack-protector -mgeneral-regs-only "
+    "-fno-pie -fno-stack-protector -mgeneral-regs-only -mno-red-zone "
     "-fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections "
     "-finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra"
 )
 flags_arch = {64: "-m64 -Os", 32: "-m32 -Os"}
 flags_cxx_extra = "-fno-rtti -fno-exceptions"
 flags_link_common = ("-nostdlib -Wl,--gc-sections")
+
+
+def sandbox_define(enabled):
+    """沙盒安全机制编译开关 (规格 sandbox_security 任务 1.2)。
+
+    历史问题: 该宏过去只在 first/CMakeLists.txt 中定义, 而 CMake 按项目自述
+    仅供 IDE 索引/调试; 交付构建 (kernel_build.py) 从不传任何 -D, 于是宏恒由
+    user/sandbox.h 的 #ifndef 兜底为 1 —— 规格里 "FSOS_SANDBOX_ENABLED=OFF 时
+    构建产物与现状完全一致" 的验收条件根本无法成立, 也无法从正式构建关闭沙盒。
+    现由构建驱动显式注入, 使该开关真正生效。
+    """
+    return "-DFSOS_SANDBOX_ENABLED=%d" % (1 if enabled else 0)
 
 # 允许 MicroPython 独立构建时的遥距变量 (实际路径由 LayoutMap / 目录扫描决定)
 ifndef_guards = {
@@ -48,6 +60,15 @@ NASM_NAMES = ["nasm", "nasm.exe"]
 CC_NAMES = ["gcc", "cc", "x86_64-linux-gnu-gcc", "clang", "gcc.exe"]
 CXX_NAMES = ["g++", "c++", "clang++", "g++.exe"]
 OBJCOPY_NAMES = ["objcopy", "x86_64-linux-gnu-objcopy", "objcopy.exe"]
+# checkenv (env_report.py) 逐项检查的其余构建工具候选。
+# 说明: kernel_build.py 的 required 列表含 ar/nm/objcopy (见 build_kernel()),
+# MicroPython 子构建需要 make/mingw32-make; objdump 供 build_userland.py 使用;
+# qemu-img 仅 UEFI/vmdk 打包使用 (pack_uefi.py), 属非阻塞项。
+AR_NAMES = ["ar", "x86_64-linux-gnu-ar", "ar.exe"]
+NM_NAMES = ["nm", "x86_64-linux-gnu-nm", "nm.exe"]
+MAKE_NAMES = ["mingw32-make", "make", "gmake", "make.exe"]
+OBJDUMP_NAMES = ["objdump", "x86_64-linux-gnu-objdump", "objdump.exe"]
+QEMU_IMG_NAMES = ["qemu-img", "qemu-img.exe"]
 
 # 镜像内文件名大小写规范 (ISO/UEFI 侧 FAT 语义统一)
 ISO_NAME_IMAGE = "image.img"
@@ -73,11 +94,20 @@ class BuildConfig:
     flags_arch = flags_arch
     flags_cxx_extra = flags_cxx_extra
 
+    @staticmethod
+    def sandbox_define(enabled):
+        return sandbox_define(enabled)
+
     QEMU_NAMES = QEMU_NAMES
     NASM_NAMES = NASM_NAMES
     CC_NAMES = CC_NAMES
     CXX_NAMES = CXX_NAMES
     OBJCOPY_NAMES = OBJCOPY_NAMES
+    AR_NAMES = AR_NAMES
+    NM_NAMES = NM_NAMES
+    MAKE_NAMES = MAKE_NAMES
+    OBJDUMP_NAMES = OBJDUMP_NAMES
+    QEMU_IMG_NAMES = QEMU_IMG_NAMES
 
     @staticmethod
     def compiler_flags(arch_bits):

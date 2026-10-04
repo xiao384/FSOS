@@ -26,12 +26,19 @@ typedef struct {
 static UserRec g_users[USER_MAX];
 static int g_count = 0;
 
+// 定长比较: 不因"首个不匹配字节"提前返回, 因此耗时不再随匹配前缀长度变化
+// (消除前缀/长度侧信道)。长度本身仍可从循环次数推断 —— 内核没有高精度对抗需求,
+// 这里只做"平凡且安全"的改进: 不早退、也绝不越过任一字符串的 NUL 继续读。
 static int str_eq(const char* a, const char* b) {
-    while (*a && *b) {
-        if (*a != *b) return 0;
+    unsigned char diff = 0;
+    for (;;) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        diff |= (unsigned char)(ca ^ cb);
+        if (!ca || !cb) break;
         a++; b++;
     }
-    return *a == *b;
+    return diff == 0;
 }
 
 static void str_copy(char* dst, const char* src, int max) {
@@ -63,12 +70,13 @@ void user_init(void) {
         sb.magic[0] == SB_MAGIC0 && sb.magic[1] == SB_MAGIC1 &&
         sb.magic[2] == SB_MAGIC2 && sb.magic[3] == SB_MAGIC3 &&
         sb.count <= USER_MAX) {
-        g_count = sb.count;
         if (ata_read_sectors(USER_REC_LBA, 1, g_users) != 0) {
             init_default_users();
             return;
         }
-        // 统计实际有效记录
+        // 超级块里的 count 只是写入时的快照, 可能与实际记录不符 (例如上次写盘
+        // 中断/部分写), 因此它只作格式校验, 真正的记录数按 magic==0x55 【重新统计】
+        // (更安全: 只认带有效魔数的记录)。sb.count 因此不参与运行时判定。
         g_count = 0;
         for (int i = 0; i < USER_MAX; i++) {
             if (g_users[i].magic == 0x55) g_count++;
@@ -85,8 +93,14 @@ int user_save(void) {
     sb.magic[2] = SB_MAGIC2; sb.magic[3] = SB_MAGIC3;
     sb.count = (uint8_t)g_count;
     for (int i = 0; i < 507; i++) sb.reserved[i] = 0;
-    if (ata_write_sectors(USER_SB_LBA, 1, &sb) != 0) return -1;
     if (ata_write_sectors(USER_REC_LBA, 1, g_users) != 0) return -1;
+    UserRec tmp[USER_MAX];
+    if (ata_read_sectors(USER_REC_LBA, 1, tmp) != 0) return -1;
+    uint8_t* a = (uint8_t*)tmp;
+    uint8_t* b = (uint8_t*)g_users;
+    for (int i = 0; i < (int)(USER_MAX * sizeof(UserRec)); i++)
+        if (a[i] != b[i]) return -1;
+    if (ata_write_sectors(USER_SB_LBA, 1, &sb) != 0) return -1;
     return 0;
 }
 
@@ -158,5 +172,26 @@ int user_setrole(int idx, uint8_t role) {
 
 int user_verify(int idx, const char* pass) {
     if (idx < 0 || idx >= g_count) return -1;
-    return str_eq(g_users[idx].pass, pass) ? 0 : -1;
+    return str_eq(g_users[idx].pass, pass) ? 0 : -1;   // str_eq 为定长比较 (见文件头)
+}
+
+// 第一个管理员用户的索引; 没有管理员返回 -1
+// (user.h 一直声明了本函数但此前全树没有定义 —— 任何调用都会链接失败)
+int user_find_admin(void) {
+    for (int i = 0; i < g_count; i++) {
+        if (g_users[i].magic == 0x55 && g_users[i].role == ROLE_ADMIN) return i;
+    }
+    return -1;
+}
+
+// 提权校验: 任一管理员密码匹配即通过 (返回 0), 否则 -1。
+// 说明: 密码仍是明文存储 (项目决定不做哈希, 见 crypto.h/REPAIR_NOTES.md),
+// 本函数只负责"是否是某个管理员的密码", 不做任何哈希/加盐。
+int user_verify_root(const char* pass) {
+    if (!pass) return -1;
+    for (int i = 0; i < g_count; i++) {
+        if (g_users[i].magic == 0x55 && g_users[i].role == ROLE_ADMIN &&
+            str_eq(g_users[i].pass, pass)) return 0;
+    }
+    return -1;
 }

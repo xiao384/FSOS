@@ -35,6 +35,7 @@ typedef struct {
 // ---- 分发优先级 (数值越小优先级越高) ----
 typedef enum {
     PRIO_CTX_MENU = 0,     // 上下文菜单 (最高)
+    PRIO_LAUNCHER,         // Phase 8: Launcher (Spotlight/Launchpad/Start)
     PRIO_START_MENU,       // 开始菜单
     PRIO_TASKBAR,          // 任务栏 / Dock
     PRIO_WINDOW,           // 窗口
@@ -72,5 +73,8 @@ void event_queue_sync_mouse(void);
 
 // 分发队列中所有事件 (按优先级调用注册的处理器, 直至某处理器返回 1; 分发后清空队列)
 void event_queue_dispatch(void);
+
+// Phase 16: Command Key 映射 (macOS → Cmd, 其他 → Ctrl)
+int event_map_command_key(int key);
 
 #endif // EVENT_QUEUE_H

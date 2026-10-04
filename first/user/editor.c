@@ -4,7 +4,8 @@
 // 按语言(C/C++/Python/Java)语法高亮, 命令面板(Ctrl+Shift+P), 快速打开(Ctrl+P),
 // 鼠标可点标签/侧边栏/文本区定位光标, 块状光标带闪烁。
 //
-// 文件落在内核文件区 (filesys.h): 最多 16 个、每个 <= 4KB、纯文本, 重启不丢。
+// 文件落在内核文件区 (filesys.h): 最多 FS_MAX_FILES=64 个、每个 <= FS_MAX_SIZE=16KB、
+// 纯文本, 重启不丢 (旧注释写的 "最多 16 个、每个 <= 4KB" 与 filesys.h 的实际限制不符)。
 // 所有 GUI 应用编译进内核 (first/user/*.c), 无需独立进程。
 #include "editor.h"
 #include "window.h"   // GUI window lifecycle: GUI_KEY_CLOSE
@@ -12,6 +13,8 @@
 #include "layout.h"
 #include "gfx.h"
 #include "vga.h"
+#include "control.h"
+#include "startmenu.h"
 #include "theme_api.h"   // gui_framework Phase 10: Theme API 集成点
 #include "cjk.h"
 #include "lang.h"
@@ -29,13 +32,13 @@ static void open_quick(void);
 
 // ---------------- 常量 / 布局 ----------------
 #define ED_MAX_TABS  8
-#define ED_BUF       4096      // 单标签缓冲 (<= FS_MAX_SIZE=4096)
+#define ED_BUF       (FS_MAX_SIZE+1)      // 单标签缓冲 (FS_MAX_SIZE=16384, 即 16KB)
 #define ED_NAME      24
-#define ED_ROW_H     16       // 每行像素高 (容纳 16px 汉字)
+#define ED_ROW_H     20       // 每行像素高 (容纳 16px 汉字)
 #define ED_GUTTER    28       // 行号槽宽
-#define ED_SB_W      84       // 侧边栏宽
-#define ED_TAB_H     18       // 标签栏高 (容纳 16px 汉字)
-#define ED_STATUS_H  18       // 状态栏高
+#define ED_SB_W      128       // 侧边栏宽
+#define ED_TAB_H     28       // 标签栏高 (容纳 16px 汉字)
+#define ED_STATUS_H  24       // 状态栏高
 
 typedef enum { ED_NORMAL=0, ED_CMD, ED_QUICK, ED_NAMEMODE } ed_mode_t;
 
@@ -46,10 +49,16 @@ typedef struct {
     int  pos;
     int  top;
     int  dirty;
+    int anchor,undo_valid,undo_len,undo_pos,undo_dirty;
+    char undo[ED_BUF];
     uint32_t dir;   // 所属目录块 LBA (LBA_FS_DIR=根目录)
 } ed_tab_t;
 
-static ed_tab_t g_tabs[ED_MAX_TABS];
+// 注意静态占用: sizeof(ed_tab_t) = 2*(16KB+1) 缓冲 + 元数据 ≈ 32.8KB,
+// 8 个标签 ≈ 262KB .bss —— 是内核里最大的一块, 受 640KB 常规内存约束
+// (micropython/ports/fsos/Makefile:53-54) 时值得进一步调小 ED_MAX_TABS 或
+// 把每个标签的 undo 缓冲改为按需分配。这里先只记录成本, 行为保持不变。
+static ed_tab_t g_tabs[ED_MAX_TABS] __attribute__((section(".bss")));
 static int g_ntabs = 0;
 static int g_cur = 0;
 
@@ -149,17 +158,30 @@ static void ins_char(char c){
     for(int i=t->len;i>t->pos;i--) t->buf[i]=t->buf[i-1];
     t->buf[t->pos]=c; t->len++; t->pos++; t->buf[t->len]=0; t->dirty=1;
 }
-static void del_back(void){ ed_tab_t* t=A(); if(t->pos<=0)return; for(int i=t->pos-1;i<t->len-1;i++)t->buf[i]=t->buf[i+1]; t->len--;t->pos--;t->buf[t->len]=0;t->dirty=1; }
-static void del_fwd(void){ ed_tab_t* t=A(); if(t->pos>=t->len)return; for(int i=t->pos;i<t->len-1;i++)t->buf[i]=t->buf[i+1]; t->len--;t->buf[t->len]=0;t->dirty=1; }
-static void move_up(void){ ed_tab_t* t=A(); int r=cur_row(),c=cur_col(); if(r<=0){t->pos=0;return;} int rs=row_start(r-1),re=row_end(r-1); t->pos=rs+((c<re-rs)?c:(re-rs)); }
-static void move_down(void){ ed_tab_t* t=A(); int r=cur_row(),c=cur_col(); int rc=row_count(); if(r>=rc-1){t->pos=t->len;return;} int rs=row_start(r+1),re=row_end(r+1); t->pos=rs+((c<re-rs)?c:(re-rs)); }
+static int prev_char(ed_tab_t*t,int p){if(p>0)p--;while(p>0&&((unsigned char)t->buf[p]&192)==128)p--;return p;}
+static int next_char(ed_tab_t*t,int p){if(p<t->len)p++;while(p<t->len&&((unsigned char)t->buf[p]&192)==128)p++;return p;}
+static void checkpoint(ed_tab_t*t){for(int i=0;i<=t->len;i++)t->undo[i]=t->buf[i];t->undo_len=t->len;t->undo_pos=t->pos;t->undo_dirty=t->dirty;t->undo_valid=1;}
+static void erase_range(ed_tab_t*t,int start,int end){if(start<0||end<start||end>t->len)return;for(int i=end;i<=t->len;i++)t->buf[start+i-end]=t->buf[i];t->len-=end-start;t->pos=start;t->dirty=1;t->anchor=-1;}
+static int selection(ed_tab_t*t,int*start,int*end){if(t->anchor<0||t->anchor==t->pos)return 0;*start=t->anchor<t->pos?t->anchor:t->pos;*end=t->anchor>t->pos?t->anchor:t->pos;return 1;}
+static void del_back(void){ed_tab_t*t=A();if(t->pos>0)erase_range(t,prev_char(t,t->pos),t->pos);}
+static void del_fwd(void){ed_tab_t*t=A();if(t->pos<t->len)erase_range(t,t->pos,next_char(t,t->pos));}
+static int text_width_bytes(const char*s,int length){int width=0;for(int i=0;i<length;){int n=1;unsigned c=(unsigned char)s[i];if(c>=0xc2&&c<=0xf4){n=c<0xe0?2:c<0xf0?3:4;if(i+n>length)break;}char glyph[5];for(int j=0;j<n;j++)glyph[j]=s[i+j];glyph[n]=0;width+=cjk_text_w(glyph);i+=n;}return width;}
+static void move_row(int target){
+    ed_tab_t*t=A();int start=row_start(cur_row());
+    int width=text_width_bytes(t->buf+start,t->pos-start);
+    int p=row_start(target),end=row_end(target),used=0;
+    while(p<end){int next=next_char(t,p),w=text_width_bytes(t->buf+p,next-p);if(used+w>width)break;used+=w;p=next;}
+    t->pos=p;
+}
+static void move_up(void){int r=cur_row();if(r<=0)A()->pos=0;else move_row(r-1);}
+static void move_down(void){int r=cur_row();if(r>=row_count()-1)A()->pos=A()->len;else move_row(r+1);}
 
 // ---------------- 文件操作 ----------------
 static void refresh_files(void){ fs_init(); g_nf=fs_list(g_fnames,FS_MAX_FILES); if(g_fsel>=g_nf)g_fsel=g_nf-1; if(g_fsel<0)g_fsel=0; }
 static void write_index(void){
     char idx[512]; int p=0;
-    int buf_cap = SCREEN_H * 480 / 200;  // hires: 按屏幕高度缩放缓冲区上限
-    for(int i=0;i<g_nf&&p<buf_cap;i++){ for(int j=0;g_fnames[i][j]&&p<buf_cap;j++) idx[p++]=g_fnames[i][j]; idx[p++]='\n'; }
+    int buf_cap = (int)sizeof(idx)-2;  // hires: 按屏幕高度缩放缓冲区上限
+    for(int i=0;i<g_nf;i++){int len=estlen(g_fnames[i]);if(p+len+1>buf_cap)break;for(int j=0;j<len;j++)idx[p++]=g_fnames[i][j];idx[p++]='\n';}
     idx[p]=0; fs_write("INDEX.TXT",idx);
 }
 static void open_tab(const char* name, uint32_t dir){
@@ -171,21 +193,24 @@ static void open_tab(const char* name, uint32_t dir){
     int n=fs_read_in(dir,name,t->buf,ED_BUF);
     if(n<0){ t->len=0; t->buf[0]=0; encpy(g_msg,"读取失败",sizeof(g_msg)); }
     else { t->len=n; encpy(g_msg,"已打开",sizeof(g_msg)); }
-    t->pos=0; t->top=0; t->dirty=0;
+    t->pos=0; t->top=0; t->dirty=0;t->anchor=-1;t->undo_valid=0;
+    if(n>=0)startmenu_record_file(name,dir);
     g_cur=g_ntabs++;
 }
 static void save_active(void){
+    if(!g_ntabs)return;
     ed_tab_t* t=A();
     if(!t->name[0]){ encpy(g_msg,"无文件名",sizeof(g_msg)); return; }
     t->buf[t->len]=0;
     int rc=fs_write_in(t->dir,t->name,t->buf);
     if(rc==0){ t->dirty=0; refresh_files(); write_index(); encpy(g_msg,"已保存",sizeof(g_msg)); }
-    else if(rc==-3) encpy(g_msg,"目录已满(最多16)",sizeof(g_msg));
-    else if(rc==-4) encpy(g_msg,"数据区已满(4KB)",sizeof(g_msg));
+    else if(rc==-3) encpy(g_msg,"目录已满(最多64)",sizeof(g_msg));
+    else if(rc==-4) encpy(g_msg,"数据区已满(16KB)",sizeof(g_msg));
     else encpy(g_msg,"保存失败",sizeof(g_msg));
 }
 static void save_as(const char* name){ ed_tab_t* t=A(); encpy(t->name,name,ED_NAME); save_active(); }
 static void run_active(void){
+    if(!g_ntabs)return;
     ed_tab_t* t=A(); const char* lang=lang_of(t->name);
     if(!lang){ encpy(g_msg,"未知类型: 需 .py/.c/.java",sizeof(g_msg)); return; }
     if(t->dirty) save_active();
@@ -237,7 +262,7 @@ static void do_cmd(int idx){
         case 4: run_active(); break;
         case 5: g_sb=!g_sb; encpy(g_msg,"侧栏已切换",sizeof(g_msg)); break;
         case 6: close_tab(); break;
-        case 7: if(g_ntabs>0) A()->pos=A()->len; break;
+        case 7: if(g_ntabs>0){A()->anchor=0;A()->pos=A()->len;} break;
     }
 }
 static void open_quick(void){ g_mode=ED_QUICK; g_flen=0; g_filter[0]=0; g_psel=0; refresh_files(); }
@@ -252,7 +277,7 @@ static void finalize_name(void){
         encpy(t->name,g_newname,ED_NAME);
         const char* tpl=templ_for(t->name);
         int i=0; for(;tpl[i]&&i<ED_BUF-1;i++) t->buf[i]=tpl[i];
-        t->buf[i]=0; t->len=i; t->pos=0; t->top=0; t->dirty=1; t->dir=LBA_FS_DIR;
+        t->buf[i]=0; t->len=i; t->pos=0; t->top=0; t->dirty=1; t->dir=LBA_FS_DIR;t->anchor=-1;t->undo_valid=0;
         g_cur=g_ntabs++;
     } else {
         save_as(g_newname);
@@ -300,16 +325,25 @@ static int normal_key(int k){
     if(g_ntabs==0){ if(k==27) return GUI_KEY_CLOSE; return 1; } // 无标签时 ESC 关闭编辑器窗口
 
     ed_tab_t* t=A();
+    int sel_start=0,sel_end=0,has_sel=selection(t,&sel_start,&sel_end);
+    if(k==1){t->anchor=0;t->pos=t->len;return 1;}
+    if(k==3||k==24){if(!has_sel){sel_start=row_start(cur_row());sel_end=row_end(cur_row());}gui_clipboard_set(t->buf+sel_start,sel_end-sel_start);if(k==24){checkpoint(t);erase_range(t,sel_start,sel_end);}return 1;}
+    if(k==26){if(t->undo_valid){for(int i=0;i<=t->undo_len;i++)t->buf[i]=t->undo[i];t->len=t->undo_len;t->pos=t->undo_pos;t->dirty=t->undo_dirty;t->undo_valid=0;t->anchor=-1;scroll();}return 1;}
+    if(k==22){const char*clip=gui_clipboard_get();int len=estlen(clip);if(t->len-(has_sel?sel_end-sel_start:0)+len>=ED_BUF)return 1;checkpoint(t);if(has_sel)erase_range(t,sel_start,sel_end);while(*clip)ins_char(*clip++);scroll();return 1;}
+    if(k==13||k==8||k==KEY_DEL||k==9||(k>=32&&k<=126)){checkpoint(t);if(has_sel){erase_range(t,sel_start,sel_end);if(k==8||k==KEY_DEL)return 1;}}
+    if(k>=KEY_UP&&k<=KEY_END){if(mods&KB_MOD_SHIFT){if(t->anchor<0)t->anchor=t->pos;}else t->anchor=-1;}
     if(k==27){ g_msg[0]=0; return 1; }       // ESC 不清空编辑, 仅消提示
     if(k==13){ ins_char('\n'); scroll(); return 1; }
     if(k==8){ del_back(); scroll(); return 1; }
     if(k==KEY_DEL){ del_fwd(); scroll(); return 1; }
-    if(k==KEY_LEFT){ if(t->pos>0)t->pos--; scroll(); return 1; }
-    if(k==KEY_RIGHT){ if(t->pos<t->len)t->pos++; scroll(); return 1; }
+    if(k==KEY_LEFT){ t->pos=prev_char(t,t->pos); scroll(); return 1; }
+    if(k==KEY_RIGHT){ t->pos=next_char(t,t->pos); scroll(); return 1; }
     if(k==KEY_UP){ move_up(); scroll(); return 1; }
     if(k==KEY_DOWN){ move_down(); scroll(); return 1; }
     if(k==KEY_HOME){ t->pos=row_start(cur_row()); scroll(); return 1; }
     if(k==KEY_END){ t->pos=row_end(cur_row()); scroll(); return 1; }
+    if(k==KEY_WHEEL_UP){if(t->top>0)t->top--;return 1;}
+    if(k==KEY_WHEEL_DOWN){if(t->top<row_count()-1)t->top++;return 1;}
     if(k==KEY_PGUP){ t->top-=(g_rows-1); if(t->top<0)t->top=0; return 1; }
     if(k==KEY_PGDN){ t->top+=(g_rows-1); scroll(); return 1; }
     if(k==9){ ins_char(' '); ins_char(' '); scroll(); return 1; } // Tab -> 两空格
@@ -323,27 +357,28 @@ static void draw_hl(int x,int y,const char* s,int slen,const char* lang,uint8_t 
     (void)is_py;
     while(i<slen){
         char c=s[i];
-        if(c==' '||c=='\t'){ i++; continue; }
-        if(c=='/'&&i+1<slen&&s[i+1]=='/'){ cjk_text(x,y,s+i,COL_DGRAY,bg); return; }   // 行注释
-        if(c=='#'){ cjk_text(x,y,s+i,COL_LCYAN,bg); return; }                          // # 注释/预处理
+        if(c==' '||c=='\t'){ x+=c=='\t'?32:8;i++; continue; }
+        if(c=='/'&&i+1<slen&&s[i+1]=='/'){ cjk_text(x,y,s+i,theme_get_color_idx(COLOR_FG_SOFT),bg); return; }   // 行注释
+        if(c=='#'){ cjk_text(x,y,s+i,theme_get_color_idx(COLOR_FG_SOFT),bg); return; }                          // # 注释/预处理
         if(c=='"'||c=='\''){
             int j=i+1; while(j<slen && s[j]!=c){ if(s[j]=='\\'&&j+1<slen)j++; j++; }
             if(j<slen)j++;
             char tmp[64]; int q=0; for(int m=i;m<j&&q<63;m++)tmp[q++]=s[m]; tmp[q]=0;
-            cjk_text(x,y,tmp,COL_LGREEN,bg); x+=cjk_text_w(tmp); i=j; continue;
+            cjk_text(x,y,tmp,theme_get_color_idx(COLOR_SUCCESS),bg); x+=cjk_text_w(tmp); i=j; continue;
         }
         if((c>='0'&&c<='9')||(c=='.'&&i+1<slen&&s[i+1]>='0'&&s[i+1]<='9')){
             int j=i; while(j<slen&&((s[j]>='0'&&s[j]<='9')||s[j]=='.'||s[j]=='x'||(s[j]>='a'&&s[j]<='f')||(s[j]>='A'&&s[j]<='F')))j++;
             char tmp[32]; int q=0; for(int m=i;m<j&&q<31;m++)tmp[q++]=s[m]; tmp[q]=0;
-            cjk_text(x,y,tmp,COL_YELLOW,bg); x+=cjk_text_w(tmp); i=j; continue;
+            cjk_text(x,y,tmp,theme_get_color_idx(COLOR_WARNING),bg); x+=cjk_text_w(tmp); i=j; continue;
         }
         if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='_'){
             int j=i; while(j<slen&&((s[j]>='A'&&s[j]<='Z')||(s[j]>='a'&&s[j]<='z')||(s[j]>='0'&&s[j]<='9')||s[j]=='_'))j++;
             char w[32]; int q=0; for(int m=i;m<j&&q<31;m++)w[q++]=s[m]; w[q]=0;
-            uint8_t col = kw_match(COMMON_KW,w)?COL_LBLUE:COL_LGRAY;
+            uint8_t col = kw_match(COMMON_KW,w)?theme_get_color_idx(COLOR_ACCENT):theme_get_color_idx(COLOR_FG);
             cjk_text(x,y,w,col,bg); x+=cjk_text_w(w); i=j; continue;
         }
-        char tmp[2]={c,0}; cjk_text(x,y,tmp,COL_LGRAY,bg); x+=cjk_text_w(tmp); i++;
+        int n=1;unsigned char uc=(unsigned char)c;if(uc>=0xc2&&uc<=0xf4)n=uc<0xe0?2:uc<0xf0?3:4;if(i+n>slen)break;
+        char tmp[5];for(int j=0;j<n;j++)tmp[j]=s[i+j];tmp[n]=0;cjk_text(x,y,tmp,theme_get_color_idx(COLOR_FG),bg);x+=cjk_text_w(tmp);i+=n;
     }
 }
 
@@ -351,10 +386,10 @@ static void draw_hl(int x,int y,const char* s,int slen,const char* lang,uint8_t 
 void editor_draw(int x,int y,int w,int h){
     g_cx=x; g_cy=y; g_cw=w; g_ch=h;
     // 暗色背景
-    gfx_fill_idx(x,y,x+w-1,y+h-1,COL_BLACK);
+    gfx_fill_idx(x,y,x+w-1,y+h-1,theme_get_color_idx(COLOR_FIELD));
 
     int ty0 = y + ED_TAB_H;
-    int sb_w = g_sb ? ED_SB_W : 0;
+    int sb_w = (g_sb&&g_cw>=480) ? ED_SB_W : 0;
     int ex = x + sb_w;
     int gutter_x = ex;
     int text_x = ex + ED_GUTTER;
@@ -363,7 +398,7 @@ void editor_draw(int x,int y,int w,int h){
     if(g_rows<1) g_rows=1;
 
     // ---- 标签栏 ----
-    gfx_fill_idx(x, y, x+w-1, ty0-1, COL_DGRAY);
+    gfx_fill_idx(x, y, x+w-1, ty0-1, theme_get_color_idx(COLOR_BG_TITLE));
     int tx = x+2;
     for(int i=0;i<g_ntabs;i++){
         ed_tab_t* t=&g_tabs[i];
@@ -371,27 +406,27 @@ void editor_draw(int x,int y,int w,int h){
         for(int j=0;t->name[j]&&p<ED_NAME-1;j++) lab[p++]=t->name[j];
         if(t->dirty) lab[p++]='*';
         lab[p]=0;
-        int tw = cjk_text_w(lab)+14;
+        int tw=cjk_text_w(lab)+24;int limit=(w-4)/g_ntabs;if(tw>limit)tw=limit;
         g_tabx[i]=tx; g_tabw[i]=tw;
-        uint8_t bg = (i==g_cur)?COL_ACCENT:COL_DGRAY;
-        uint8_t fg = (i==g_cur)?COL_WHITE:COL_LGRAY;
+        uint8_t bg = (i==g_cur)?theme_get_color_idx(COLOR_ACCENT):theme_get_color_idx(COLOR_BG_TITLE);
+        uint8_t fg = (i==g_cur)?theme_get_color_idx(COLOR_FG):theme_get_color_idx(COLOR_FG);
         gfx_fill_idx(tx, y+1, tx+tw-1, ty0-2, bg);
-        cjk_text(tx+3, y+1, lab, fg, bg);
-        if(i==g_cur) cjk_text(tx+tw-9, y+1, "x", COL_WHITE, bg); // 关闭标记
+        cjk_text_ellipsis(tx+6,y+6,lab,tw-20,fg,bg);
+        if(i==g_cur) cjk_text(tx+tw-12,y+6,"x", theme_get_color_idx(COLOR_FG), bg); // 关闭标记
         tx += tw + 3;
     }
 
     // ---- 侧边栏 ----
-    if(g_sb){
-        gfx_fill_idx(x, ty0, x+sb_w-1, status_y-1, COL_DGRAY);
-        cjk_text(x+4, ty0+2, "资源管理器", COL_WHITE, COL_DGRAY);
-        gfx_rect_idx(x+2, ty0+19, x+sb_w-3, ty0+20, COL_ACCENT);
+    if(sb_w){
+        gfx_fill_idx(x, ty0, x+sb_w-1, status_y-1, theme_get_color_idx(COLOR_BG_TITLE));
+        cjk_text(x+4, ty0+2, "资源管理器", theme_get_color_idx(COLOR_FG), theme_get_color_idx(COLOR_BG_TITLE));
+        gfx_rect_idx(x+2, ty0+19, x+sb_w-3, ty0+20, theme_get_color_idx(COLOR_ACCENT));
         int ly = ty0+22;
         for(int i=0;i<g_nf;i++){
             if(ly+16 > status_y-2) break;
-            if(i==g_fsel) gfx_fill_idx(x+2, ly, x+sb_w-3, ly+15, COL_ACCENT_SOFT);
-            uint8_t fg=(i==g_fsel)?COL_ACCENT:COL_LGRAY;
-            cjk_text_ellipsis(x+6, ly, g_fnames[i], sb_w-12, fg, (i==g_fsel)?COL_ACCENT_SOFT:COL_DGRAY);
+            if(i==g_fsel) gfx_fill_idx(x+2, ly, x+sb_w-3, ly+15, theme_get_color_idx(COLOR_ACCENT_SOFT));
+            uint8_t fg=(i==g_fsel)?theme_get_color_idx(COLOR_ACCENT):theme_get_color_idx(COLOR_FG);
+            cjk_text_ellipsis(x+6, ly, g_fnames[i], sb_w-12, fg, (i==g_fsel)?theme_get_color_idx(COLOR_ACCENT_SOFT):theme_get_color_idx(COLOR_BG_TITLE));
             ly += 16;
         }
     }
@@ -408,7 +443,8 @@ void editor_draw(int x,int y,int w,int h){
             int rr = t->top + r;
             int ry = ty0 + r*ED_ROW_H;
             int is_cur = (rr==crow);
-            uint8_t lbg = is_cur ? COL_DGRAY : COL_BLACK;
+            int ss,se,selected=selection(t,&ss,&se)&&row_start(rr)<se&&row_end(rr)>=ss;
+            uint8_t lbg=selected?theme_get_color_idx(COLOR_ACCENT_SOFT):is_cur?theme_get_color_idx(COLOR_BG_TITLE):theme_get_color_idx(COLOR_FIELD);
             // 整行背景
             gfx_fill_idx(gutter_x, ry, x+w-1, ry+ED_ROW_H-1, lbg);
             // 行号
@@ -421,7 +457,7 @@ void editor_draw(int x,int y,int w,int h){
                 for(int m=n-1;m>=0;m--){ num[q++]=tmp[m]; }
                 num[q]=0;
                 int nw=cjk_text_w(num);
-                cjk_text(gutter_x+ED_GUTTER-nw-2, ry, num, COL_DGRAY, lbg);
+                cjk_text(gutter_x+ED_GUTTER-nw-2, ry, num, theme_get_color_idx(COLOR_FG_SOFT), lbg);
             }
             // 内容
             if(rr<rc){
@@ -432,20 +468,21 @@ void editor_draw(int x,int y,int w,int h){
                 if(is_cur){
                     uint8_t phase = (uint8_t)((get_ticks()/450)&1);
                     if(phase){
-                        int cx = text_x + cur_col()*8;
-                        gfx_fill_idx(cx, ry+4, cx+5, ry+ED_ROW_H-4, COL_LGRAY);
+                        int rs=row_start(cur_row());
+                        int cx=text_x+text_width_bytes(t->buf+rs,t->pos-rs);
+                        gfx_fill_idx(cx, ry+4, cx+5, ry+ED_ROW_H-4, theme_get_color_idx(COLOR_FG));
                     }
                 }
             }
         }
     } else {
-        cjk_text(text_x, ty0+4, "无打开的文件", COL_LGRAY, COL_BLACK);
-        cjk_text(text_x, ty0+22, "Ctrl+P 快速打开  Ctrl+N 新建", COL_DGRAY, COL_BLACK);
-        cjk_text(text_x, ty0+40, "Ctrl+Shift+P 命令面板  Ctrl+B 侧栏", COL_DGRAY, COL_BLACK);
+        cjk_text(text_x, ty0+4, "无打开的文件", theme_get_color_idx(COLOR_FG), theme_get_color_idx(COLOR_FIELD));
+        cjk_text(text_x, ty0+22, "Ctrl+P 快速打开  Ctrl+N 新建", theme_get_color_idx(COLOR_BG_TITLE), theme_get_color_idx(COLOR_FIELD));
+        cjk_text(text_x, ty0+40, "Ctrl+Shift+P 命令面板  Ctrl+B 侧栏", theme_get_color_idx(COLOR_BG_TITLE), theme_get_color_idx(COLOR_FIELD));
     }
 
     // ---- 状态栏 ----
-    gfx_fill_idx(x, status_y, x+w-1, y+h-1, COL_ACCENT);
+    gfx_fill_idx(x, status_y, x+w-1, y+h-1, theme_get_color_idx(COLOR_ACCENT));
     ed_tab_t* t = (g_ntabs>0)?A():0;
     char s[64]; int p=0;
     if(t){
@@ -455,20 +492,20 @@ void editor_draw(int x,int y,int w,int h){
         for(int i=0;g_msg[i]&&p<22;i++) s[p++]=g_msg[i];
     }
     s[p]=0;
-    cjk_text(x+4, status_y+1, s, COL_WHITE, COL_ACCENT);
+    cjk_text(x+4, status_y+1, s, theme_get_color_idx(COLOR_FG), theme_get_color_idx(COLOR_ACCENT));
     if(t){
         char pos[16]; int q=0; int cr=cur_row()+1, cc=cur_col()+1;
         pos[q++]='L'; pos[q++]='0'+cr/10; pos[q++]='0'+cr%10;
         pos[q++]=':';
         pos[q++]='C'; pos[q++]='0'+cc/10; pos[q++]='0'+cc%10;
         pos[q]=0;
-        cjk_text(x+w-70, status_y+1, pos, COL_WHITE, COL_ACCENT);
+        cjk_text(x+w-70, status_y+1, pos, theme_get_color_idx(COLOR_FG), theme_get_color_idx(COLOR_ACCENT));
     }
 
     // ---- 悬浮提示 ----
     if(g_msg[0] && g_ntabs>0){
         int mw=cjk_text_w(g_msg);
-        cjk_text(x+w-mw-4, ty0+2, g_msg, COL_YELLOW, COL_BLACK);
+        cjk_text(x+w-mw-4, ty0+2, g_msg, theme_get_color_idx(COLOR_WARNING), theme_get_color_idx(COLOR_FIELD));
     }
 
     // ---- 命令面板 / 快速打开 / 文件名输入 覆盖层 ----
@@ -478,17 +515,17 @@ void editor_draw(int x,int y,int w,int h){
 static void draw_overlay(void){
     int bw=224, bh=140;
     int bx=g_cx+(g_cw-bw)/2, by=g_cy+(g_ch-bh)/2;
-    gfx_fill_idx(bx,by,bx+bw-1,by+bh-1,COL_DGRAY);
-    gfx_rect_idx(bx,by,bx+bw-1,by+bh-1,COL_ACCENT);
+    gfx_fill_idx(bx,by,bx+bw-1,by+bh-1,theme_get_color_idx(COLOR_BG_TITLE));
+    gfx_rect_idx(bx,by,bx+bw-1,by+bh-1,theme_get_color_idx(COLOR_ACCENT));
     const char* title = (g_mode==ED_QUICK)?"快速打开文件":(g_mode==ED_NAMEMODE?g_prompt:"命令面板 (输入过滤)");
-    cjk_text(bx+4,by+3,title,COL_WHITE,COL_DGRAY);
+    cjk_text(bx+4,by+3,title,theme_get_color_idx(COLOR_FG),theme_get_color_idx(COLOR_BG_TITLE));
     // 输入行
-    gfx_fill_idx(bx+4,by+22,bx+bw-5,by+40,COL_BLACK);
-    gfx_rect_idx(bx+4,by+22,bx+bw-5,by+40,COL_ACCENT);
+    gfx_fill_idx(bx+4,by+22,bx+bw-5,by+40,theme_get_color_idx(COLOR_FIELD));
+    gfx_rect_idx(bx+4,by+22,bx+bw-5,by+40,theme_get_color_idx(COLOR_ACCENT));
     const char* inp = (g_mode==ED_NAMEMODE)?g_newname:g_filter;
-    cjk_text(bx+7,by+26,inp,COL_WHITE,COL_BLACK);
+    cjk_text(bx+7,by+26,inp,theme_get_color_idx(COLOR_FG),theme_get_color_idx(COLOR_FIELD));
     int il=estlen(inp);
-    gfx_fill_idx(bx+6+8*il,by+26,bx+7+8*il,by+38,COL_LGRAY);
+    gfx_fill_idx(bx+6+8*il,by+26,bx+7+8*il,by+38,theme_get_color_idx(COLOR_FG));
     // 列表
     recompute();
     int ly=by+46;
@@ -496,11 +533,11 @@ static void draw_overlay(void){
         int idx=g_match[i];
         const char* label = (g_mode==ED_QUICK)?g_fnames[idx]:CMD[idx];
         int sel=(i==g_psel);
-        if(sel) gfx_fill_idx(bx+4,ly,bx+bw-5,ly+15,COL_ACCENT_SOFT);
-        cjk_text(bx+8,ly+1,label, sel?COL_ACCENT:COL_LGRAY, sel?COL_ACCENT_SOFT:COL_DGRAY);
+        if(sel) gfx_fill_idx(bx+4,ly,bx+bw-5,ly+15,theme_get_color_idx(COLOR_ACCENT_SOFT));
+        cjk_text(bx+8,ly+1,label, sel?theme_get_color_idx(COLOR_ACCENT):theme_get_color_idx(COLOR_FG), sel?theme_get_color_idx(COLOR_ACCENT_SOFT):theme_get_color_idx(COLOR_BG_TITLE));
         ly+=18;
     }
-    if(g_nmatch==0) cjk_text(bx+8,by+46,"(无匹配)",COL_DGRAY,COL_DGRAY);
+    if(g_nmatch==0) cjk_text(bx+8,by+46,"(无匹配)",theme_get_color_idx(COLOR_BG_TITLE),theme_get_color_idx(COLOR_BG_TITLE));
 }
 
 // ---------------- 鼠标 ----------------
@@ -513,8 +550,8 @@ int editor_on_mouse(int mx,int my,int ldown){
     // 标签栏
     if(ry < ED_TAB_H){
         for(int i=0;i<g_ntabs;i++){
-            if(rx>=g_tabx[i] && rx<=g_tabx[i]+g_tabw[i]){
-                if(i==g_cur && rx>=g_tabx[i]+g_tabw[i]-9){ close_tab(); }  // 点关闭标记
+            if(mx>=g_tabx[i] && mx<g_tabx[i]+g_tabw[i]){
+                if(i==g_cur && mx>=g_tabx[i]+g_tabw[i]-16){ close_tab(); }  // 点关闭标记
                 else { g_cur=i; }
                 return 1;
             }
@@ -523,13 +560,13 @@ int editor_on_mouse(int mx,int my,int ldown){
     }
 
     int ty0 = g_cy + ED_TAB_H;
-    int sb_w = g_sb ? ED_SB_W : 0;
+    int sb_w = (g_sb&&g_cw>=480) ? ED_SB_W : 0;
     int ex = g_cx + sb_w;
     int text_x = ex + ED_GUTTER;
 
     // 侧边栏文件列表
-    if(g_sb && rx < ED_SB_W){
-        int idx = (ry - (ty0+22)) / 16;
+    if(sb_w && rx < sb_w){
+        int idx = (my - (ty0+22)) / 16;
         if(idx>=0 && idx<g_nf){ g_fsel=idx; open_tab(g_fnames[idx], LBA_FS_DIR); }
         return 1;
     }
@@ -537,16 +574,17 @@ int editor_on_mouse(int mx,int my,int ldown){
     // 文本区: 定位光标
     if(g_ntabs==0) return 1;
     ed_tab_t* t=A();
-    int r = t->top + (ry - ty0)/ED_ROW_H;
+    int r = t->top + (my - ty0)/ED_ROW_H;
     int rc = row_count();
     if(r<0) r=0;
     if(r>=rc) r=rc-1;
     int rs=row_start(r), re=row_end(r);
     int line_len = re-rs;
-    int col = (rx - text_x)/8;
+    int col = (mx - text_x)/8;
     if(col<0) col=0;
     if(col>line_len) col=line_len;
-    t->pos = rs + col;
+    int target=(mx-text_x);int pos=rs;while(pos<re){int next=next_char(t,pos);if(text_width_bytes(t->buf+rs,next-rs)>target)break;pos=next;}
+    t->pos=pos;t->anchor=-1;
     scroll();
     return 1;
 }

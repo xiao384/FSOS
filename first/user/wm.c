@@ -1,8 +1,8 @@
-// wm.c - FSOS（自由安全操作系统）桌面环境（Aurora：macOS 主导的轻量桌面）
+// wm.c - FSOS（自由安全操作系统）桌面环境（统一主题、居中任务栏与可复用控件）
 //
 // 特性:
 //   - 优先使用 UEFI/VBE 原生帧缓冲，桌面布局以实际分辨率为设计基准
-//   - 蓝紫夜色壁纸 + 悬浮 Dock / 应用程序面板（纯色分层模拟玻璃感）
+//   - 蓝紫夜色壁纸 + 居中任务栏 / 开始菜单（纯色分层模拟玻璃感）
 //   - 原创几何图标 (不照搬 Windows 图标) + 中文标签
 //   - 桌面图标 (双击打开) + 网格化开始菜单 (单击启动)
 //   - 窗口: 标题栏(可拖动)、最小化/最大化/关闭按钮、z 序、焦点
@@ -24,10 +24,14 @@
 #include "filemgr.h"
 #include "disktool.h"
 #include "sysconf.h"
+#include "settings.h"
+#include "connectivity.h"
 #include "idt.h"
 #include "mp_entry.h"
 #include "cjk.h"
+#include "icon.h"
 #include "io.h"
+#include "control.h"
 #include "theme.h"    // ui_polish: 圆角半径/对比组合集中声明
 #include "window.h"    // gui_framework Phase 3: 窗口管理器 (app_t, wm_draw_window 等)
 #include "compositor.h" // gui_framework Phase 3: 合成器
@@ -37,9 +41,17 @@
 #include "taskbar.h"     // gui_framework Phase 5: 任务栏
 #include "startmenu.h"
 #include "sidebar.h"
+#include "browser.h"     // 系统内置 Chrome 风格浏览器
 #include "animation.h"   // gui_framework Phase 6: 开始菜单
 #include "aurora_wallpaper.h"
+#include "win_snap.h"    // gui_full_upgrade Phase 4: Window Snap
 #include "linux.h"     // Linuxulator: Ctrl+Alt+L 运行 FS 中的 Linux ELF (HELLO.ELF)
+#include "seccenter.h"  // 安全中心: 用户/权限/加密/审计/配置
+#include "syslogview.h" // 系统日志查看器
+#include "syslog.h"     // 内核日志/审计
+#include "config.h"     // 系统配置
+#include "watchdog.h"   // 看门狗/故障监测
+#include "sysgui.h"     // Phase 2: ring3 图形服务器 (外部窗口槽位)
 // text2x() 时钟大数字从内核内置字体取字形 (与 vga/gfx/cjk 一致, UEFI 下 0xB0000 不可靠)
 #include "boot/uefi/font8x8.h"
 
@@ -53,8 +65,6 @@
 static void d_about(int x, int y, int w, int h);
 static void d_users(int x, int y, int w, int h);
 static void d_clock(int x, int y, int w, int h);
-static void d_settings(int x, int y, int w, int h);
-static int  d_settings_mouse(int mx, int my, int ldown);
 
 // ---- "开发"软件分发: 在 内置 DevStudio 与 宿主 VSCode 之间切换 ----
 // 偏好存于 sysconf (dev_app), 默认内置 DevStudio。按 V(DevStudio) / D(VSCode) 切换。
@@ -84,12 +94,20 @@ static int dev_tick(void) {
     return 0;
 }
 
+// ---- Phase 2: ring3 外部窗口槽位回调 (转发给内核图形服务器 sysgui) ----
+// 每个槽位一组独立回调, 使 ring3 客户端窗口获得真实的标题栏/拖动/焦点/关闭按钮。
+#define EXT_SLOT(n)                                                        \
+    static void ext_draw##n(int x, int y, int w, int h) { sysgui_slot_draw(n, x, y, w, h); } \
+    static int  ext_key##n(int k) { return sysgui_slot_key(n, k); }         \
+    static int  ext_mouse##n(int x, int y, int d) { return sysgui_slot_mouse(n, x, y, d); }
+EXT_SLOT(0) EXT_SLOT(1) EXT_SLOT(2) EXT_SLOT(3)
+
 // g_app 定义在 wm.c (引用 wm.c 内部 static 函数), extern 供 window.c 访问
 app_t g_app[NAPP] = {
     { "关于",     8,   8, 204, 112, 1,0,0,  8,  8,204,112, 1, d_about,  0 },
     { "用户",   126,  16, 184, 140, 0,0,0, 126,16,184,140, 0, d_users,  0 },
     { "时钟",   146,  56, 148, 108, 0,0,0, 146,56,148,108, 0, d_clock,  0 },
-    { "设置",    44,   8, 196, 152, 0,0,0,  44, 8,196,152, 0, d_settings, 0, d_settings_mouse },
+    { "设置",    44,   8, 196, 152, 0,0,0,  44, 8,196,152, 0, settings_draw, settings_on_key, settings_on_mouse },
     // 开发: 统一编辑 Python / C-C++ / Java 工程文件 (可在 DevStudio / VSCode 间切换)
     { "开发",     6,   6, 308, 170, 0,0,0,  6, 6,308,170, 0, dev_draw, dev_key, dev_on_mouse, dev_tick, 0 },
     // FSOS 原生 VSCode 风格代码编辑器 (多标签/侧边栏/语法高亮/命令面板/鼠标交互)
@@ -100,6 +118,18 @@ app_t g_app[NAPP] = {
     { "磁盘工具",   6,   6, 308, 170, 0,0,0,  6, 6,308,170, 0, disktool_draw, disktool_key, disktool_on_mouse, 0, 0 },
     // 原生终端：真正的 WM app，不阻塞桌面主循环。
     { "终端",       6,   6, 308, 170, 0,0,0,  6, 6,308,170, 0, terminal_draw, terminal_key, terminal_on_mouse, terminal_on_tick, 0 },
+    { "任务管理器", 6,6,308,170,0,0,0,6,6,308,170,0,taskmgr_draw,taskmgr_key,taskmgr_on_mouse,taskmgr_tick,0 },
+    // 系统内置 Chrome 风格浏览器: Omnibox 地址栏 + 前进/后退/刷新/主页 + 复用 DNS/TCP/wget 真实下载并渲染网页
+    { "Chrome", 6, 6, 380, 240, 0,0,0, 6, 6, 380, 240, 0, browser_draw, browser_key, browser_on_mouse, browser_tick, 0 },
+    // 安全中心: 用户/权限(明文口令) + 数据加密(XTEA) + 审计 + 系统配置
+    { "安全中心", 30, 30, 320, 210, 0,0,0, 30,30,320,210, 0, seccenter_draw, seccenter_key, seccenter_on_mouse, seccenter_tick, 0 },
+    // 系统日志查看器: 可视化内核 syslog (INFO/WARN/ERR/SEC/DBG), 监控与故障排查
+    { "系统日志", 30, 30, 320, 210, 0,0,0, 30,30,320,210, 0, syslogview_draw, syslogview_key, syslogview_on_mouse, syslogview_tick, 0 },
+    // ---- Phase 2: ring3 外部窗口槽位 (由 sysgui 在客户端调用 SYS_GUI_CREATE 时打开) ----
+    { "ring3 A", 60, 40, 220, 160, 0,0,0, 60,40,220,160, 0, ext_draw0, ext_key0, ext_mouse0, 0, 0 },
+    { "ring3 B", 90, 70, 220, 160, 0,0,0, 90,70,220,160, 0, ext_draw1, ext_key1, ext_mouse1, 0, 0 },
+    { "ring3 C", 120,100, 220, 160, 0,0,0, 120,100,220,160, 0, ext_draw2, ext_key2, ext_mouse2, 0, 0 },
+    { "ring3 D", 150,130, 220, 160, 0,0,0, 150,130,220,160, 0, ext_draw3, ext_key3, ext_mouse3, 0, 0 },
 };
 
 // gui_framework Phase 3: g_maxz/g_focus/g_drag/g_dox/g_doy 已迁移至 window.c
@@ -111,6 +141,9 @@ app_t g_app[NAPP] = {
 #define g_doy     (wm_get_doy())
 
 static int   g_gfx_inited = 0;
+static int g_resize_edges=0;
+static int g_closing[NAPP];
+static snap_region_t g_snap_region = SNAP_NONE;  // Phase 4: 拖动中 Snap 检测
 // gui_framework Phase 4: 桌面状态 (extern 供 shell.c)
 int   g_wallpaper_palette_ready = 0;
 
@@ -132,6 +165,7 @@ const ctx_entry_t g_ctx[] = {
     { "编辑器",   5 },
     { "磁盘工具", 7 },
     { "刷新桌面", -99 },
+    { "自动排列图标", -96 },
     { "关于本机", 0 },
     { "关机",     -98 },
     { "重启",     -97 },
@@ -139,25 +173,31 @@ const ctx_entry_t g_ctx[] = {
 #define NCTX (sizeof(g_ctx)/sizeof(g_ctx[0]))
 const int g_nctx = sizeof(g_ctx)/sizeof(g_ctx[0]);
 
-// 新手提示: 进入桌面后显示 8 秒
+// 新手提示: 进入桌面后显示 8 秒。
+// g_tip_until 由 wm_session_reset() 在每次进入桌面时装载 (get_ticks()+8000),
+// 到期由主循环统一关闭; shell.c 的 desktop_draw_tip() 只消费 g_tip_visible。
 int   g_tip_visible = 1;
 uint32_t g_tip_until = 0;
 
-// 开始菜单项 (9 项, 3x3 网格)
+// 开始菜单项 (17 项; 网格列/行数由 startmenu.c 按分辨率计算, 不再是固定 3x3)
 const startmenu_entry_t g_start[] = {
+    { "文件管理器", 6,         10 },
+    { "编辑器",  5,            ICON_KIND_EDITOR },
+    { "终端",    ACT_TERMINAL, 4 },
+    { "开发",    4,            9 },
+    { "设置",    3,           14 },
     { "关于",    0,           15 },
     { "用户",    1,           1 },
     { "时钟",    2,           13 },
-    { "设置",    3,           14 },
-    { "终端",    ACT_TERMINAL, 4 },
     { "Python",  ACT_PYTHON,   18 },
     { "C/C++",   ACT_CC,       6 },
     { "Java",    ACT_JAVA,     7 },
-    { "开发",    4,            9 },
-    { "编辑器",  5,            6 },
-    { "文件管理器", 6,         10 },
     { "磁盘工具", 7,           11 },
-    { "注销",    ACT_LOGOFF,   8 },
+    { "任务管理器", 9, 3 },
+    { "Chrome",  10,          ICON_KIND_SEARCH },
+    { "安全中心", 11,          ICON_KIND_LOCK },
+    { "系统日志", 12,          3 },
+    { "注销",    ACT_LOGOFF,   ICON_KIND_LOCK },
 };
 #define NSTART (sizeof(g_start)/sizeof(g_start[0]))
 const int g_nstart = (int)(sizeof(g_start)/sizeof(g_start[0]));
@@ -165,7 +205,10 @@ const int g_nstart = (int)(sizeof(g_start)/sizeof(g_start[0]));
 // 桌面图标 (2 列 x 4 行)
 const icon_entry_t g_icons[] = {
     { "此电脑",     6,            2 },
-    { "回收站",    5,           12 },
+    { "编辑器",    5,           ICON_KIND_EDITOR },
+    { "Chrome",    10,          ICON_KIND_SEARCH },
+    { "安全中心",  11,          ICON_KIND_LOCK },
+    { "系统日志",  12,          3 },
     { "文档",       6,           17 },
     { "FSOS 应用", ACT_START,    16 },
 };
@@ -247,264 +290,14 @@ static void draw_cursor(int x, int y) {
 // ============================================================
 static void rect_square(int x,int y,int w,int h,uint8_t c) { rect(x,y,x+w-1,y+h-1,c); }
 
-// 填充圆 (近似)
-static void fcircle(int cx, int cy, int r, uint8_t c) {
-    if (gfx_is_lfb()) {
-        uint8_t cr,cg,cb; gfx_idx_rgb(c,&cr,&cg,&cb);
-        gfx_disc_aa(cx,cy,r,cr,cg,cb);
-    } else {
-        for (int dy = -r; dy <= r; dy++)
-            for (int dx = -r; dx <= r; dx++)
-                if (dx*dx + dy*dy <= r*r)
-                    gfx_pixel_idx(cx + dx, cy + dy, c);
-    }
-}
-// 圆环 (内外半径)
-static void fring(int cx, int cy, int r, int t, uint8_t c) {
-    int r2 = r*r, r1 = (r - t)*(r - t);
-    for (int dy = -r; dy <= r; dy++)
-        for (int dx = -r; dx <= r; dx++) {
-            int d2 = dx*dx + dy*dy;
-            if (d2 <= r2 && d2 >= r1) gfx_pixel_idx(cx + dx, cy + dy, c);
-        }
-}
-
 // gui_framework Phase 4: draw_icon 公开供 shell.c 使用
-static uint8_t icon_bg_for_kind(int kind) {
-    switch (kind) {
-        case 0:  return COL_UI_DOCK_HI_SOFT;
-        case 1:  return COL_ACCENT;
-        case 2:  return COL_ACCENT_SOFT;
-        case 3:  return COL_UI_BG_SOFT;
-        case 4:  return COL_BLACK;
-        case 5:  return COL_ACCENT;
-        case 6:  return COL_ORANGE;
-        case 7:  return COL_BROWN;
-        case 8:  return COL_LRED;
-        case 9:  return COL_LGREEN;
-        case 10: return COL_YELLOW;
-        case 11: return COL_DGRAY;
-        case 12: return COL_LGRAY;        // 回收站: 银灰 (原 COL_PANEL_HI 6-bit 越界偏紫)
-        case 13: return COL_ACCENT;       // 时钟
-        case 14: return COL_DGRAY;        // 设置
-        case 15: return COL_ACCENT;       // 关于
-        case 16: return COL_ACCENT;       // FSOS 应用
-        case 17: return COL_ACCENT;       // 文档
-        case 18: return COL_ACCENT;       // Python
-        default: return COL_UI_BG_SOFT;
-    }
-}
-
-// 图标底色真彩 (macOS Big Sur 风格主色): 仅 LFB 路径使用
-static void icon_rgb_for_kind(int kind, uint8_t* R, uint8_t* G, uint8_t* B) {
-    switch (kind) {
-        case 0:  *R=0x33; *G=0x3A; *B=0x45; break;  // 终端 深板岩
-        case 1:  *R=0x6E; *G=0x9B; *B=0xEA; break;  // 用户 蓝
-        case 2:  *R=0x3B; *G=0x86; *B=0xF2; break;  // 此电脑 蓝
-        case 3:  *R=0x5A; *G=0x6B; *B=0x82; break;  // 任务管理 灰蓝
-        case 4:  *R=0x2B; *G=0x30; *B=0x3A; break;  // 锁定 深灰
-        case 5:  *R=0x4E; *G=0x8D; *B=0xEF; break;  // 软件 蓝
-        case 6:  *R=0xE8; *G=0x7A; *B=0x3C; break;  // 代码 橙
-        case 7:  *R=0xB2; *G=0x7A; *B=0x45; break;  // Java 棕
-        case 8:  *R=0xE3; *G=0x53; *B=0x4B; break;  // 电源 红
-        case 9:  *R=0x38; *G=0xB5; *B=0x6E; break;  // 开发 绿
-        case 10: *R=0x4C; *G=0x9C; *B=0xEF; break;  // 文件夹 蓝
-        case 11: *R=0x5C; *G=0x69; *B=0x7B; break;  // 磁盘 灰
-        case 12: *R=0xC6; *G=0xCF; *B=0xD9; break;  // 回收站 银灰
-        case 13: *R=0x3B; *G=0x86; *B=0xF2; break;  // 时钟 蓝
-        case 14: *R=0x7E; *G=0x8A; *B=0x9C; break;  // 设置 灰
-        case 15: *R=0x3B; *G=0x86; *B=0xF2; break;  // 关于 蓝
-        case 16: *R=0x2E; *G=0x74; *B=0xE6; break;  // FSOS 应用 蓝
-        case 17: *R=0x5A; *G=0xA9; *B=0xF0; break;  // 文档 浅蓝
-        case 18: *R=0x3B; *G=0x86; *B=0xF2; break;  // Python 蓝
-        default: *R=0x5A; *G=0x6B; *B=0x82; break;
-    }
-}
-
-// 渐变圆角底: LFB 用真彩 + 自上而下递减的白色光泽 (玻璃质感); mode13h 回退纯色
-static void tile_bg(int x, int y, int size, int r, uint8_t idx,
-                    uint8_t R, uint8_t G, uint8_t B) {
-    if (gfx_is_lfb()) {
-        gfx_fill_round_rgb_aa(x, y, x + size - 1, y + size - 1, r, R, G, B);
-        // 顶部柔光: 由下至上叠加三层低透明度白色 => 平滑渐变, 顶部更亮
-        gfx_fill_round_rgb_alpha(x, y, x + size - 1, y + size * 76 / 100, r, 255, 255, 255, 18);
-        gfx_fill_round_rgb_alpha(x, y, x + size - 1, y + size * 50 / 100, r, 255, 255, 255, 18);
-        gfx_fill_round_rgb_alpha(x, y, x + size - 1, y + size * 26 / 100, r, 255, 255, 255, 18);
-    } else {
-        fill_round(x, y, x + size - 1, y + size - 1, r, idx);
-    }
-}
-
-static void icon_line(int x0,int y0,int x1,int y1,uint8_t c){
-    uint8_t r,g,b; gfx_idx_rgb(c,&r,&g,&b);
-    if(gfx_is_lfb()) gfx_line_aa(x0,y0,x1,y1,r,g,b); else gfx_pixel_idx(x1,y1,c);
-}
-
-// 真彩版本的圆角填充 / 线条: LFB 用 (R,G,B), 8bpp 回退到给定索引
-static void icon_rfill(int x0,int y0,int x1,int y1,int rad,
-                       uint8_t R,uint8_t G,uint8_t B,uint8_t idx){
-    if(gfx_is_lfb()) gfx_fill_round_rgb_aa(x0,y0,x1,y1,rad,R,G,B);
-    else fill_round(x0,y0,x1,y1,rad,idx);
-}
-static void icon_rline(int x0,int y0,int x1,int y1,
-                       uint8_t R,uint8_t G,uint8_t B,uint8_t idx){
-    if(gfx_is_lfb()) gfx_line_aa(x0,y0,x1,y1,R,G,B); else gfx_pixel_idx(x1,y1,idx);
-}
-// 真彩圆盘: LFB 直接画, 8bpp 用索引近似
-static void icon_rdisc(int cx,int cy,int rad,uint8_t R,uint8_t G,uint8_t B,uint8_t idx){
-    if(gfx_is_lfb()) gfx_disc_aa(cx,cy,rad,R,G,B); else fcircle(cx,cy,rad,idx);
-}
-
+// 统一渲染器委托 (task 9.1): 消除 wm.c 与 icon.c 双份实现, 风格孤岛收敛为单一 icon_render_big
 void draw_icon_big(int kind, int x, int y, int size) {
-    if(size<24) size=24;
-    if (gfx_clip_active() && !gfx_clip_intersects(x, y, x + size - 1, y + size - 1)) return;  // 整图标跳过
-    int r=size/5, cx=x+size/2, cy=y+size/2;
-    uint8_t tile=icon_bg_for_kind(kind);
-    uint8_t fg=theme_get_color_idx(COLOR_FG_TITLE);
-    uint8_t soft=theme_get_color_idx(COLOR_FG_SOFT);
-    uint8_t accent=theme_get_color_idx(COLOR_ACCENT);
-    uint8_t ok=theme_get_color_idx(COLOR_SUCCESS);
-    uint8_t warn=theme_get_color_idx(COLOR_WARNING);
-    uint8_t danger=theme_get_color_idx(COLOR_DANGER);
-
-    // 图标主色 (真彩) + 深色挖空色; 以及常用语义色的真彩值
-    uint8_t R,G,B; icon_rgb_for_kind(kind,&R,&G,&B);
-    uint8_t dR=(uint8_t)(R*52/100), dG=(uint8_t)(G*52/100), dB=(uint8_t)(B*52/100);
-    uint8_t wR,wG,wB; gfx_idx_rgb(fg,&wR,&wG,&wB);        // 白
-    uint8_t aR,aG,aB; gfx_idx_rgb(accent,&aR,&aG,&aB);    // 强调蓝
-    uint8_t sR,sG,sB; gfx_idx_rgb(soft,&sR,&sG,&sB);      // 灰
-
-    tile_bg(x,y,size,r,tile,R,G,B);
-    if(gfx_is_lfb()){
-        uint8_t rr,gg,bb; gfx_idx_rgb(theme_get_color_idx(COLOR_BORDER),&rr,&gg,&bb);
-        gfx_round_rect_rgb_aa(x,y,x+size-1,y+size-1,r,rr,gg,bb);
-    } else rect_round(x,y,x+size-1,y+size-1,r,theme_get_color_idx(COLOR_BORDER));
-
-    int ix=x+size/6, iy=y+size/6, iw=size*2/3;
-    switch(kind){
-    case 1: /* 用户 */
-        icon_rdisc(cx,y+size*31/100,size/10,wR,wG,wB,fg);
-        icon_rfill(x+size*27/100,y+size*51/100,x+size*73/100,y+size*78/100,size/5,wR,wG,wB,fg);
-        break;
-    case 2: /* 此电脑: 白色显示器 + 深色屏幕 */
-        icon_rfill(x+size*17/100,y+size*18/100,x+size*83/100,y+size*67/100,size/8,wR,wG,wB,fg);
-        icon_rfill(x+size*24/100,y+size*26/100,x+size*76/100,y+size*60/100,size/12,0x18,0x2A,0x46,COL_SHADOW);
-        icon_rline(cx,y+size*67/100,cx,y+size*79/100,wR,wG,wB,fg);
-        icon_rline(x+size*35/100,y+size*79/100,x+size*65/100,y+size*79/100,wR,wG,wB,fg);
-        break;
-    case 4: /* 终端 */
-        icon_rfill(ix,iy+size/12,ix+iw-1,iy+size*58/100,r/3,0x14,0x18,0x1F,COL_BLACK);
-        rect_round(ix,iy+size/12,ix+iw-1,iy+size*58/100,r/3,soft);
-        icon_rline(ix+size*20/100,iy+size*25/100,ix+size*34/100,iy+size*37/100,aR,aG,aB,accent);
-        icon_rline(ix+size*34/100,iy+size*37/100,ix+size*20/100,iy+size*49/100,aR,aG,aB,accent);
-        icon_rline(ix+size*43/100,iy+size*50/100,ix+size*63/100,iy+size*50/100,0x5A,0xD6,0x8A,ok);
-        break;
-    case 3: /* 任务管理 */
-        { uint8_t oR,oG,oB, xR,xG,xB; gfx_idx_rgb(ok,&oR,&oG,&oB); gfx_idx_rgb(danger,&xR,&xG,&xB);
-          icon_rfill(x+size*22/100,y+size*53/100,x+size*32/100,y+size*78/100,r/4,oR,oG,oB,ok);
-          icon_rfill(x+size*37/100,y+size*42/100,x+size*47/100,y+size*78/100,r/4,0xF2,0xB0,0x4C,warn);
-          icon_rfill(x+size*52/100,y+size*30/100,x+size*62/100,y+size*78/100,r/4,xR,xG,xB,danger); }
-        break;
-    case 5: /* 软件 */
-        icon_rfill(x+size*22/100,y+size*22/100,x+size*78/100,y+size*78/100,size/6,wR,wG,wB,fg);
-        icon_rfill(x+size*38/100,y+size*38/100,x+size*62/100,y+size*62/100,size/8,aR,aG,aB,accent);
-        icon_rline(x+size*32/100,y+size*32/100,x+size*68/100,y+size*68/100,dR,dG,dB,tile);
-        break;
-    case 6: /* 代码 */
-        icon_rline(x+size*35/100,y+size*27/100,x+size*22/100,cy,wR,wG,wB,fg);
-        icon_rline(x+size*22/100,cy,x+size*35/100,y+size*73/100,wR,wG,wB,fg);
-        icon_rline(x+size*65/100,y+size*27/100,x+size*78/100,cy,wR,wG,wB,fg);
-        icon_rline(x+size*78/100,cy,x+size*65/100,y+size*73/100,wR,wG,wB,fg);
-        icon_rline(cx,y+size*22/100,cx-size/14,y+size*78/100,aR,aG,aB,accent);
-        break;
-    case 7: /* Java */
-        icon_rfill(x+size*26/100,y+size*43/100,x+size*68/100,y+size*73/100,size/8,wR,wG,wB,fg);
-        icon_rfill(x+size*61/100,y+size*34/100,x+size*76/100,y+size*58/100,size/10,wR,wG,wB,fg);
-        icon_rline(x+size*35/100,y+size*27/100,x+size*60/100,y+size*27/100,sR,sG,sB,soft);
-        icon_rline(x+size*35/100,y+size*33/100,x+size*55/100,y+size*33/100,sR,sG,sB,soft);
-        break;
-    case 8: /* 电源 */
-        fring(cx,cy+size/8,size/5,size/16,fg);
-        icon_rfill(cx-size/24,y+size*18/100,cx+size/24,y+size*57/100,size/24,wR,wG,wB,fg);
-        break;
-    case 9: /* 开发 */
-        icon_rline(x+size*27/100,y+size*35/100,cx-size/7,cy,wR,wG,wB,fg);
-        icon_rline(cx-size/7,cy,x+size*27/100,y+size*65/100,wR,wG,wB,fg);
-        icon_rline(x+size*73/100,y+size*35/100,cx+size/7,cy,wR,wG,wB,fg);
-        icon_rline(cx+size/7,cy,x+size*73/100,y+size*65/100,wR,wG,wB,fg);
-        icon_rfill(cx-size/12,cy-size/12,cx+size/12,cy+size/12,size/12,wR,wG,wB,fg);
-        break;
-    case 10: /* 文件夹 */
-        icon_rfill(x+size*14/100,y+size*29/100,x+size*50/100,y+size*43/100,size/9,wR,wG,wB,fg);
-        icon_rfill(x+size*14/100,y+size*36/100,x+size*86/100,y+size*77/100,size/9,wR,wG,wB,fg);
-        icon_rfill(x+size*14/100,y+size*35/100,x+size*86/100,y+size*70/100,size/9,0x8F,0xC7,0xFF,accent);
-        break;
-    case 11: /* 磁盘 */
-        icon_rfill(x+size*20/100,y+size*25/100,x+size*80/100,y+size*75/100,size/8,wR,wG,wB,fg);
-        icon_rfill(x+size*30/100,y+size*31/100,x+size*70/100,y+size*39/100,size/12,sR,sG,sB,soft);
-        icon_rfill(x+size*45/100,y+size*50/100,x+size*55/100,y+size*60/100,size/12,aR,aG,aB,accent);
-        break;
-    case 12: /* 回收站: 垃圾桶 (盖/提手/桶身/竖纹) */
-        icon_rline(x+size*24/100,y+size*28/100,x+size*76/100,y+size*28/100,wR,wG,wB,fg);       // 盖沿
-        icon_rfill(x+size*41/100,y+size*19/100,x+size*59/100,y+size*26/100,size/20,wR,wG,wB,fg); // 提手
-        icon_rfill(x+size*29/100,y+size*31/100,x+size*71/100,y+size*81/100,size/10,wR,wG,wB,fg); // 桶身
-        icon_rline(x+size*43/100,y+size*40/100,x+size*45/100,y+size*71/100,dR,dG,dB,tile);       // 竖纹
-        icon_rline(x+size*57/100,y+size*40/100,x+size*55/100,y+size*71/100,dR,dG,dB,tile);
-        break;
-    case 13: /* 时钟: 表盘 + 指针 */
-        icon_rdisc(cx,cy,size*40/100,sR,sG,sB,soft);
-        icon_rline(cx,cy,cx,cy-size*26/100,wR,wG,wB,fg);
-        icon_rline(cx,cy,cx+size*20/100,cy+size*12/100,wR,wG,wB,fg);
-        icon_rdisc(cx,cy,size*7/100,aR,aG,aB,accent);
-        break;
-    case 14: /* 设置: 齿轮 (圆盘 + 8 齿 + 轴孔) */
-        { int d=size*33/100, d2=d*71/100, tr=size*9/100;
-          icon_rdisc(cx,    cy-d, tr,wR,wG,wB,fg);
-          icon_rdisc(cx+d2, cy-d2,tr,wR,wG,wB,fg);
-          icon_rdisc(cx+d,  cy,   tr,wR,wG,wB,fg);
-          icon_rdisc(cx+d2, cy+d2,tr,wR,wG,wB,fg);
-          icon_rdisc(cx,    cy+d, tr,wR,wG,wB,fg);
-          icon_rdisc(cx-d2, cy+d2,tr,wR,wG,wB,fg);
-          icon_rdisc(cx-d,  cy,   tr,wR,wG,wB,fg);
-          icon_rdisc(cx-d2, cy-d2,tr,wR,wG,wB,fg);
-          icon_rdisc(cx,cy,size*29/100,wR,wG,wB,fg);
-          icon_rdisc(cx,cy,size*12/100,R,G,B,dR); }   // 轴孔 (透出底色)
-        break;
-    case 15: /* 关于: 信息 i */
-        icon_rdisc(cx,cy,size*38/100,aR,aG,aB,accent);
-        icon_rfill(cx-size*4/100,cy+size*2/100,cx+size*4/100,cy+size*24/100,size/12,wR,wG,wB,fg);
-        icon_rdisc(cx,cy-size*18/100,size*6/100,wR,wG,wB,fg);
-        break;
-    case 16: /* FSOS 应用 / 启动台: 3x3 圆点 */
-        for(int rr=0;rr<3;rr++)
-            for(int cc=0;cc<3;cc++){
-                int dx=x+size*(33+cc*17)/100;
-                int dy=y+size*(33+rr*17)/100;
-                icon_rdisc(dx,dy,size*6/100,wR,wG,wB,fg);
-            }
-        break;
-    case 17: /* 文档: 白页 + 折角 + 文本行 */
-        icon_rfill(x+size*25/100,y+size*15/100,x+size*75/100,y+size*85/100,size/10,wR,wG,wB,fg);
-        icon_rline(x+size*60/100,y+size*15/100,x+size*75/100,y+size*30/100,aR,aG,aB,accent);   // 折角
-        icon_rfill(x+size*25/100,y+size*15/100,x+size*61/100,y+size*29/100,size/10,wR,wG,wB,fg);
-        for(int rr=0;rr<3;rr++){
-            int yy=y+size*(43+rr*13)/100;
-            icon_rline(x+size*32/100,yy,x+size*68/100,yy,sR,sG,sB,soft);
-        }
-        break;
-    case 18: /* Python: 蓝色底 + 黄色 P 形 */
-        icon_rfill(x+size*30/100,y+size*22/100,x+size*42/100,y+size*80/100,size/10,0xE8,0xB4,0x3C,warn);
-        icon_rfill(x+size*30/100,y+size*22/100,x+size*72/100,y+size*48/100,size/8,0xE8,0xB4,0x3C,warn);
-        icon_rfill(x+size*42/100,y+size*30/100,x+size*62/100,y+size*40/100,size/12,dR,dG,dB,tile);
-        break;
-    default:
-        icon_rdisc(cx,cy,size/5,wR,wG,wB,fg);
-        break;
-    }
+    icon_render_big(kind, x, y, size);
 }
 
 void draw_icon(int kind, int x, int y) {
-    draw_icon_big(kind, x, y, 26);
+    icon_render_big(kind, x, y, 26);
 }
 
 // ============================================================
@@ -598,53 +391,6 @@ static void d_clock(int x, int y, int w, int h) {
     txt(x + 56 * THEME_SF, y + 56 * THEME_SF, buf, accent, panel);
 }
 
-static void d_settings(int x, int y, int w, int h) {
-    (void)h;
-    uint8_t panel = theme_get_color_idx(COLOR_BG_PANEL);
-    uint8_t field = theme_get_color_idx(COLOR_FIELD);
-    uint8_t fg = theme_get_color_idx(COLOR_FG);
-    uint8_t soft = theme_get_color_idx(COLOR_FG_SOFT);
-    uint8_t accent = theme_get_color_idx(COLOR_ACCENT);
-    int pad = theme_get_padding(PADDING_PANEL);
-    txt(x + pad, y + 2 * THEME_SF, "系统设置", fg, panel);
-    txt(x + pad, y + 16 * THEME_SF, "外观", accent, panel);
-    fill_round(x + pad, y + 28 * THEME_SF, x + w - pad - 1, y + 48 * THEME_SF,
-               theme_get_radius(RADIUS_CTRL_T), field);
-    txt(x + pad + 8 * THEME_SF, y + 34 * THEME_SF, "深色主题", fg, field);
-    txt(x + w - pad - 32 * THEME_SF, y + 34 * THEME_SF, theme_get_mode()==THEME_MODE_DARK?"深色":"浅色", accent, field);
-    fill_round(x + pad, y + 54 * THEME_SF, x + w - pad - 1, y + 74 * THEME_SF,
-               theme_get_radius(RADIUS_CTRL_T), field);
-    txt(x + pad + 8 * THEME_SF, y + 60 * THEME_SF, "桌面动画", fg, field);
-    txt(x + w - pad - 32 * THEME_SF, y + 60 * THEME_SF, anim_get_enabled()?"开启":"关闭", accent, field);
-    txt(x + pad, y + 88 * THEME_SF, "Win+T  终端", soft, panel);
-    txt(x + pad, y + 102 * THEME_SF, "Win+E  设置", soft, panel);
-}
-
-// T4.4: 设置面板鼠标交互 — 点击切换主题/动画
-static int d_settings_mouse(int mx, int my, int ldown) {
-    if (!ldown) return 0;
-    app_t* a = &g_app[3];
-    if (!a->open || a->minimized) return 0;
-    int cx = a->x + 10, cy = a->y + WM_TITLE_H + 8;
-    int cw = a->w - 20;
-    int pad = theme_get_padding(PADDING_PANEL);
-    int x0 = cx + pad, x1 = cx + cw - pad - 1;
-    if (mx < x0 || mx > x1) return 0;
-    int row1_y0 = cy + 28 * THEME_SF, row1_y1 = cy + 48 * THEME_SF;
-    int row2_y0 = cy + 54 * THEME_SF, row2_y1 = cy + 74 * THEME_SF;
-    if (my >= row1_y0 && my < row1_y1) {
-        theme_set_mode(theme_get_mode() == THEME_MODE_DARK ? THEME_MODE_LIGHT : THEME_MODE_DARK);
-        compositor_invalidate_all();
-        return 1;
-    }
-    if (my >= row2_y0 && my < row2_y1) {
-        anim_set_enabled(!anim_get_enabled());
-        compositor_invalidate_all();
-        return 1;
-    }
-    return 0;
-}
-
 // ============================================================
 // RTC 时钟读取 (CMOS)
 // ============================================================
@@ -710,15 +456,32 @@ void rtc_update(void) {
 // ============================================================
 // 应用生命周期
 // ============================================================
-static void close_app(int idx) {
+static void destroy_app(int idx) {
     if (idx < 0 || idx >= NAPP) return;
-    if (idx == 4) devstudio_close();
+    g_closing[idx]=0;wm_window_anim_cancel(&g_app[idx]);
+    // 统一的 else-if 链: 每个下标最多命中一个分支 (原来 idx==3 用的是独立 if,
+    // 与后面的 else-if 链混用, 阅读上会误以为 idx==3 还可能落到其它分支)。
+    if (idx == 3) settings_close();
+    else if (idx == 4) devstudio_close();
     else if (idx == 5) editor_close();
     else if (idx == 8) terminal_close();
+    else if (idx == 10) browser_close();
+    else if (idx >= SYSGUI_FIRST_APP) sysgui_on_wm_closed(idx - SYSGUI_FIRST_APP);  // ring3 客户端
     g_app[idx].open = 0;
     g_app[idx].minimized = 0;
     g_app[idx].maximized = 0;
     g_app[idx].z = 0;
+    wm_set_drag(-1);
+    wm_focus_top();
+    g_force_redraw=1;
+}
+
+static void close_app(int idx){
+    if(idx<0||idx>=NAPP||g_closing[idx])return;
+    app_t*a=&g_app[idx];
+    anim_id_t id=wm_window_anim_begin(a,ANIM_WINDOW_CLOSE,a->x+a->w/20,a->y+a->h/20,a->w*9/10,a->h*9/10);
+    if(id==ANIM_INVALID)destroy_app(idx);else g_closing[idx]=1;
+    g_force_redraw=1;
 }
 
 // ============================================================
@@ -729,14 +492,12 @@ static int launch(int act) {
     if (act == ACT_START) { g_start_open = 1; startmenu_set_open(1); return 0; }
     if (act == ACT_POWEROFF) { desktop_poweroff(); return 0; }
     if (act == ACT_TERMINAL) {
-        int ti = 8;
-        terminal_open();
-        if (!g_app[ti].open) { g_app[ti].open = 1; g_app[ti].minimized = 0; g_app[ti].maximized = 0;
-            wm_window_anim_begin(&g_app[ti], ANIM_WINDOW_OPEN, g_app[ti].x, g_app[ti].y, g_app[ti].w, g_app[ti].h); }
-        g_app[ti].z = wm_next_z();
-        wm_set_focus(ti);
+        // Phase 2 收尾: 终端已迁为 ring3 用户进程, 由内核按需派生 (替代内核内置终端)
+        kernel_spawn_userland("terminal");
         return 0;
     }
+    int app=act;
+    if(app>=0&&app<NAPP){g_closing[app]=0;wm_window_anim_cancel(&g_app[app]);}
     if (act == ACT_PYTHON || act == ACT_CC || act == ACT_JAVA) {
         /* Language launchers always enter DevStudio rather than a demo runtime. */
         sysconf_set_dev_app(DEV_APP_DEVSTUDIO);
@@ -755,10 +516,21 @@ static int launch(int act) {
     }
     if (act >= 0 && act < NAPP) {
         app_t* a = &g_app[act];
-        if (act == 4) dev_open();                // 开发: 依据偏好打开 DevStudio / VSCode
-        if (act == 5) editor_open();             // 编辑器: 重新扫描磁盘文件
-        if (act == 6) filemgr_open();            // 文件管理器: 扫描磁盘文件
-        if (act == 7) disktool_open();           // 磁盘工具: 扫描磁盘/FS 信息
+        // Phase 4: 窗口数量上限检查
+        if (!a->open) {
+            int open_count = 0;
+            for (int i = 0; i < NAPP; i++) if (g_app[i].open) open_count++;
+            if (open_count >= NAPP) return 0;  // 所有窗口已打开, 拒绝
+        }
+        if (!a->open && act == 3) settings_open();
+        if (!a->open && act == 4) dev_open();                // 开发: 依据偏好打开 DevStudio / VSCode
+        if (!a->open && act == 5) editor_open();             // 编辑器: 重新扫描磁盘文件
+        if (!a->open && act == 6) filemgr_open();            // 文件管理器: 扫描磁盘文件
+        if (!a->open && act == 9) taskmgr_open();
+        if (!a->open && act == 7) disktool_open();           // 磁盘工具: 扫描磁盘/FS 信息
+        if (!a->open && act == 10) browser_open();           // 系统内置 Chrome 风格浏览器
+        if (!a->open && act == 11) seccenter_open();         // 安全中心
+        if (!a->open && act == 12) syslogview_open();        // 系统日志查看器
         if (!a->open) { a->open = 1; a->minimized = 0; a->maximized = 0;
             wm_window_anim_begin(a, ANIM_WINDOW_OPEN, a->x, a->y, a->w, a->h); }
         else if (a->minimized) { a->minimized = 0;
@@ -771,6 +543,9 @@ static int launch(int act) {
 
 // 供其它模块 (如文件管理器) 在内部拉起一个窗口应用
 void wm_launch_app(int act) { launch(act); }
+
+// 供内核图形服务器 (sysgui) 关闭 ring3 客户端窗口
+void wm_close_app(int idx) { close_app(idx); }
 
 // ============================================================
 // 快捷键系统
@@ -785,6 +560,7 @@ static void hk_help(void);
 static void hk_close_win(void);
 static void hk_logoff(void);
 static void hk_settings(void);
+static void hk_files(void){g_start_open=0;startmenu_set_open(0);launch(6);}
 static void cycle_focus(int dir);
 
 // hotkey_t 定义已迁移至 shell.h (gui_framework Phase 4)
@@ -804,7 +580,8 @@ const hotkey_t g_hotkeys[] = {
     { KB_MOD_GUI,            'd',     "Win+D 显示桌面", hk_show_desktop },
     { KB_MOD_GUI,            't',     "Win+T 终端",            hk_terminal },
     { KB_MOD_GUI,            'r',     "Win+R 运行",      hk_terminal },
-    { KB_MOD_GUI,            'e',     "Win+E 设置",            hk_settings },
+    { KB_MOD_GUI,            'e',     "Win+E 文件", hk_files },
+    { KB_MOD_GUI, 'i', "Win+I 设置", hk_settings },
     { KB_MOD_GUI,            'l',     "Win+L 注销",                hk_logoff },
     { KB_MOD_CTRL|KB_MOD_ALT,'t',     "Ctrl+Alt+T 终端", hk_terminal },
     { KB_MOD_CTRL|KB_MOD_ALT,KEY_DEL, "Ctrl+Alt+Del 任务",           hk_taskmgr },
@@ -835,7 +612,7 @@ static void hk_show_desktop(void){
     g_start_open = 0; g_show_help = 0;
 }
 static void hk_terminal(void){ g_start_open = 0; startmenu_set_open(0); g_show_help = 0; launch(ACT_TERMINAL); g_wm_skip = 1; }
-static void hk_taskmgr(void){ g_start_open = 0; startmenu_set_open(0); g_show_help = 0; taskmgr_run(); g_wm_skip = 1; }
+static void hk_taskmgr(void){ g_start_open = 0; startmenu_set_open(0); g_show_help = 0; launch(9); }
 static void hk_help(void){ g_show_help = !g_show_help; g_start_open = 0; startmenu_set_open(0); }
 static void hk_close_win(void){
     if (g_focus >= 0 && g_focus < NAPP && g_app[g_focus].open) {
@@ -902,9 +679,12 @@ static int handle_hotkey(int k) {
 static void wm_layout_init(void) {
     int W=SCREEN_W,H=WM_TASKBAR_Y;
     for(int i=0;i<NAPP;i++){
-        int w=(i==4)?(W*68/100):((i==6)?(W*54/100):((i==8)?(W*62/100):(W*44/100)));
-        int h=(i==4)?(H*68/100):((i==6)?(H*50/100):((i==8)?(H*58/100):(H*44/100)));
-        int maxw=W-88,maxh=H-78;if(w>maxw)w=maxw;if(h>maxh)h=maxh;
+        // Phase 2: ring3 外部窗口的几何由客户端请求 (sysgui_create) 决定, 此处不覆盖
+        if (i >= SYSGUI_FIRST_APP) continue;
+        int w=(i==4||i==5||i==8)?(W*86/100):((i==6)?(W*82/100):((i==9)?(W*62/100):(W*44/100)));
+        int h=(i==4||i==5||i==8)?(H*86/100):((i==6)?(H*80/100):((i==9)?(H*68/100):(H*44/100)));
+        if(i==3){w=W*90/100;h=H*90/100;if(w>880)w=880;if(h>640)h=640;}
+        int maxw=W-(i==3?40:88),maxh=H-(i==3?48:78);if(w>maxw)w=maxw;if(h>maxh)h=maxh;
         if(W>=1200&&w<600) w=600;
         if(H>=800&&h<380) h=380;
         int x=(W-w)/2,y=(H-h)/2;
@@ -912,7 +692,7 @@ static void wm_layout_init(void) {
         if(i==8){ x=(W-w)/2; y=H*19/100; }
         if(i==4){ x=(W-w)/2; y=H*10/100; }
         if(x<16) x=16;
-        if(y<50) y=50;
+        if(y<desktop_topbar_h()+8) y=desktop_topbar_h()+8;
         if(x+w>W-16) x=W-16-w;
         if(y+h>H-10) y=H-10-h;
         g_app[i].x=x;g_app[i].y=y;g_app[i].w=w;g_app[i].h=h;g_app[i].ox=x;g_app[i].oy=y;g_app[i].ow=w;g_app[i].oh=h;
@@ -920,9 +700,15 @@ static void wm_layout_init(void) {
 }
 
 
+static int g_ev_quit = 0;        // 处理器请求退出桌面
+static int g_ev_skip = 0;        // 处理器请求跳过一帧
+static int g_ev_key_dirty = 0;   // 本帧有按键 -> 触发重绘
+
 static void wm_session_reset(void) {
     for (int i = 0; i < NAPP; i++) {
-        if (g_app[i].open) close_app(i);
+        // Phase 2: ring3 外部窗口不属于内置会话, 重置时保留 (否则客户端窗口会被清掉)
+        if (i >= SYSGUI_FIRST_APP) continue;
+        if (g_app[i].open) destroy_app(i);
         else { g_app[i].open=0; g_app[i].minimized=0; g_app[i].maximized=0; g_app[i].z=0; }
     }
     wm_layout_init();
@@ -930,9 +716,14 @@ static void wm_session_reset(void) {
     wm_set_drag_offset(0,0);
     g_start_open=0; startmenu_set_open(0); g_show_help=0; g_ctx_open=0; g_sel_icon=-1;
     g_last_click_icon=-1; g_wm_skip=0; g_wm_quit=0; g_force_redraw=1;
-    g_tip_visible=1; g_tip_until=get_ticks()+8000;
+    // 新手提示: 每次进入桌面重新计时并显示 8 秒 (与 g_tip_visible/g_tip_until 的
+    // 声明处注释一致)。原来这里写成 0/0 且没有任何地方给 g_tip_until 赋未来时刻,
+    // 于是 shell.c 的 desktop_draw_tip() 永远不会显示 —— 提示功能实际不可达。
+    g_tip_visible=1; g_tip_until=get_ticks()+8000u;
     g_wallpaper_palette_ready=0;
-    launch(6);
+    g_ev_quit=0; g_ev_skip=0; g_ev_key_dirty=0;
+    gfx_ser_str("[wm] session reset: ev_quit=0 ev_skip=0\n");
+    /* Start with a clean desktop. */
 }
 // ============================================================
 // gui_framework Phase 3: 全屏绘制回调 (注册至 compositor)
@@ -951,19 +742,21 @@ static void wm_draw_all(const rect_t* region) {
     int top_h = desktop_topbar_h();
     if (gfx_clip_intersects(0, 0, VGA_W - 1, top_h - 1))
         desktop_draw_topbar();
-    if (gfx_clip_intersects(2, 66, 142, TASKBAR_Y - 1))
-        draw_icons(mx, my);
-    for (int zz = 0; zz <= g_maxz; zz++) {
+    draw_icons(mx, my);
+    int order[NAPP], count=0;
+    for(int i=0;i<NAPP;i++){int j=count;while(j>0&&g_app[order[j-1]].z>g_app[i].z){order[j]=order[j-1];j--;}order[j]=i;count++;}
+    for (int zi=0;zi<count;zi++) {
+        int zz=g_app[order[zi]].z;
         for (int i = 0; i < NAPP; i++) {
             app_t* a2 = &g_app[i];
             if (!a2->open || (a2->minimized && !wm_window_anim_active(a2))) continue;
-            if (a2->z == zz && gfx_clip_intersects(a2->x, a2->y, a2->x + a2->w - 1, a2->y + a2->h - 1))
+            if (a2->z == zz && gfx_clip_intersects(a2->x, a2->y, a2->x + a2->w + 5, a2->y + a2->h + 7))
                 draw_window(a2, (g_focus == i));
         }
     }
     if (gfx_clip_intersects(0, 0, VGA_W - 1, SCREEN_H - 1))
         draw_tip();
-    if (g_start_open && gfx_clip_intersects(startmenu_x0(), startmenu_y0(),
+    if (startmenu_is_visible() && gfx_clip_intersects(startmenu_x0(), startmenu_y0(),
             startmenu_x0() + startmenu_width() - 1, startmenu_y0() + startmenu_height() - 1))
         draw_start_menu(mx, my);
     if (gfx_clip_intersects(0, TASKBAR_Y, VGA_W - 1, SCREEN_H - 1))
@@ -975,6 +768,32 @@ static void wm_draw_all(const rect_t* region) {
     draw_cursor(mx, my);
 
     if (region) gfx_reset_clip();
+}
+
+// 是否存在"可见且未最小化"的聚焦窗口
+static int wm_has_focus_window(void) {
+    return g_focus >= 0 && g_focus < NAPP && g_app[g_focus].open && !g_app[g_focus].minimized;
+}
+
+// 轻量刷新 (应用 on_tick 光标闪烁 / 按键输入) 只失效受影响区域, 避免整屏重绘。
+// 这是终端滚动/输入"卡顿"的主因修复: 以前每 0.5s 一次的光标闪烁 + 每次按键都会
+// 触发 compositor_invalidate_all() (整屏 1920x1080 重绘)。
+static void wm_inval_focus_regions(void) {
+    if (wm_has_focus_window()) {
+        app_t* a = &g_app[g_focus];
+        compositor_invalidate(a->x - 2, a->y - 2, a->w + 4, a->h + 4);   // 聚焦窗口(含阴影)
+    }
+    compositor_invalidate(0, 0, VGA_W, desktop_topbar_h());              // 顶栏
+    compositor_invalidate(0, WM_TASKBAR_Y, VGA_W, WM_TASKBAR_H);         // Dock/时钟
+    if (sidebar_is_open()) compositor_invalidate(VGA_W - 300, 0, 300, SCREEN_H);
+    if (g_start_open)
+        compositor_invalidate(startmenu_x0(), startmenu_y0(), startmenu_width(), startmenu_height());
+    if (g_ctx_open) {
+        int mw = 300, mh = g_nctx*theme_get_metric(METRIC_ROW_HEIGHT)+8, cx = g_ctx_x, cy = g_ctx_y;
+        if (cx + mw > VGA_W) cx = VGA_W - mw;
+        if (cy + mh > SCREEN_H) cy = SCREEN_H - mh;
+        compositor_invalidate(cx, cy, mw, mh);
+    }
 }
 
 // 纯鼠标移动时, 仅失效"光标矩形 + 受鼠标影响的热区", 由合成器局部重绘 -> 帧率大幅提升。
@@ -990,15 +809,16 @@ static void wm_inval_motion(int px0, int py0, int px1, int py1) {
     compositor_invalidate(px1 - 1, py1 - 1, cw, ch);
     // 顶栏 (含日期时间)
     if ((py0 < th) || (py1 < th)) compositor_invalidate(0, 0, W, th);
-    // 任务栏/Dock (悬停高亮随鼠标)
-    if ((py0 >= TASKBAR_Y) || (py1 >= TASKBAR_Y)) compositor_invalidate(0, TASKBAR_Y, W, WM_TASKBAR_H);
+    // Dock (悬停高亮随鼠标) — 使用 Dock 实际矩形而非全宽
+    {int dx,dy,dw,dh;taskbar_get_rect(&dx,&dy,&dw,&dh);
+     if((py0>=dy&&py0<dy+dh)||(py1>=dy&&py1<dy+dh)) compositor_invalidate(dx,dy,dw,dh);}
     // 侧边栏 (控制中心)
     if ((px0 >= W - 300 && sidebar_is_open()) || (px1 >= W - 300 && sidebar_is_open()))
         compositor_invalidate(W - 300, 0, 300, H);
-    // 桌面图标列
-    int io0 = (px0 >= 18 && px0 <= 142), io1 = (px1 >= 18 && px1 <= 142);
-    if (io0 || io1) { int iy0 = 66, iy1 = TASKBAR_Y; if (iy1 < iy0 + 1) iy1 = iy0 + 1;
-        compositor_invalidate(2, iy0, 140, iy1 - iy0); }
+    for(int i=0;i<g_nicon;i++){int x,y,w,h;desktop_icon_rect(i,&x,&y,&w,&h);
+        if((px0>=x&&px0<x+w&&py0>=y&&py0<y+h)||(px1>=x&&px1<x+w&&py1>=y&&py1<y+h))
+            compositor_invalidate(x,y,w,h);
+    }
     // 窗口: 任一端落在某窗口内 -> 失效该窗口整窗 (标题栏按钮/客户区悬停随鼠标)
     for (int i = 0; i < NAPP; i++) {
         app_t* a = &g_app[i];
@@ -1010,7 +830,7 @@ static void wm_inval_motion(int px0, int py0, int px1, int py1) {
     if (g_start_open)
         compositor_invalidate(startmenu_x0(), startmenu_y0(), startmenu_width(), startmenu_height());
     if (g_ctx_open) {
-        int mw = 300, mh = 220, cx = g_ctx_x, cy = g_ctx_y;
+        int mw = 300, mh = g_nctx*theme_get_metric(METRIC_ROW_HEIGHT)+8, cx = g_ctx_x, cy = g_ctx_y;
         if (cx + mw > VGA_W) cx = VGA_W - mw;
         if (cy + mh > SCREEN_H) cy = SCREEN_H - mh;
         compositor_invalidate(cx, cy, mw, mh);
@@ -1021,33 +841,24 @@ static void wm_inval_motion(int px0, int py0, int px1, int py1) {
 // 事件队列处理器 (T3.2/T3.3): 按优先级分发点击/按键
 // 优先级: 控制中心/上下文菜单 > 开始菜单 > 任务栏 > 窗口 > 桌面 > 键盘
 // ============================================================
-static int g_ev_quit = 0;        // 处理器请求退出桌面
-static int g_ev_skip = 0;        // 处理器请求跳过一帧
-static int g_ev_key_dirty = 0;   // 本帧有按键 -> 触发重绘
 
 // PRIO_CTX_MENU: 控制中心浮动面板 + 上下文菜单 + 右键转发
 static int h_priority_top(const gui_event_t* ev) {
     if (ev->type == EV_MOUSE_RIGHT) {
         // 桌面空白处弹出上下文菜单 (开始菜单打开或任务栏上不弹)
         if (g_start_open || ev->y >= TASKBAR_Y) return 0;
-        int over_win = 0;
+        int over_win = 0, target = -1, top_z = -1;
         for (int i = 0; i < NAPP; i++) {
             app_t* a = &g_app[i];
             if (a->open && !a->minimized &&
-                ev->x >= a->x && ev->x < a->x + a->w && ev->y >= a->y && ev->y < a->y + a->h) { over_win = 1; break; }
+                ev->x >= a->x && ev->x < a->x + a->w && ev->y >= a->y && ev->y < a->y + a->h && a->z > top_z) { over_win = 1; target = i; top_z = a->z; }
         }
         if (!over_win) {
             g_ctx_open = 1; g_ctx_x = ev->x; g_ctx_y = ev->y; g_force_redraw = 1; filemgr_close_ctx();
         } else {
-            for (int i = 0; i < NAPP; i++) {
-                app_t* a = &g_app[i];
-                if (a->open && !a->minimized && a->on_rmouse &&
-                    ev->x >= a->x && ev->x < a->x + a->w && ev->y >= a->y && ev->y < a->y + a->h) {
-                    safe_callback_on_rmouse(a, ev->x, ev->y);
-                    g_force_redraw = 1;
-                    break;
-                }
-            }
+            app_t* a = &g_app[target];
+            if(a->on_rmouse) safe_callback_on_rmouse(a, ev->x, ev->y);
+            g_force_redraw = 1;
         }
         return 1;
     }
@@ -1067,29 +878,15 @@ static int h_priority_top(const gui_event_t* ev) {
 
 // PRIO_START_MENU
 static int h_start_menu(const gui_event_t* ev) {
-    if (ev->type != EV_MOUSE_LEFT) return 0;
-    if (!g_start_open) return 0;
-    int footer_act = startmenu_footer_hit(ev->x, ev->y);
-    if (footer_act == ACT_LOGOFF) {
-        g_start_open = 0; startmenu_set_open(0); g_ev_quit = 1; return 1;
-    }
-    if (footer_act == ACT_POWEROFF) {
-        g_start_open = 0; startmenu_set_open(0); launch(ACT_POWEROFF); return 1;
-    }
-    int hit_item = -1;
-    for (int i = 0; i < (int)NSTART; i++) {
-        int rx, ry, rw, rh;
-        sm_item_rect(i, &rx, &ry, &rw, &rh);
-        if (ev->x >= rx && ev->x <= rx + rw && ev->y >= ry && ev->y <= ry + rh) { hit_item = i; break; }
-    }
-    if (hit_item >= 0) {
-        int act = g_start[hit_item].act;
-        g_start_open = 0; startmenu_set_open(0);
-        if (launch(act)) g_ev_quit = 1;
-    } else {
-        int in_menu = (ev->x >= sm_x0() && ev->x <= sm_x0() + sm_width() && ev->y >= sm_y0() && ev->y <= sm_y0() + sm_height());
-        if (!in_menu) { g_start_open = 0; startmenu_set_open(0); }
-    }
+    if(!g_start_open)return 0;
+    int act=STARTMENU_NONE;
+    if(ev->type==EV_KEY){if(ev->key==KEY_WIN||(kb_mods()&(KB_MOD_ALT|KB_MOD_GUI)))return 0;act=startmenu_on_key(ev->key,kb_mods());}
+    else if(ev->type==EV_MOUSE_LEFT){
+        if(ev->y>=TASKBAR_Y){g_start_open=0;startmenu_set_open(0);return 0;}
+        act=startmenu_on_click(ev->x,ev->y);
+    }else return 0;
+    g_force_redraw=1;
+    if(act!=STARTMENU_NONE){g_start_open=0;startmenu_set_open(0);if(act!=STARTMENU_DISMISS&&launch(act))g_ev_quit=1;}
     return 1;
 }
 
@@ -1098,10 +895,15 @@ static int h_taskbar(const gui_event_t* ev) {
     if (ev->type != EV_MOUSE_LEFT) return 0;
     if (ev->y < TASKBAR_Y) return 0;
     int action = taskbar_hit_action(ev->x, ev->y);
-    if (action == 0) { g_start_open = !g_start_open; startmenu_set_open(g_start_open); }
+    taskbar_feedback(action);
+    if (action == ACT_START || action == ACT_SEARCH) { g_start_open = action==ACT_SEARCH?1:!g_start_open; startmenu_set_open(g_start_open); }
     else if (action == ACT_TERMINAL) { hk_terminal(); }
     else if (action == ACT_POWEROFF) { desktop_poweroff(); }
-    else if (action >= 0 && action < NAPP) { launch(action); }
+    else if (action >= 0 && action < NAPP) {
+        app_t*a=&g_app[action];
+        if(a->open&&!a->minimized&&g_focus==action){a->minimized=1;wm_focus_top();}
+        else launch(action);
+    }
     return 1;
 }
 
@@ -1112,7 +914,7 @@ static int h_window(const gui_event_t* ev) {
     int mx = ev->x, my = ev->y;
     int hit_idx = -1, hit_what = -1, bestz = -1;
     for (int i = 0; i < NAPP; i++) {
-        if (!g_app[i].open || g_app[i].minimized) continue;
+        if (!g_app[i].open || g_app[i].minimized || g_closing[i]) continue;
         int what;
         if (win_hit(&g_app[i], mx, my, &what) && g_app[i].z > bestz) { bestz = g_app[i].z; hit_idx = i; hit_what = what; }
     }
@@ -1123,14 +925,7 @@ static int h_window(const gui_event_t* ev) {
         close_app(hit_idx);
     } else if (hit_what == 1) {                             // 最大化/还原
         app_t* a = &g_app[hit_idx];
-        if (a->maximized) {
-            wm_window_anim_begin(a, ANIM_WINDOW_RESTORE, a->ox, a->oy, a->ow, a->oh);
-            a->x = a->ox; a->y = a->oy; a->w = a->ow; a->h = a->oh; a->maximized = 0;
-        } else {
-            a->ox = a->x; a->oy = a->y; a->ow = a->w; a->oh = a->h;
-            wm_window_anim_begin(a, ANIM_WINDOW_RESTORE, 0, 0, SCREEN_W, TASKBAR_Y);
-            a->x = 0; a->y = 0; a->w = SCREEN_W; a->h = TASKBAR_Y; a->maximized = 1;
-        }
+        wm_toggle_maximize(a);
     } else if (hit_what == 2) {                             // 最小化
         app_t* a = &g_app[hit_idx];
         anim_id_t aid = wm_window_anim_begin(a, ANIM_WINDOW_MINIMIZE, 10, TASKBAR_Y+10, 48, 48);
@@ -1138,8 +933,11 @@ static int h_window(const gui_event_t* ev) {
     } else if (hit_what == 3) {                             // 标题栏拖动
         app_t* a = &g_app[hit_idx];
         if (a->maximized) { a->x = a->ox; a->y = a->oy; a->w = a->ow; a->h = a->oh; a->maximized = 0; }
+        g_resize_edges=0;
         wm_set_drag(hit_idx);
         wm_set_drag_offset(mx - a->x, my - a->y);
+    } else if (hit_what >= HT_RESIZE_LEFT) {
+        g_resize_edges=hit_what;wm_set_drag(hit_idx);
     } else if (hit_what == 4) {                             // 客户区: 转发鼠标给应用
         safe_callback_on_mouse(&g_app[hit_idx], mx, my, 1);
     }
@@ -1176,22 +974,26 @@ static int h_keyboard(const gui_event_t* ev) {
     int k = ev->key;
     g_ev_key_dirty = 1;
     int consumed = 0;
+    int closing = -1;
     if (handle_hotkey(k)) {
         consumed = 1;
     } else if (g_focus >= 0 && g_focus < NAPP && g_app[g_focus].open &&
                !g_app[g_focus].minimized && g_app[g_focus].on_key) {
-        consumed = safe_callback_on_key(&g_app[g_focus], k);
+        closing = g_focus;  // The callback may move focus before requesting close.
+        consumed = safe_callback_on_key(&g_app[closing], k);
     }
     if (consumed == GUI_KEY_CLOSE) {
-        if (g_focus >= 0 && g_focus < NAPP && g_app[g_focus].open) {
-            close_app(g_focus);
-            wm_set_focus(-1);
-            for (int i = NAPP - 1; i >= 0; i--) {
-                if (g_app[i].open && !g_app[i].minimized) { wm_set_focus(i); break; }
+        if (closing >= 0 && closing < NAPP && g_app[closing].open) {
+            close_app(closing);
+            if (g_focus == closing) {
+                wm_set_focus(-1);
+                for (int i = NAPP - 1; i >= 0; i--) {
+                    if (g_app[i].open && !g_app[i].minimized) { wm_set_focus(i); break; }
+                }
             }
         }
     } else if (!consumed) {
-        if (k == KEY_ESC) g_ev_quit = 1;
+        if (k == KEY_ESC) {g_ctx_open=0;g_show_help=0;g_start_open=0;startmenu_set_open(0);}
     }
     return 1;
 }
@@ -1225,6 +1027,7 @@ void wm_demo_run(void) {
     event_queue_init();
     wm_register_handlers();      // T3.2: 注册 6 档优先级事件处理器
     anim_init();
+    settings_apply_preferences();
     sidebar_init();
 
     // 每一次“进入桌面”都是一个新的 UI session：关闭残留窗口、清空焦点、重置布局。
@@ -1242,6 +1045,7 @@ void wm_demo_run(void) {
     for (;;) {
         mouse_state_t m;
         mouse_get(&m);
+        if(connectivity_tick())g_force_redraw=1;
         if (skip) { prev = m; event_queue_sync_mouse(); skip = 0; }
 
         int mx = m.x, my = m.y;
@@ -1288,26 +1092,44 @@ void wm_demo_run(void) {
                 if (n == 0) n = (m.wheel > 0) ? 1 : -1;
                 int count = n > 0 ? n : -n;
                 for (int wi = 0; wi < count; ++wi) safe_callback_on_key(fa, wk);
-                g_force_redraw = 1;
+                // 滚轮只影响该窗口内容: 局部失效该窗口, 避免每次滚轮都整屏重绘(滚动卡顿主因)
+                compositor_invalidate(fa->x - 2, fa->y - 2, fa->w + 4, fa->h + 4);
             }
         }
 
         // 右键事件已由事件队列 PRIO_CTX_MENU 处理器 (h_priority_top) 处理
 
-        // 新手提示超时自动消失
-        if (g_tip_visible && (int)(get_ticks() - g_tip_until) >= 0) g_tip_visible = 0;
+        // 新手提示超时自动消失。"尚未到期" 判定写成 (int32_t)(now - until) < 0,
+        // 即下面的 >= 0 表示已到期: 无符号相减后按有符号比较, 在 ±2^31 ms
+        // (约 24 天) 的回绕范围内都正确, 不要改写成 now >= g_tip_until。
+        // 该行同时驱动 tip_changed -> 结构性全屏重绘, 提示消失后不会残留像素。
+        if (g_tip_visible && (int32_t)(get_ticks() - g_tip_until) >= 0) g_tip_visible = 0;
 
         // ---- 拖动中 ----
         if (g_drag >= 0) {
             if (!m.left) {
+                // Phase 4: 松手时若有 Snap 区域则提交
+                if (g_snap_region != SNAP_NONE && g_drag >= 0 && g_drag < NAPP) {
+                    win_snap_commit(&g_app[g_drag], g_snap_region);
+                    g_snap_region = SNAP_NONE;
+                }
                 wm_set_drag(-1);
             } else {
                 app_t* a = &g_app[g_drag];
-                if (!a->maximized) {
+                if (g_resize_edges) { wm_resize(a,g_resize_edges,mx,my);g_force_redraw=1; }
+                else if (!a->maximized) {
+                    // Phase 4: Snap 状态拖动先还原原几何
+                    if (a->snap_region != SNAP_NONE) {
+                        win_snap_restore(a);
+                        g_snap_region = SNAP_NONE;
+                    }
                     a->x = mx - g_dox; a->y = my - g_doy;
                     if (a->x < 0) a->x = 0;
                     if (a->y < 2) a->y = 2;
-                    if (a->y + TITLE_H > TASKBAR_Y) a->y = TASKBAR_Y - TITLE_H;
+                    wm_constrain(a);
+                    // Phase 4: 检测 Snap 触发并绘制预览
+                    g_snap_region = win_snap_on_drag(a, mx, my);
+                    g_force_redraw=1;
                 }
             }
         }
@@ -1324,6 +1146,7 @@ void wm_demo_run(void) {
         // ---- 脏帧判定 + 局部重绘: 结构性变化全屏重绘, 纯鼠标移动仅失效热区 ----
         int anim_active = anim_tick();
         wm_window_anim_tick();
+        for(int i=0;i<NAPP;i++)if(g_closing[i]&&!wm_window_anim_active(&g_app[i]))destroy_app(i);
         int btn_changed = (m.left != prev.left) || (m.right != prev.right);
         int moved       = (m.x != prev.x) || (m.y != prev.y);
         int tip_changed = (g_tip_visible != s_tip);
@@ -1332,9 +1155,12 @@ void wm_demo_run(void) {
                              && !g_app[g_focus].minimized && g_app[g_focus].on_tick
                              && safe_callback_on_tick(&g_app[g_focus]));
         s_tip   = g_tip_visible;
-        s_first = 0;
-        if (g_force_redraw) g_force_redraw = 0;
-        rtc_update();                       // 空闲帧也推进 RTC, 否则任务栏时钟不走
+
+        // RTC 每帧只读一次 (这里是全工程唯一调用点): shell.c 的顶栏时钟与 wm.c 的
+        // "时钟" 窗口都只消费 rtc_* 数值, 不再各自去扫 CMOS; 下面的 rtc_dirty 判定
+        // 也依赖本次刷新。空闲帧同样要走这一步, 否则没有重绘请求时时钟会停摆。
+        // (任务栏/Dock 本身不显示时间, 见 taskbar.c。)
+        rtc_update();
         int rtc_dirty = 0;
         if (rtc_ok) {
             uint32_t tb = (uint32_t)(rtc_h * 3600 + rtc_m * 60);
@@ -1345,26 +1171,39 @@ void wm_demo_run(void) {
             if (tb != s_tb) { s_tb = tb; rtc_dirty = 1; }
         }
 
-        int dirty = s_first || anim_active || moved || btn_changed || k_dirty
+        // ---- 看门狗: 桌面主循环即系统心跳 (稳定性支柱) ----
+        static int wd_id = -1; static uint32_t wd_last = 0;
+        if (wd_id < 0) wd_id = watchdog_register("desktop");
+        watchdog_feed(wd_id);
+        { uint32_t wd_now = get_ticks();
+          if (wd_now - wd_last >= 1000) { wd_last = wd_now; watchdog_monitor(); sysgui_tick_all(); } }
+
+        int dirty = compositor_has_dirty() || s_first || anim_active || moved || btn_changed || k_dirty
                  || tip_changed || on_tick_dirty || g_ctx_open || g_force_redraw || rtc_dirty;
 
         if (dirty) {
             // gui_framework Phase 4: 结构化变化全屏重绘; 纯鼠标移动/时钟秒进仅局部重绘
             s_draw_mx = mx; s_draw_my = my;
-            int structural = s_first || anim_active || btn_changed || k_dirty
-                          || tip_changed || on_tick_dirty || g_ctx_open || g_force_redraw;
+            int structural = s_first || anim_active || btn_changed
+                          || tip_changed || g_ctx_open || g_force_redraw;
             if (structural) {
                 compositor_invalidate_all();
+            } else if (k_dirty || on_tick_dirty) {
+                // 按键输入 / 应用 on_tick (如终端光标闪烁): 只失效聚焦窗口等受影响区域。
+                // 以前这两类都走整屏重绘 -> 终端滚动与输入明显"卡顿"。
+                if (wm_has_focus_window()) wm_inval_focus_regions();
+                else compositor_invalidate_all();     // 无聚焦窗口(桌面)保守全屏
+                if (moved) wm_inval_motion(prev.x, prev.y, m.x, m.y);
             } else if (moved) {
                 wm_inval_motion(prev.x, prev.y, m.x, m.y);
             } else if (rtc_dirty) {
-                int th = desktop_topbar_h();          // 顶栏含时钟
-                compositor_invalidate(0, 0, VGA_W, th);
+                compositor_invalidate(0, WM_TASKBAR_Y, VGA_W, WM_TASKBAR_H);
                 if (g_app[2].open) compositor_invalidate(g_app[2].x, g_app[2].y, g_app[2].w, g_app[2].h);
             }
             compositor_compose();
             compositor_flip();
         }
+        s_first=0;g_force_redraw=0;
         prev = m;
         __asm__ volatile("hlt");
     }

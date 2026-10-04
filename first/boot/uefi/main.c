@@ -23,6 +23,8 @@
 // 构建脚本 make_uefi_vm.ps1 会用 nm 解析 _start 后经 -DKERNEL_ENTRY 注入; 这里只是兜底默认值。
 // ⚠️ 绝不能跳 0x100000: 那是 Multiboot2 头(数据), 首字节 0xd6 在 64 位是非法指令,
 //    一跳即 #UD 重启 (曾表现为 "ExitBootServices OK 后立刻重启")。
+// 该兜底值与 boot/loader.asm / boot/iso_boot.asm 的 %define KERNEL_ENTRY 默认值
+// 必须一致 (三处均为 0x100020); 正式构建总是注入 nm 解析出的真实 _start。
 #ifndef KERNEL_ENTRY
 #define KERNEL_ENTRY    0x100020ULL
 #endif
@@ -109,6 +111,12 @@ static uint64_t g_acpi_rsdp = 0;
 static const EFI_GUID gAcpi20Guid = {EFI_ACPI_20_TABLE_GUID_DATA1,EFI_ACPI_20_TABLE_GUID_DATA2,EFI_ACPI_20_TABLE_GUID_DATA3,EFI_ACPI_20_TABLE_GUID_D4};
 static const EFI_GUID gAcpi10Guid = {EFI_ACPI_10_TABLE_GUID_DATA1,EFI_ACPI_10_TABLE_GUID_DATA2,EFI_ACPI_10_TABLE_GUID_DATA3,EFI_ACPI_10_TABLE_GUID_D4};
 
+// 把固件 ConfigurationTable 里的 ACPI RSDP 复制到低内存 ACPI_RSDP_COPY_ADDR
+// (efi.h: 0x6800 —— 不再是 0x6500, 那里是 BIOS 路径在用的 VBE 模式表/计数),
+// 供内核 power.c 的 ACPI 关机/重启快速通道使用。
+// ⚠️ 该地址是引导器与内核 power.c 之间的约定: power.c 的 ACPI_RSDP_ADDR 必须
+//    改成同一个值, 否则 UEFI 路径会退化为扫描 EBDA / 0xE0000-0xFFFFF (UEFI
+//    固件通常把 ACPI 表放在高内存, 那里扫不到 -> ACPI 关机失效)。
 static void query_acpi_rsdp(void){
     g_acpi_rsdp=0;
     if(!gST||!gST->ConfigurationTable)return;
@@ -157,7 +165,14 @@ static void query_gop(void) {
     }
     if(best && gop->SetMode && bestMode!=gop->Mode->Mode){if(gop->SetMode(gop,bestMode)==EFI_SUCCESS)uart_puts("[UEFI] GOP mode selected\n");}
     if(best)gBS->FreePool(best);
+    // 只写 +0..+31 (几何/帧缓冲)、+32 的 reserved 与 +40 的 acpi_rsdp。
+    // reserved 对应物理 0x6420/0x6424, 即 BIOS loader 写 e820 内存总量的位置:
+    // UEFI 路径没有 BIOS loader, 该处本来就没有有效值, 显式写 0 反而是必要的 ——
+    // 内核 kernel.c:136-140 只采纳 >=64MB 的值, 写 0 让它确定性地回退到默认值,
+    // 而不是把固件残留内存误当成"物理内存总量" (那会把堆上限压小)。
+    // (efi.h 的 _Static_assert 锁定了该布局, 内核 gfx.c/kernel.c 按同一布局读取)
     gop_info_t* gi=(gop_info_t*)(uintptr_t)GOP_INFO_ADDR;
+    gi->reserved=0;
     gi->magic=GOP_INFO_MAGIC;gi->width=gop->Mode->Info->HorizontalResolution;gi->height=gop->Mode->Info->VerticalResolution;
     gi->pitch=gop->Mode->Info->PixelsPerScanLine*4;gi->bpp=32;gi->format=gop->Mode->Info->PixelFormat;gi->fb_addr=(uint64_t)gop->Mode->FrameBufferBase;gi->acpi_rsdp=g_acpi_rsdp;
     g_gop_info=gi;uart_puts("[UEFI] GOP ");uart_puthex(gi->width);uart_puts("x");uart_puthex(gi->height);uart_puts(" fmt=");uart_puthex(gi->format);uart_puts("\n");
@@ -320,6 +335,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     INTN ksize = load_kernel_from_fs(ImageHandle);
     if (ksize <= 0) PrintErr(L"load KERNEL.BIN failed\r\n");
 
+    // 防御: 若 EFI 加载器自身代码落在内核目标区(0x100000~+ksize)内, 交接时会被"搬内核"
+    // 循环覆盖 -> #UD。正常 EFI 映像基址已抬高到 0x1000000, 不会触发; 此检查作早期告警。
+    {
+        uint64_t self = (uint64_t)(UINTN)efi_main;
+        if (self >= KERNEL_LOAD_BASE && self < KERNEL_LOAD_BASE + (uint64_t)ksize) {
+            uart_puts("[UEFI] WARN: EFI code overlaps kernel region! self=");
+            uart_puthex(self); uart_puts("\n");
+        } else {
+            uart_puts("[UEFI] EFI code safe @"); uart_puthex(self); uart_puts("\n");
+        }
+    }
+
     // 2) 分配页表 (7 页: PML4 + PDPT + PD0..PD3 + 低 2MB 的 4KB PT), 一致映射 0~4GB
     EFI_PHYSICAL_ADDRESS pt = 0;
     EFI_STATUS s2 = gBS->AllocatePages(0 /*AllocateAnyPages*/, EfiLoaderData, 7, &pt);
@@ -336,14 +363,24 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         for (int j = 0; j < 512; j++) { pml4[j]=0; pdpt[j]=0; pd[d][j]=0; }
     }
     for (int j = 0; j < 512; j++) ptlow[j] = 0;
-    pml4[0] = (uint64_t)(UINTN)pdpt | 3;
-    pdpt[0] = (uint64_t)(UINTN)pd[0] | 3;
-    pdpt[1] = (uint64_t)(UINTN)pd[1] | 3;
-    pdpt[2] = (uint64_t)(UINTN)pd[2] | 3;
-    pdpt[3] = (uint64_t)(UINTN)pd[3] | 3;
+    // 权限约定 (三条引导路径必须完全一致, 勿单独修改本文件):
+    //   0 - 512MB  : supervisor (P+RW+PS    = 0x83) —— 内核代码/堆/栈
+    //   512MB - 1GB: user       (P+RW+US+PS = 0x87) —— ring3 用户代码区
+    //                (paging.h: USER_SPACE_START = 0x20000000)
+    //   1GB - 4GB  : supervisor (0x83) —— 解释器模块窗口 + 帧缓冲等 MMIO
+    // 与 BIOS loader.asm:252-269 及 ISO iso_boot.asm 的 PD 填充相同。历史 bug:
+    // 本文件与 ISO 路径把 512MB-1GB 也建成 supervisor, ring3 进程一取指就异常;
+    // 而中间层 (PML4/PDPT) 还必须带 US 位 —— x86 要求从 PML4 到叶子每一级都允许
+    // 用户访问, 只给叶子置 US 是无效的。
+    pml4[0] = (uint64_t)(UINTN)pdpt | 7;   // P+RW+US
+    pdpt[0] = (uint64_t)(UINTN)pd[0] | 7;  // P+RW+US
+    pdpt[1] = (uint64_t)(UINTN)pd[1] | 7;  // P+RW+US
+    pdpt[2] = (uint64_t)(UINTN)pd[2] | 7;  // P+RW+US
+    pdpt[3] = (uint64_t)(UINTN)pd[3] | 7;  // P+RW+US
     // 低 2MB 用 4KB 页 (保持 WB 缓存)。注意: UEFI 下 0xA0000 已不再连接屏幕, 内核
     // 只把它当作 320x200x8 的影子缓冲 (见 GOP 呈现), 因此按普通内存 (WB) 映射即可;
     // 真正需要 UC 的是 GOP 线性帧缓冲 (下方的 MMIO 处理)。
+    // 低 2MB 保持 supervisor (0x83) —— 与另两条路径的 0-512MB 段一致。
     for (int j = 0; j < 512; j++) ptlow[j] = ((uint64_t)j << 12) | 0x83ULL;
     pd[0][0] = (uint64_t)(UINTN)ptlow | 3;   // 指向 4KB PT (不能置 PS 位)
     for (int d = 0; d < 4; d++) {
@@ -353,7 +390,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
             // ⚠️ 原写法漏了 d*1GB 这一项, 结果 4 个 PD 全都映射 0~1GB —— 1GB 以上的
             // 地址 (PCI MMIO 如 SVGA 的 0xF0000000、本地 APIC 0xFEE00000、IO APIC
             // 0xFEC00000) 会被翻译到错误的物理地址, 表现为 MMIO 读回 0xFFFFFFFF。
-            pd[d][j] = (((uint64_t)d << 30) + ((uint64_t)j << 21)) | 0x83; // P+RW+PS(2MB)
+            // 512MB-1GB (d==0 && j>=256) 是 ring3 用户代码区: 必须带 US 位。
+            uint64_t flags = ((d == 0) && (j >= 256)) ? 0x87ULL : 0x83ULL;
+            pd[d][j] = (((uint64_t)d << 30) + ((uint64_t)j << 21)) | flags;
         }
     }
     // GOP 线性帧缓冲是 PCI MMIO: 必须映射为 UC (PCD), 否则内核的绘制写进 CPU 缓存
@@ -365,7 +404,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
             for (int j = 0; j < 512; j++) {
                 uint64_t va = ((uint64_t)d << 30) + ((uint64_t)j << 21);
                 if (va + 0x200000ULL > fb && va < fb + fbsz) {
-                    pd[d][j] = va | 0x93;   // P+RW+PCD (UC)
+                    // US 位沿用上面的统一约定 (只有 512MB-1GB 段是 user),
+                    // 避免"帧缓冲落在该段时把 ring3 权限抹掉"这一路径差异。
+                    uint64_t us = ((d == 0) && (j >= 256)) ? 0x04ULL : 0x00ULL;
+                    pd[d][j] = va | 0x93 | us;   // P+RW+PCD (UC) [+US]
                 }
             }
         }

@@ -9,6 +9,12 @@
 
 // ==================== 开始菜单接口 ====================
 
+#define STARTMENU_NONE (-1000)
+#define STARTMENU_DISMISS (-1001)
+int startmenu_on_key(int key,int mods);
+int startmenu_on_click(int mx,int my);
+int startmenu_is_visible(void);
+void startmenu_record_file(const char* name,uint32_t dir);
 void startmenu_draw(int mx, int my);
 void startmenu_set_open(int open);
 int  startmenu_width(void);

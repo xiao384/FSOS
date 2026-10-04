@@ -20,6 +20,7 @@ void desktop_draw_wallpaper(void);
 void desktop_draw_topbar(void);
 int  desktop_topbar_h(void);            // 顶栏高度 (sidebar 对齐热区用)
 int  desktop_topbar_cluster_x(void);    // 顶栏右侧状态簇左边界 (=控制中心热区)
+void desktop_icon_rect(int i,int*x,int*y,int*w,int*h);
 void desktop_draw_icons(int mx, int my);
 int  desktop_icon_hit(int mx, int my);
 void desktop_draw_tip(void);

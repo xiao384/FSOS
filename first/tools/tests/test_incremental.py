@@ -62,6 +62,14 @@ class TestIncrementalCache(unittest.TestCase):
         os.utime(obj, None)
         self.assertFalse(self.cache.needs_compile(src, obj))
 
+    def test_changed_flags_invalidate_command(self):
+        obj = self._write("flags.o")
+        original = ["gcc", "-Os", "-c", "source.c"]
+        self.assertFalse(self.cache.command_matches(obj, original))
+        self.cache.record_command(obj, original)
+        self.assertTrue(self.cache.command_matches(obj, original))
+        self.assertFalse(self.cache.command_matches(obj, original + ["-mno-red-zone"]))
+
 
 if __name__ == "__main__":
     unittest.main()

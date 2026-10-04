@@ -1,8 +1,12 @@
 // idt.c - IDT / PIC / PIT 实现 (32/64 位通用, 64 位下用 16 字节门)
 #include "idt.h"
+#include "serial.h"
 #include "io.h"
 #include "gfx.h"    // gfx_gop_present(): legacy mode13h compatibility presenter
 #include "sched.h"  // 阶段 2: 时钟中断驱动调度
+#include "syslog.h" // 异常现场审计 (安全/稳定支柱)
+#include "paging.h" // 故障诊断: 查询故障页映射标志
+#include "gdt.h"    // gdt_get_ist(): #DF/NMI 的 IST 专用栈是否已就绪
 #include <stdint.h>
 
 // 外部 ISR 桩 (由 idt_asm.asm 提供)
@@ -40,14 +44,29 @@ static idtr_t     g_idtr;
 static void (*g_irq_handlers[16])(void) = {0};
 static volatile uint32_t g_ticks = 0;
 
-static void idt_set_gate(uint8_t n, uintptr_t handler, uint16_t sel, uint8_t type) {
+// 安装一个中断门。ist = 0 -> 不使用 IST(中断栈表), 一律用当前栈
+// (从 ring3 进入时由 TSS.rsp0 提供内核栈)。
+//
+// IST 使用约定 (与 kernel/core/gdt.c 配合, 两处必须一致):
+//   向量 8 (#DF 双重故障) 与向量 2 (NMI) 使用 IST1 (门描述符里的 ist=1)。
+//   这样即使当前内核栈已损坏 (栈溢出 / 坏 rsp), 这两个异常仍能在 gdt.c 提供的
+//   专用栈上运行, 从而打印寄存器现场后停机, 而不是三连故障重启、现场全丢。
+//   ⚠️ 只有在 gdt_get_ist(0) != 0 (即 gdt_init 已填好 TSS.ist[0]) 时才允许置 1;
+//   否则异常会带着 rsp=0 跳转 -> 立即三连故障。kernel_main 的顺序
+//   (kheap_init -> gdt_init -> ... -> drv_init_all) 满足该前提, idt_init 中
+//   仍显式再检查一次, 使"两处一起改"这一前提不会被静默破坏。
+static void idt_set_gate_ist(uint8_t n, uintptr_t handler, uint16_t sel, uint8_t type, uint8_t ist) {
     g_idt[n].offset_low  = (uint16_t)(handler & 0xFFFF);
     g_idt[n].offset_mid  = (uint16_t)((handler >> 16) & 0xFFFF);
     g_idt[n].offset_high = (uint32_t)((handler >> 32) & 0xFFFFFFFF);
     g_idt[n].selector    = sel;
-    g_idt[n].ist         = 0;
+    g_idt[n].ist         = (uint8_t)(ist & 0x7);   // 3 位: 0=不用 IST, 1=IST1 ...
     g_idt[n].type_attr   = 0x80 | type;  // P=1, DPL=0
     g_idt[n].reserved    = 0;
+}
+
+static void idt_set_gate(uint8_t n, uintptr_t handler, uint16_t sel, uint8_t type) {
+    idt_set_gate_ist(n, handler, sel, type, 0);
 }
 
 static void set_isr(uint8_t n, void (*handler)(void)) {
@@ -68,6 +87,14 @@ void idt_init(void) {
     set_isr(20, isr20);  set_isr(21, isr21);  set_isr(22, isr22);  set_isr(23, isr23);
     set_isr(24, isr24);  set_isr(25, isr25);  set_isr(26, isr26);  set_isr(27, isr27);
     set_isr(28, isr28);  set_isr(29, isr29);  set_isr(30, isr30);  set_isr(31, isr31);
+
+    // #DF(8) 与 NMI(2) 改挂 IST1 (gdt.c 提供的专用栈)。
+    // 仅在 TSS.ist[0] 已就绪时才置 1: 若为 0 就置 1, 异常会带 rsp=0 跳转 -> 立即三连故障。
+    if (gdt_get_ist(0) != 0) {
+        idt_set_gate_ist(8, (uintptr_t)isr8, 0x08, IDT_GATE_INTERRUPT, 1);
+        idt_set_gate_ist(2, (uintptr_t)isr2, 0x08, IDT_GATE_INTERRUPT, 1);
+        serial_debug_puts("[idt] #DF/NMI on IST1 (dedicated stack)\r\n");
+    }
 
     // IRQ 0-15 重映射到 32-47
     set_irq(32, irq0);   set_irq(33, irq1);   set_irq(34, irq2);   set_irq(35, irq3);
@@ -127,6 +154,16 @@ void irq_register(uint8_t irq, void (*handler)(void)) {
 }
 
 static void exception_dump(uint32_t vector, uint32_t eip, uint32_t cs, uint32_t eflags);
+extern uint64_t g_exc_cr2;   // isr_common 捕获的 #PF 故障线性地址
+// isr_common 捕获的中断帧: [0]=vector [1]=err [2]=rip [3]=cs [4]=rflags [5]=rsp [6]=ss
+extern uint64_t g_exc_frame[7];
+// 捕获的通用寄存器: 0..14 = r15,r14,r13,r12,r11,r10,r9,r8,rdi,rsi,rbp,rbx,rdx,rcx,rax
+extern uint64_t g_exc_gpr[15];
+// 串口诊断输出 (定义在本文件下方)
+static void exc_puts(const char* s);
+static void exc_puthex(uint32_t v);
+static void exc_puthex64(uint64_t v);
+static void exc_putbytes(const uint8_t* p, int n);
 
 // 由汇编 ISR/IRQ 桩调用的通用处理函数
 // 参数: vector, eip, cs, eflags (由 idt_asm.asm 的 isr_common 压入)
@@ -136,7 +173,86 @@ void idt_dispatch(uint32_t vector, uint32_t eip, uint32_t cs, uint32_t eflags) {
         if (g_irq_handlers[irq]) g_irq_handlers[irq]();
         pic_send_eoi(irq);
     } else if (vector < 32) {
-        // CPU 异常: 打印寄存器现场并停机, 避免静默忽略后无限重执行
+        // ---- 故障隔离 (故障容错支柱) ----
+        // CS 的 RPL (bit0-1) == 3 表示异常发生在 ring3 用户态。
+        // 用户进程的非法访问/非法指令只应终止该进程, 绝不能让内核停机:
+        // 记审计日志 -> 置当前进程 DEAD -> 由随后的 sched_tick_isr 切走。
+        if ((cs & 3) == 3) {
+            syslog(SYSLOG_ERROR, "fault: ring3 exception #%d pid=%d rip=0x%x cr2=0x%x -> kill process",
+                   (int)vector, sched_current_pid(), (unsigned)eip, (unsigned)g_exc_cr2);
+            // 串口诊断 (COM1): 便于无窗口环境下定位用户态崩溃
+            exc_puts("*** RING3 FAULT #");
+            exc_puthex(vector);
+            exc_puts(" pid=");
+            exc_puthex((uint32_t)sched_current_pid());
+            exc_puts(" rip=0x");
+            exc_puthex(eip);
+            exc_puts(" cs=0x");
+            exc_puthex(cs);
+            exc_puts(" cr2=0x");
+            exc_puthex64(g_exc_cr2);
+            exc_puts("\r\n    frame(hex): vec=");
+            exc_puthex64(g_exc_frame[0]);
+            exc_puts(" err=");
+            exc_puthex64(g_exc_frame[1]);
+            exc_puts(" rip=");
+            exc_puthex64(g_exc_frame[2]);
+            exc_puts(" cs=");
+            exc_puthex64(g_exc_frame[3]);
+            exc_puts(" rfl=");
+            exc_puthex64(g_exc_frame[4]);
+            exc_puts(" rsp=");
+            exc_puthex64(g_exc_frame[5]);
+            exc_puts(" ss=");
+            exc_puthex64(g_exc_frame[6]);
+            exc_puts("\r\n    gpr: rax=");
+            exc_puthex64(g_exc_gpr[14]);
+            exc_puts(" rcx=");
+            exc_puthex64(g_exc_gpr[13]);
+            exc_puts(" rdx=");
+            exc_puthex64(g_exc_gpr[12]);
+            exc_puts(" rdi=");
+            exc_puthex64(g_exc_gpr[8]);
+            exc_puts(" rsi=");
+            exc_puthex64(g_exc_gpr[9]);
+            exc_puts(" r8=");
+            exc_puthex64(g_exc_gpr[7]);
+            exc_puts(" r9=");
+            exc_puthex64(g_exc_gpr[6]);
+            // 故障指令处的字节 (辅助判断是否落在数据/填充字节上)
+            exc_puts("\r\n    mem[rip]:        ");
+            exc_putbytes((const uint8_t*)(uintptr_t)g_exc_frame[2], 8);
+            exc_puts("\r\n    pf_err: ");
+            exc_puts((g_exc_frame[1] & 1) ? "PROT" : "NOTPRESENT");
+            exc_puts((g_exc_frame[1] & 2) ? " WRITE" : " READ");
+            exc_puts((g_exc_frame[1] & 4) ? " USER" : " KERNEL");
+            exc_puts((g_exc_frame[1] & 16) ? " IFETCH" : " DATA");
+            exc_puts("\r\n");
+            // 诊断: 故障指令页与 CR2 页的映射标志 (0xFFFFFFFF = 未映射)
+            {
+                uint64_t f1 = 0, f2 = 0, f3 = 0;
+                int64_t p1 = paging_query(g_exc_frame[2] & ~0xFFFULL, &f1);
+                int64_t p2 = paging_query(g_exc_cr2 & ~0xFFFULL, &f2);
+                int64_t p3 = paging_query(0x20020000ULL, &f3);
+                exc_puts("    rip_page  pa=0x");
+                exc_puthex((uint32_t)p1);
+                exc_puts(" fl=0x");
+                exc_puthex((uint32_t)f1);
+                exc_puts("\r\n    cr2_page  pa=0x");
+                exc_puthex((uint32_t)p2);
+                exc_puts(" fl=0x");
+                exc_puthex((uint32_t)f2);
+                exc_puts("\r\n    code_page pa=0x");
+                exc_puthex((uint32_t)p3);
+                exc_puts(" fl=0x");
+                exc_puthex((uint32_t)f3);
+                exc_puts("\r\n");
+            }
+            if (sched_kill_current())
+                return;   // 内核保持存活, 调度器将切换到其他线程
+            syslog(SYSLOG_ERROR, "fault: no other runnable thread -> halt");
+        }
+        // ring0 异常: 内核状态不可信, 打印寄存器现场并停机, 避免静默后无限重执行
         exception_dump(vector, eip, cs, eflags);
         for (;;) { __asm__ volatile("cli; hlt"); }
     }
@@ -154,8 +270,7 @@ static const char* const EXC_NAMES[32] = {
 };
 
 static void exc_putc(char c) {
-    while (!(inb(0x3FD) & 0x20)) { }
-    outb(0x3F8, (uint8_t)c);
+    serial_debug_putc(c);
 }
 static void exc_puts(const char* s) {
     for (; *s; ++s) exc_putc(*s);
@@ -168,11 +283,23 @@ static void exc_puthex(uint32_t v) {
 
 // 由 idt_asm.asm 的 isr_common 填充: #PF 故障线性地址
 uint64_t g_exc_cr2 = 0;
+// 由 idt_asm.asm 的 isr_common 填充: 完整中断帧 (ring3 故障诊断用)
+uint64_t g_exc_frame[7] = {0};
+uint64_t g_exc_gpr[15] = {0};
 
 static void exc_puthex64(uint64_t v) {
     const char* d = "0123456789ABCDEF";
     exc_putc('0'); exc_putc('x');
     for (int i = 60; i >= 0; i -= 4) exc_putc(d[(v >> i) & 0xF]);
+}
+// 以十六进制转储 n 个字节 (用于核对用户代码在内存中的真实内容)
+static void exc_putbytes(const uint8_t* p, int n) {
+    const char* d = "0123456789ABCDEF";
+    for (int i = 0; i < n; i++) {
+        exc_putc(d[(p[i] >> 4) & 0xF]);
+        exc_putc(d[p[i] & 0xF]);
+        exc_putc(' ');
+    }
 }
 
 // 异常现场打印 (串口 + VGA 屏幕), 然后停机

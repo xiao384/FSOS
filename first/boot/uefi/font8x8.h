@@ -11,7 +11,18 @@
 #ifndef UEFI_FONT8X8_H
 #define UEFI_FONT8X8_H
 
-// g_font8x8[ch - 0x20] = 字符 ch 的 8x8 位图 (bit7 = 最左像素)
+// g_font8x8[ch - 0x20] = 字符 ch 的 8x8 位图 (列优先, 与 petme128 原表一致)。
+//
+// ⚠️ 位序/字节序 (所有消费者都按这个读, 不要按"行优先 / bit7=最左"理解, 那会画出
+//    转置的字形): 8 个字节是 8 个"列", 第 0 字节 = 最左列; 每个字节里
+//      bit0 = 该列最上方的像素 ... bit7 = 该列最下方的像素 (低位在上)。
+//    绘制等价于:
+//      for (col = 0; col < 8; col++) { bits = g_font8x8[c-0x20][col];
+//        for (row = 0; row < 8; row++) pixel(x + col, y + row) = (bits >> row) & 1; }
+//    例: '!' = {0x00,0x00,0x00,0x4f,0x4f,0x00,0x00,0x00} —— 第 3/4 列自顶部起连续
+//    4 个像素 + 下方一个点, 正是感叹号。
+//    消费者: kernel/drivers/gfx.c (gfx_glyph_plain / gfx_text_idx / gfx_glyph_aa) 与
+//            kernel/drivers/vga.c (vga_draw_char), 均按 (bits >> row) & 1 取值。
 static const unsigned char g_font8x8[96][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // 32 ' '
     {0x00,0x00,0x00,0x4f,0x4f,0x00,0x00,0x00}, // 33 '!'

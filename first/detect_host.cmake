@@ -3,7 +3,7 @@
 # 供 first/CMakeLists.txt 消费。IDE 辅助路径仍非产物权威路径 (权威 = tools/fsos.py)。
 
 if(NOT DEFINED HOST_NASM_FMT)
-  if(CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin")
+  if(NOT WIN32)
     set(HOST_NASM_FMT_64 elf64)
     set(HOST_NASM_FMT_32 elf32)
     set(HOST_LD_EMU_64 elf_x86_64)

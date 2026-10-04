@@ -27,7 +27,11 @@ extern const char bt_py_source[];
 extern char stack_top[];
 
 // 执行一段 Python 源码字符串
-static void do_str(const char *src, mp_parse_input_kind_t input_kind) {
+// strlen() 由本端口链接的 shared/libc/string0.c 提供 (Makefile 的 SRC_C 里
+// 明确列出, 与 printf.c 一起替代宿主 libc); 这里不是宿主 libc 调用。
+// free_len=0: src 是调用方的 static/栈缓冲, 所有权不属于 lexer, 不能让它释放
+// (对比 mp_lexer_new_from_file(): 那里的 buf 是 m_malloc 出来的, 必须传长度)。
+static int do_str(const char *src, mp_parse_input_kind_t input_kind) {
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         mp_lexer_t *lex = mp_lexer_new_from_str_len(MP_QSTR__lt_stdin_gt_, src, strlen(src), 0);
@@ -36,8 +40,10 @@ static void do_str(const char *src, mp_parse_input_kind_t input_kind) {
         mp_obj_t module_fun = mp_compile(&parse_tree, source_name, true);
         mp_call_function_0(module_fun);
         nlr_pop();
+        return 0;
     } else {
         mp_obj_print_exception(&mp_plat_print, (mp_obj_t)nlr.ret_val);
+        return -1;
     }
 }
 
@@ -130,7 +136,8 @@ void gc_collect(void) {
     // (MicroPython 会自动把 mp_state_ctx 作为根, 无需手动扫描)
     //
     // 说明: 扫描整段内核栈(64KB)会把栈上的非指针垃圾误判为 GC 指针,
-    // 但这些值几乎不可能落在 GC 堆(0x04000000-0x04800000)范围内,
+    // 但这些值几乎不可能落在 GC 堆 (MP_HEAP_START .. +MP_HEAP_SIZE,
+    // 见 mpconfigport.h: 0x01000000 起 8MB) 范围内,
     // 因此 gc_mark_subtree 会安全忽略它们; 若真要精确, 可在此过滤范围。
     void *dummy;
     gc_collect_start();
@@ -143,6 +150,18 @@ void gc_collect(void) {
 }
 #endif
 
+// 文件区文件 -> lexer (供 MICROPY_ENABLE_EXTERNAL_IMPORT=1 时的 import 使用)
+//
+// buf 的所有权 (易错点, 改动前务必确认):
+//   mp_lexer_new_from_str_len(name, str, len, free_len) 的第 4 个参数 free_len
+//   不是"多分配了 len 个字节", 而是"关闭 reader 时按这个长度 m_del 掉 str"
+//   (py/reader.c: free_len > 0 才 m_free, 且必须与 m_malloc 的实参一致)。
+//   这里 buf = m_malloc(FS_MAX_SIZE + 1), 所以必须传 FS_MAX_SIZE + 1:
+//   它才是"把缓冲交给 lexer 释放"的那个开关。
+//   释放时机: mp_parse() 注册了 nlr jump callback (py/parse.c:1027),
+//   正常结束走 nlr_pop_jump_callback(true) -> mp_lexer_free() -> reader.close(),
+//   抛异常时由 nlr 回调同样调用 mp_lexer_free(), 两条路径都只释放一次,
+//   不会泄漏也不会 double free。传 0 反而是"调用方保留", 每次 import 泄漏 16KB。
 mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
     const char *path = qstr_str(filename);
     char *buf = m_malloc(FS_MAX_SIZE + 1);
@@ -191,11 +210,17 @@ int mp_available(void) {
     return 1;
 }
 
+// spec 5.2.7: 真实构建运行可用, 无"不可用原因"。
+const char* mp_unavailable_reason(void) {
+    return 0;   // NULL
+}
+
 // 执行一段 Python 源码（桌面“开发”应用运行 .py 文件时调用）。
 // 与 REPL 的区别：执行完源码立即返回；stdout 同时进入 FSOS console buffer，
 // 由 DevStudio/Terminal 的输出面板显示，绝不清屏，也不等待“Press any key”。
 int mp_fsos_run_str(const char *src) {
     if (!src) return -1;
+    mp_hal_set_buffered(1);
     if (!g_mp_ready) {
         nlr_buf_t nlr;
         mp_hal_console_reset();
@@ -206,13 +231,15 @@ int mp_fsos_run_str(const char *src) {
             nlr_pop();
         } else {
             mp_obj_print_exception(&mp_plat_print, (mp_obj_t)nlr.ret_val);
+            mp_hal_set_buffered(0);
             return -1;
         }
     } else {
         mp_hal_console_reset();
     }
-    do_str(src, MP_PARSE_FILE_INPUT);
-    return 0;
+    int rc=do_str(src, MP_PARSE_FILE_INPUT);
+    mp_hal_set_buffered(0);
+    return rc;
 }
 
 // 桌面启动期调用: 初始化运行时并预编译 BT 字节码, 使后续打开终端瞬时 (不再现场编译卡顿)。
@@ -275,18 +302,27 @@ int mp_fsos_run(int mode) {
 
     if (mode == MP_MODE_BT) {
         // run_bt 在编译失败时不会调用 G_BT_FUN; 返回是否真正进入了 BT。
-        int ok = G_BT_FUN ? 1 : 0;
         run_bt();
         return G_BT_FUN ? 1 : 0;
-    } else {
-#if MICROPY_ENABLE_COMPILER
-        // T4.1: REPL 已移至 mp_fsos_run_buffered, 不再清屏/直写全屏文本
-        return 1;
-#else
-        run_bt();
-        return G_BT_FUN ? 1 : 0;
-#endif
     }
+
+#if MICROPY_ENABLE_COMPILER
+    // MP_MODE_REPL: 进入交互式 REPL (terminal.c 的 python 命令走这里)。
+    // 以前这里只是 `return 1;` —— 一个空操作: 命令什么都不显示, 而唯一真正
+    // 可用的 REPL 实现 fsos_repl() 只被 mp_fsos_run_buffered() 调用, 后者的
+    // 调用方 (lang.c 里 src == NULL 的分支) 永远拿不到 NULL -> REPL 实际不可达。
+    // 现在两个入口进同一个 fsos_repl(), 区别只在 stdout 去向:
+    //   本入口 (系统终端的 python 命令): 直写 VGA 控制台 + COM1, 用户看得见;
+    //   mp_fsos_run_buffered()        : 经 console_emit 进环形缓冲, 由 WM 窗口
+    //                                    终端 / DevStudio 输出面板 drain 回填。
+    // fsos_repl() 自带逐行 nlr 保护 (do_str), 退出条件: exit / quit / Ctrl+D。
+    mp_hal_set_buffered(0);     // 防上一次调用异常退出后残留缓冲模式 (输出会不可见)
+    fsos_repl();
+    return 1;
+#else
+    run_bt();
+    return G_BT_FUN ? 1 : 0;
+#endif
 
     // 不再调用 mp_deinit(): 保留 MicroPython 运行时与已编译字节码,
     // 使后续重复打开终端无需重新初始化/编译, 彻底消除"每次开终端卡一下"。

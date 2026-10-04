@@ -11,8 +11,10 @@
 #define GFX_COLORS 32
 extern const uint32_t gfx_palette[GFX_COLORS];
 // 现代 UI 柔和扩展色 (COL_UI_* 160..165, 6-bit DAC 格式, 与 gfx_palette 一致)
-#define GFX_COLORS_EXT 24
+#define GFX_COLORS_EXT 25
 extern const uint32_t gfx_palette_ext[GFX_COLORS_EXT];
+// Replace UI token colors only; legacy VGA and bitmap palettes remain intact.
+void gfx_set_ui_palette(const uint32_t* colors, int count);
 
 void  gfx_init(void);
 // 强制使用 8bpp mode13h 路径 (即便 boot.asm 探测到 VBE 也忽略).
@@ -22,8 +24,11 @@ void  gfx_init_mode13(void);
 int   gfx_width(void);
 int   gfx_height(void);
 int   gfx_is_lfb(void);          // 1 = VBE 线性帧缓冲, 0 = mode13h 8bpp
-int   gfx_font_scale(void);      // 字体缩放因子 (LFB=2, mode13h=1)
-int   gfx_scale(void);           // 逻辑->原生像素缩放 (GOP 原生>1, 其余=1)
+int   gfx_font_scale(void);      // 字体缩放因子 (VBE LFB: 按屏高 2/3/4; mode13h 与 UEFI GOP 原生路径: 1)
+// 逻辑->原生像素缩放: 当前所有路径恒为 1 —— GOP 帧缓冲按【原生分辨率】使用, 逻辑
+// 坐标就等于物理坐标; 文本放大由 theme/CJK 层自己做最近邻块拷贝。g_scale>1 的
+// 抗锯齿放大路径 (gfx_glyph_aa 等) 目前未启用, 详见 gfx.c 中该族的注释。
+int   gfx_scale(void);
 
 // 真彩接口 (LFB / 桌面)
 void gfx_clear_rgb(uint8_t r, uint8_t g, uint8_t b);
@@ -103,11 +108,32 @@ int  gfx_desktop_wallpaper_present(const uint16_t* src, int sw, int sh,
 // 使"仅重绘变化区域"成为可能, 大幅降低整屏合成开销。
 void gfx_set_clip(int x0, int y0, int x1, int y1);
 void gfx_reset_clip(void);
+void gfx_get_clip(int* active,int* x0,int* y0,int* x1,int* y1);
 // 当前是否处于裁剪状态 / 是否与逻辑矩形相交 (供上层跳过无关绘制)
 int  gfx_clip_active(void);
 int  gfx_clip_intersects(int x0, int y0, int x1, int y1);
 
 void gfx_flip(void);             // 后台缓冲 -> 前台 (翻页)
+
+void gfx_ser_putc(char c);
+void gfx_ser_str(const char* s);
+
+#define GFX_MODE_TABLE_ADDR 0x6500UL
+#define GFX_MODE_COUNT_ADDR 0x6600UL
+#define GFX_MODE_MAX        32
+
+typedef struct {
+    uint16_t mode_id;
+    uint16_t width;
+    uint16_t height;
+    uint8_t  bpp;
+    uint8_t  reserved;
+} gfx_mode_t;
+
+int gfx_mode_count(void);
+int gfx_mode_get(int idx, gfx_mode_t* out);
+int gfx_mode_current(void);
+int gfx_mode_runtime_switchable(void);
 
 // UEFI (GOP) 旧兼容呈现入口: 保留用于 BIOS/旧路径诊断.
 // 由 PIT 中断周期调用 (内部节流); BIOS 路径无 GOP 信息, 自动失效.

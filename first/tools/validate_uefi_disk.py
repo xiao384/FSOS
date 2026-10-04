@@ -3,16 +3,47 @@
 # 重点: FAT32 目录项首簇 = 低16位@26-27 + 高16位@20-21。
 #   校验完全基于 BPB 动态几何 (reserved / numfats / fatsz / spc / rootclus),
 #   不写死 FAT 大小等常量 —— ESP 由 pyfatfs 生成, 几何随实现变化。
-# 额外检查: 内核持久化区 (layout.h LBA 3800..4095, 绝对磁盘 LBA) 对应簇必须
-#   在 FAT 中标为坏簇 (0x0FFFFFF7), 防止 KERNEL.BIN 文件链占用后内核写持久化
-#   破坏磁盘上的内核文件。
-import sys, struct
+# 额外检查: 内核持久化区 (layout.h 用户库超级块 .. krn 文件系统数据区末尾, 绝对磁盘
+#   LBA) 对应簇必须在 FAT 中标为坏簇 (0x0FFFFFF7), 防止 KERNEL.BIN 文件链占用后
+#   内核写持久化破坏磁盘上的内核文件。
+#
+# 常量不在此硬编码, 一律取自真源 (历史缺陷: 本文件曾写死 ESP_SECTORS=131072 与
+# 持久化区 3800..4095, 而生成器早已改为 67500 与 7000..9107, 于是 ESP 区间断言
+# 在任何当前镜像上都不可能通过):
+#   ESP_START / ESP_SECTORS  <- make_uefi_disk.py (镜像生成器, 唯一来源)
+#   PERSIST_LBA_START / _END <- first/layout.h (经 layout_parse.load_layout)
+# 依赖: pyfatfs + fs —— 由 `import make_uefi_disk` 间接引入 (见 requirements.txt)。
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from layout_parse import load_layout, LayoutError
+    import make_uefi_disk
+except ImportError as exc:
+    sys.stderr.write(
+        "validate_uefi_disk.py: 缺少依赖: %s\n"
+        "  本脚本经 make_uefi_disk.py 导入 pyfatfs/fs, 请先安装:\n"
+        "    python -m pip install -r requirements.txt\n" % exc)
+    sys.exit(4)
+
+try:
+    _LAYOUT = load_layout()
+except LayoutError as exc:
+    sys.stderr.write("validate_uefi_disk.py: 解析 first/layout.h 失败: %s\n" % exc)
+    sys.exit(4)
+
 SECTOR = 512
-ESP_START = 34                 # 磁盘 LBA 34 起为 ESP 卷 (与 make_uefi_disk.py 一致)
-ESP_SECTORS = 131072
+ESP_START = make_uefi_disk.ESP_START
+ESP_SECTORS = make_uefi_disk.ESP_SECTORS
 ESP_TYPE = bytes([0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B])
-PERSIST_LBA_START = 3800
-PERSIST_LBA_END   = 4095
+# 持久化区 = layout.h LBA_USER_SB .. LBA_FS_DATA + FS_DATA_SECS - 1
+# (FS_DATA_SECS 见 kernel/core/filesys.h = FS_MAX_FILES * FS_FILE_SECS = 64*32 = 2048;
+#  layout_parse.validate_overlap 的 "krn fs data" 区域同样按 2048 校验)
+FS_DATA_SECS = 2048
+PERSIST_LBA_START = _LAYOUT.LBA_USER_SB
+PERSIST_LBA_END   = _LAYOUT.LBA_FS_DATA + FS_DATA_SECS - 1
 BAD_CLUSTER = 0x0FFFFFF7
 
 def main():
@@ -23,6 +54,16 @@ def main():
         nonlocal ok
         print(('PASS' if cond else 'FAIL') + ' - ' + msg)
         if not cond: ok = False
+
+    # 0) 常量一致性: 校验器必须与生成器/布局同步, 否则下面的断言没有意义
+    chk(PERSIST_LBA_START == make_uefi_disk.PERSIST_LBA_START and
+        PERSIST_LBA_END == make_uefi_disk.PERSIST_LBA_END,
+        'persistence range agrees with make_uefi_disk.py (%d..%d, generator %d..%d)'
+        % (PERSIST_LBA_START, PERSIST_LBA_END,
+           make_uefi_disk.PERSIST_LBA_START, make_uefi_disk.PERSIST_LBA_END))
+    chk(ESP_START <= PERSIST_LBA_START and PERSIST_LBA_END < ESP_START + ESP_SECTORS,
+        'persistence LBA %d..%d lies inside ESP LBA %d..%d'
+        % (PERSIST_LBA_START, PERSIST_LBA_END, ESP_START, ESP_START + ESP_SECTORS - 1))
 
     # 1) PMBR
     chk(d[510]==0x55 and d[511]==0xAA, 'PMBR 0x55AA at LBA0')
@@ -100,7 +141,7 @@ def main():
     chk(len(kx) > 4096, 'KERNEL.BIN size = %d bytes'%len(kx))
     chk(kx[0:4]==b'\xd6\x50\x52\xe8', 'KERNEL.BIN starts with Multiboot2 magic')
 
-    # 内核持久化簇 (磁盘 LBA 3800..4095 -> ESP 数据簇) 必须被标为坏簇, 与文件链不重叠
+    # 内核持久化簇 (磁盘 LBA PERSIST_LBA_START..END -> ESP 数据簇) 必须被标为坏簇, 与文件链不重叠
     #   LBA 转卷内扇区 = lba - ESP_START; 簇号 = 2 + (扇区 - data_start)/spc
     miss = 0
     first_bad = True

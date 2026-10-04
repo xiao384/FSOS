@@ -2,7 +2,8 @@
 # sync_pt.py - 把外部 Better terminal (pt) 项目同步为本仓库内的副本
 #
 # 设计原则:
-#   1) 对原项目目录 (默认 D:\better terminal_project\pt) 只做读取, 绝不写入。
+#   1) 对原项目目录 (默认 D:\better terminal_project\pt, 可用环境变量
+#      FSOS_PT_UPSTREAM 或 --src 覆盖) 只做读取, 绝不写入。
 #      本脚本在写入任何文件前都会校验目标路径位于 --dest 之内。
 #   2) 副本落在 first/apps/pt/_upstream/, 是原项目的逐字节镜像, 只用于
 #      对照 diff 与重新同步; 本仓库真正使用与改造的代码在
@@ -13,6 +14,9 @@
 #   python tools/sync_pt.py                      # 预览
 #   python tools/sync_pt.py --apply              # 执行同步
 #   python tools/sync_pt.py --verify             # 校验副本与原项目是否一致
+#
+# 原项目目录可用环境变量 FSOS_PT_UPSTREAM 覆盖 (或 --src 显式指定);
+# 缺省值只是作者本机的路径, 换机器请设置 FSOS_PT_UPSTREAM。
 # ============================================================
 import argparse
 import hashlib
@@ -21,6 +25,13 @@ import shutil
 import sys
 
 DEFAULT_SRC = r'D:\better terminal_project\pt'
+ENV_SRC = 'FSOS_PT_UPSTREAM'
+
+
+def resolve_src(src=None):
+    """原项目目录: 显式参数 > 环境变量 FSOS_PT_UPSTREAM > DEFAULT_SRC。"""
+    return src or os.environ.get(ENV_SRC) or DEFAULT_SRC
+
 
 # 需要同步的源文件 (相对 src 根目录)
 SYNC_FILES = [
@@ -106,17 +117,20 @@ def verify(src, dest):
 
 def main():
     ap = argparse.ArgumentParser(description='同步 Better terminal (pt) 到仓库内副本')
-    ap.add_argument('--src', default=DEFAULT_SRC, help='原项目目录 (只读)')
+    ap.add_argument('--src', default=None,
+                    help='原项目目录 (只读); 缺省取环境变量 %s, 再缺省为 %s'
+                         % (ENV_SRC, DEFAULT_SRC))
     ap.add_argument('--dest', default=DEFAULT_DEST, help='副本目录')
     ap.add_argument('--apply', action='store_true', help='真正执行复制')
     ap.add_argument('--verify', action='store_true', help='校验副本与原项目一致')
     args = ap.parse_args()
 
-    print('原项目 (只读) : %s' % args.src)
+    src = resolve_src(args.src)
+    print('原项目 (只读) : %s' % src)
     print('副本目录      : %s' % args.dest)
     if args.verify:
-        return verify(args.src, args.dest)
-    sync(args.src, args.dest, args.apply)
+        return verify(src, args.dest)
+    sync(src, args.dest, args.apply)
     return 0
 
 

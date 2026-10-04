@@ -4,11 +4,11 @@
 # boot order from "cdrom,hdd" back to "hdd" so it no longer re-enters the installer.
 #
 # Usage:
-#   .\set-boot-hdd.ps1                              # default: output\vmware-iso\FSOS.vmx
+#   .\set-boot-hdd.ps1                              # default: <script dir>\output\FSOS.vmx
 #   .\set-boot-hdd.ps1 -Vmx D:\vms\pxs\FSOS.vmx
 
 param(
-    [string]$Vmx = (Resolve-Path -ErrorAction SilentlyContinue "E:\project\clion\project_system\output\FSOS.vmx")
+    [string]$Vmx = (Resolve-Path -ErrorAction SilentlyContinue "$PSScriptRoot\output\FSOS.vmx")
 )
 
 if (!(Test-Path $Vmx)) {

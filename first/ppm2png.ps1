@@ -35,7 +35,8 @@ function Convert-PpmToPng($ppmPath, $pngPath) {
     $bmp.Dispose()
 }
 
-$out = "e:\project\clion\project_system\first\output\verify"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$out = Join-Path $ScriptDir "output\verify"
 Get-ChildItem "$out\*.png" | ForEach-Object {
     $ppm = $_.FullName
     $png = [System.IO.Path]::ChangeExtension($ppm, ".view.png")

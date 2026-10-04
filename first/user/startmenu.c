@@ -1,42 +1,118 @@
-// startmenu.c - FSOS concept-style launcher
+// Searchable, keyboard-accessible FSOS launcher with session recent files.
 #include "startmenu.h"
 #include "gfx.h"
-#include "vga.h"
 #include "cjk.h"
-#include "theme.h"
 #include "theme_api.h"
 #include "shell.h"
-#include "animation.h"
-static anim_id_t g_open_anim=ANIM_INVALID; static int g_menu_target=0;
-static void txt(int x,int y,const char*s,uint8_t f,uint8_t b){cjk_ui_text(x,y,s,f,b);}
-static void fill_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_fill_round_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_fill_round_idx(x0,y0,x1,y1,r,c);}
-static void rect_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_round_rect_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_round_rect_idx(x0,y0,x1,y1,r,c);}
-void startmenu_set_open(int open){g_menu_target=open?1:0;if(g_open_anim!=ANIM_INVALID)anim_cancel(g_open_anim);g_open_anim=anim_create(open?ANIM_STARTMENU_OPEN:ANIM_WINDOW_CLOSE,theme_get_anim_duration(ANIM_MENU_T));}
-static int menu_w(void){int w=(VGA_W>=1500?620:(VGA_W>=1000?560:460));if(w>VGA_W-24)w=VGA_W-24;return w;}
-static int menu_h(void){int h=(SCREEN_H>=900?500:((SCREEN_H>=700)?450:SCREEN_H-44));return h<300?300:h;}
-int startmenu_width(void){return menu_w();}int startmenu_height(void){return menu_h();}
-int startmenu_x0(void){return 22;}int startmenu_y0(void){return WM_TASKBAR_Y-menu_h()-14;}
-static int anim_y(void){int y=startmenu_y0();if(g_open_anim!=ANIM_INVALID&&anim_is_active(g_open_anim)){int p=anim_get_progress(g_open_anim);y+=18-(18*p/1000);}return y;}
-void startmenu_item_rect(int i,int*rx,int*ry,int*rw,int*rh){int x=startmenu_x0(),y=anim_y(),side=154;int cols=3,gap=10,top=116,pad=16;int right_w=menu_w()-side-pad*2;int tile=(right_w-gap*(cols-1))/cols;*rx=x+side+pad+(i%cols)*(tile+gap);*ry=y+top+(i/cols)*74;*rw=tile;*rh=62;}
+#include "kb.h"
+#include "user.h"
+#include "wm.h"
+#include "editor.h"
+#include "filesys.h"
+static anim_id_t g_open_anim=ANIM_INVALID;
+static int g_menu_target=0,g_selected=0,g_query_len=0,g_nav=0;
+static char g_query[48];
+static char g_recent[4][FS_NAME_SZ];static uint32_t g_recent_dir[4];static int g_recent_count=0;
+static int lower(int c){return c>='A'&&c<='Z'?c+32:c;}
+static int matches(const char*s,const char*q){
+    if(!*q)return 1;
+    for(;*s;s++){int i=0;while(q[i]&&s[i]&&lower((unsigned char)q[i])==lower((unsigned char)s[i]))i++;if(!q[i])return 1;}return 0;
+}
+static const char* alias(int act){
+    switch(act){case 6:return "files file manager";case 5:return "editor text";case ACT_TERMINAL:return "terminal shell";case 4:return "devstudio code";case 3:return "settings";case 0:return "about";case 1:return "users";case 2:return "clock";case ACT_PYTHON:return "python";case ACT_CC:return "c c++";case ACT_JAVA:return "java";case 7:return "disk";case 9:return "task manager services";default:return "";}
+}
+static int results(int*out){int n=0;for(int i=0;i<g_nstart;i++)if(g_start[i].act!=ACT_LOGOFF&&(matches(g_start[i].label,g_query)||matches(alias(g_start[i].act),g_query)))out[n++]=i;return n;}
+int startmenu_width(void){int w=560;if(w>VGA_W-16)w=VGA_W-16;return w;}
+int startmenu_height(void){int h=520;if(h>WM_TASKBAR_Y-16)h=WM_TASKBAR_Y-16;return h;}
+int startmenu_x0(void){return(VGA_W-startmenu_width())/2;}
+int startmenu_y0(void){return WM_TASKBAR_Y-startmenu_height()-8;}
+static int menu_progress(void){return anim_is_active(g_open_anim)?anim_get_progress(g_open_anim):1000;}
+int startmenu_is_visible(void){return g_menu_target||anim_is_active(g_open_anim);}
+static int anim_y(void){int p=menu_progress();return startmenu_y0()+(g_menu_target?18*(1000-p)/1000:18*p/1000);}
+static int compact(void){return startmenu_height()<300;}
+static int row_height(void){return compact()?32:64;}
+static int cols(void){return compact()?2:4;}
+static int grid_top(void){return compact()?40:72;}
+static int recent_visible(void){return startmenu_height()>=360&&!g_query_len;}
+static int recent_count(void){return recent_visible()?(g_recent_count<2?g_recent_count:2):0;}
+static int page_size(void){int rows=(startmenu_height()-grid_top()-44-(recent_visible()?80:0))/row_height();if(rows<1)rows=1;return rows*cols();}
+void startmenu_set_open(int open){
+    if(open&&!g_menu_target){g_query_len=0;g_query[0]=0;g_selected=0;g_nav=0;}
+    g_menu_target=!!open;anim_cancel(g_open_anim);
+    g_open_anim=anim_create(open?ANIM_STARTMENU_OPEN:ANIM_STARTMENU_CLOSE,theme_get_anim_duration(ANIM_MENU_T));
+}
+void startmenu_item_rect(int i,int*x,int*y,int*w,int*h){
+    int list[32],n=results(list),pos=-1;for(int j=0;j<n;j++)if(list[j]==i)pos=j;
+    int page=g_selected<n?g_selected/page_size():0,start=page*page_size();
+    *x=*y=-10000;*w=*h=0;if(pos<start||pos>=start+page_size())return;
+    int tile=(startmenu_width()-24)/cols();pos-=start;
+    *x=startmenu_x0()+12+(pos%cols())*tile;*y=anim_y()+grid_top()+(pos/cols())*row_height();*w=tile-4;*h=row_height()-4;
+}
+void startmenu_record_file(const char*name,uint32_t dir){
+    if(!name||!*name)return;
+    int found=g_recent_count;for(int i=0;i<g_recent_count;i++)if(dir==g_recent_dir[i]){int j=0;while(name[j]&&name[j]==g_recent[i][j])j++;if(!name[j]&&!g_recent[i][j]){found=i;break;}}
+    if(found>3)found=3;for(int i=found;i>0;i--){for(int j=0;j<FS_NAME_SZ;j++)g_recent[i][j]=g_recent[i-1][j];g_recent_dir[i]=g_recent_dir[i-1];}
+    int j=0;while(name[j]&&j<FS_NAME_SZ-1){g_recent[0][j]=name[j];j++;}g_recent[0][j]=0;g_recent_dir[0]=dir;if(found==g_recent_count&&g_recent_count<4)g_recent_count++;
+}
+static int activate(int selected){
+    int list[32],n=results(list),nr=recent_count();
+    if(selected<n)return g_start[list[selected]].act;
+    if(selected<n+nr){int i=selected-n;wm_launch_app(5);editor_open_file_in(g_recent[i],g_recent_dir[i]);return STARTMENU_DISMISS;}
+    return selected==n+nr?ACT_LOGOFF:ACT_POWEROFF;
+}
+int startmenu_on_key(int key,int mods){
+    int list[32],n=results(list),total=n+recent_count()+2;
+    if(key==KEY_ESC)return STARTMENU_DISMISS;
+    if(key==KEY_ENTER)return (!n&&!g_nav)?STARTMENU_NONE:activate(g_selected);
+    int delta=0;
+    if(key==KEY_TAB)delta=(mods&KB_MOD_SHIFT)?-1:1;
+    if(key==KEY_RIGHT)delta=1;if(key==KEY_LEFT)delta=-1;
+    if(key==KEY_DOWN)delta=cols();if(key==KEY_UP)delta=-cols();
+    if(delta){g_selected=((g_selected+delta)%total+total)%total;g_nav=1;return STARTMENU_NONE;}
+    if(key==KEY_BS&&g_query_len){g_query[--g_query_len]=0;g_selected=0;g_nav=0;}
+    else if(key>=32&&key<127&&g_query_len<(int)sizeof(g_query)-1){g_query[g_query_len++]=(char)key;g_query[g_query_len]=0;g_selected=0;g_nav=0;}
+    return STARTMENU_NONE;
+}
 int startmenu_footer_hit(int mx,int my){
-    int x=startmenu_x0(),y=anim_y(),w=menu_w(),h=menu_h(),fy=y+h-54;
-    if(my<fy+6||my>fy+42)return 0;
-    if(mx>=x+w-138 && mx<x+w-74)return ACT_LOGOFF;
-    if(mx>=x+w-66 && mx<x+w-18)return ACT_POWEROFF;
+    int x=startmenu_x0(),y=anim_y(),w=startmenu_width(),h=startmenu_height();
+    if(my<y+h-36||my>=y+h-4)return 0;
+    if(mx>=x+w-120&&mx<x+w-64)return ACT_LOGOFF;
+    if(mx>=x+w-60&&mx<x+w-8)return ACT_POWEROFF;
     return 0;
 }
+int startmenu_on_click(int mx,int my){
+    int footer=startmenu_footer_hit(mx,my);if(footer)return footer;
+    int x=startmenu_x0(),y=anim_y(),w=startmenu_width(),h=startmenu_height();
+    if(mx<x||mx>=x+w||my<y||my>=y+h)return STARTMENU_DISMISS;
+    int list[32],n=results(list);if(n>page_size()&&mx>=x+w-64&&my>=y+8&&my<y+36){int next=(g_selected/page_size()+1)*page_size();g_selected=next<n?next:0;return STARTMENU_NONE;}for(int j=0;j<n;j++){int rx,ry,rw,rh;startmenu_item_rect(list[j],&rx,&ry,&rw,&rh);if(mx>=rx&&mx<rx+rw&&my>=ry&&my<ry+rh){g_selected=j;return activate(j);}}
+    for(int i=0;i<recent_count();i++)if(mx>=x+12&&mx<x+w-12&&my>=y+h-96+i*24&&my<y+h-72+i*24)return activate(n+i);
+    return STARTMENU_NONE;
+}
 void startmenu_draw(int mx,int my){
-    int x=startmenu_x0(),y=anim_y(),w=menu_w(),h=menu_h();
-    uint8_t panel=theme_get_color_idx(COLOR_BG_MENU),field=theme_get_color_idx(COLOR_FIELD),hover=theme_get_color_idx(COLOR_HOVER),fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT),accent=theme_get_color_idx(COLOR_ACCENT),border=theme_get_color_idx(COLOR_BORDER);
-    fill_round(x,y,x+w,y+h,24,panel);rect_round(x,y,x+w,y+h,24,border);
-    fill_round(x+18,y+18,x+w-18,y+60,14,field);txt(x+40,y+29,"搜索应用、文件、设置...",soft,field);
-    // category rail
-    int rail=x+18;fill_round(rail,y+76,rail+136,y+h-70,16,theme_get_color_idx(COLOR_BG_PANEL));
-    const char* cats[6]={"最近使用","所有应用","办公","开发","娱乐","设置"};for(int i=0;i<6;i++){int yy=y+92+i*40;int sel=(i==0);if(sel)fill_round(rail+8,yy-4,rail+128,yy+26,10,hover);txt(rail+20,yy,cats[i],sel?fg:soft,sel?hover:theme_get_color_idx(COLOR_BG_PANEL));}
-    // app grid
-    txt(x+172,y+82,"最近使用",fg,panel);
-    int count=g_nstart-1; if(count>12)count=12;
-    for(int i=0;i<count;i++){int rx,ry,rw,rh;startmenu_item_rect(i,&rx,&ry,&rw,&rh);int hv=mx>=rx&&mx<rx+rw&&my>=ry&&my<ry+rh;if(hv)fill_round(rx,ry,rx+rw,ry+rh,14,hover);draw_icon_big(g_start[i].kind,rx+12,ry+6,46);txt(rx+68,ry+15,g_start[i].label,fg,hv?hover:panel);txt(rx+68,ry+39,(i==4?"开发工具":"应用"),soft,hv?hover:panel);}
-    // footer
-    int fy=y+h-54;gfx_line_aa(x+18,fy,x+w-18,fy,56,70,92);txt(x+32,fy+20,"Administrator",fg,panel);fill_round(x+w-138,fy+6,x+w-74,fy+42,12,hover);txt(x+w-120,fy+14,"注销",fg,hover);fill_round(x+w-66,fy+6,x+w-18,fy+42,12,theme_get_color_idx(COLOR_DANGER));txt(x+w-54,fy+14,"关机",fg,theme_get_color_idx(COLOR_DANGER));
+    int x=startmenu_x0(),y=anim_y(),w=startmenu_width(),h=startmenu_height(),fh=theme_get_font_h(FONT_TOKEN_BODY);
+    uint8_t bg=theme_get_color_idx(COLOR_BG_MENU),fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT),field=theme_get_color_idx(COLOR_FIELD),hover=theme_get_color_idx(COLOR_HOVER);
+    gfx_fill_round_idx(x+3,y+5,x+w+3,y+h+5,12,theme_get_color_idx(COLOR_SHADOW));
+    gfx_fill_round_idx(x,y,x+w-1,y+h-1,12,bg);gfx_round_rect_idx(x,y,x+w-1,y+h-1,12,theme_get_color_idx(COLOR_BORDER));
+    int search_h=compact()?28:40;
+    gfx_fill_round_idx(x+12,y+8,x+w-13,y+search_h,6,field);
+    cjk_ui_text_ellipsis(x+20,y+12,g_query_len?g_query:"搜索应用 / Search",w-96,g_query_len?fg:soft,field);
+    int list[32],n=results(list);if(n>page_size())cjk_ui_text(x+w-52,y+12,">>",fg,field);if(!compact())cjk_ui_text(x+16,y+48,g_query_len?"搜索结果":"固定应用",soft,bg);
+    if(!n)cjk_ui_text(x+16,y+grid_top(),"没有匹配的应用",soft,bg);
+    for(int j=0;j<n;j++){
+        int rx,ry,rw,rh;startmenu_item_rect(list[j],&rx,&ry,&rw,&rh);if(!rw)continue;
+        int hv=mx>=rx&&mx<rx+rw&&my>=ry&&my<ry+rh,focus=g_selected==j;
+        if(hv||focus)gfx_fill_round_idx(rx,ry,rx+rw-1,ry+rh-1,6,hover);
+        if(focus)gfx_round_rect_idx(rx,ry,rx+rw-1,ry+rh-1,6,theme_get_color_idx(COLOR_ACCENT));
+        int size=compact()?20:28;draw_icon_big(g_start[list[j]].kind,rx+(compact()?4:(rw-size)/2),ry+4,size);
+        if(compact())cjk_ui_text_ellipsis(rx+28,ry+(rh-fh)/2,g_start[list[j]].label,rw-32,fg,hv||focus?hover:bg);
+        else {int tw=cjk_ui_text_w(g_start[list[j]].label);if(tw>rw-8)tw=rw-8;cjk_ui_text_ellipsis(rx+(rw-tw)/2,ry+36,g_start[list[j]].label,rw-8,fg,hv||focus?hover:bg);}
+    }
+    if(recent_visible()){
+        cjk_ui_text(x+16,y+h-120,"最近文件",soft,bg);
+        if(!g_recent_count)cjk_ui_text(x+16,y+h-96,"尚未打开文件",soft,bg);
+        for(int i=0;i<recent_count();i++){int ry=y+h-96+i*24;uint8_t rb=g_selected==n+i?hover:bg;gfx_fill_round_idx(x+12,ry,x+w-13,ry+22,4,rb);cjk_ui_text_ellipsis(x+20,ry+2,g_recent[i],w-40,fg,rb);}
+    }
+    int fy=y+h-36;gfx_fill_idx(x+12,fy-5,x+w-13,fy-5,theme_get_color_idx(COLOR_BORDER));
+    cjk_ui_text_ellipsis(x+16,fy+6,user_session_name(),w-150,fg,bg);
+    const char* labels[2]={"注销","关机"};for(int i=0;i<2;i++){int bx=x+w-120+i*60;uint8_t bb=g_selected==n+recent_count()+i?hover:bg;gfx_fill_round_idx(bx,fy,bx+52,fy+30,4,bb);cjk_ui_text(bx+8,fy+6,labels[i],fg,bb);}
 }

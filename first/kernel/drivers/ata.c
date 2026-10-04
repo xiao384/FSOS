@@ -11,6 +11,7 @@
 #define ATA_LBA2   0x1F5
 #define ATA_DRV    0x1F6
 #define ATA_CMD    0x1F7
+#define ATA_ALT    0x3F6
 
 #define ATA_SR_BSY 0x80
 #define ATA_SR_DRQ 0x08
@@ -24,10 +25,10 @@ static int      g_ata_ok = 0;
 static int ata_wait(uint8_t mask, uint8_t val) {
     for (int i = 0; i < 2000000; i++) {
         uint8_t st = inb(ATA_CMD);
+        if (st == 0 || st == 0xFF) return -1;
         if (!(st & ATA_SR_BSY)) {
-            if ((st & mask) == val) return 0;
             if (st & ATA_SR_ERR) return -1;
-            return -2;
+            if ((st & mask) == val) return 0;
         }
     }
     return -2;
@@ -35,6 +36,7 @@ static int ata_wait(uint8_t mask, uint8_t val) {
 
 static void ata_select(uint32_t lba) {
     outb(ATA_DRV, 0xE0 | ((lba >> 24) & 0x0F));
+    for (int i = 0; i < 4; i++) (void)inb(ATA_ALT);
     outb(ATA_LBA0, lba & 0xFF);
     outb(ATA_LBA1, (lba >> 8) & 0xFF);
     outb(ATA_LBA2, (lba >> 16) & 0xFF);
@@ -53,6 +55,8 @@ int ata_read_sectors(uint32_t lba, uint8_t count, void* buf) {
         int r = ata_wait(ATA_SR_DRQ, ATA_SR_DRQ);
         if (r != 0) return -1;
         ins_words(ATA_DATA, p, 256);  // 512 bytes
+        for (int delay = 0; delay < 4; delay++) (void)inb(ATA_ALT);
+        if (ata_wait(ATA_SR_BSY | ATA_SR_DRQ, 0) != 0) return -1;
         p += 512;
     }
     return 0;
@@ -71,14 +75,16 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const void* buf) {
         int r = ata_wait(ATA_SR_DRQ, ATA_SR_DRQ);
         if (r != 0) return -1;
         outs_words(ATA_DATA, p, 256); // 512 bytes
+        // Complete this command before issuing the next single-sector write.
+        for (int delay = 0; delay < 4; delay++) (void)inb(ATA_ALT);
+        if (ata_wait(ATA_SR_BSY | ATA_SR_DRQ, 0) != 0) return -1;
         p += 512;
     }
     // 等待写入完成 (BSY 清除, 非 ERR)
     int r = ata_wait(ATA_SR_BSY, 0);
     if (r != 0) return -1;
     outb(ATA_CMD, 0xE7);              // FLUSH CACHE
-    ata_wait(ATA_SR_BSY, 0);
-    return 0;
+    return ata_wait(ATA_SR_BSY, 0) == 0 ? 0 : -1;
 }
 
 // 探测主通道 ATA 设备是否存在 (IDENTIFY DEVICE)
@@ -122,9 +128,9 @@ const char* ata_model(void) {
 
 uint64_t ata_total_sectors(void) {
     if (!g_ata_ok) return 0;
-    // 优先 LBA48 (word 83 bit2), 否则 LBA28 (words 60-61)
+    // LBA48 is word 83 bit 10 (bit 2 describes removable media).
     uint64_t total;
-    if (g_ata_id[83] & (1u << 2)) {
+    if (g_ata_id[83] & (1u << 10)) {
         uint64_t lo = (uint64_t)g_ata_id[100] | ((uint64_t)g_ata_id[101] << 16);
         uint64_t hi = (uint64_t)g_ata_id[102] | ((uint64_t)g_ata_id[103] << 16);
         total = lo | (hi << 32);

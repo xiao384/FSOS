@@ -7,13 +7,13 @@
 # ISO 打包请用: python tools/fsos.py pack --iso
 #
 # Usage:
-#   .\new-vm-from-iso.ps1                 # uses ../iso/FSOS.iso, output/vmware-iso/
+#   .\new-vm-from-iso.ps1                 # uses ..\iso\FSOS.iso, output\
 #   .\new-vm-from-iso.ps1 -Iso .\..\iso\FSOS.iso -OutDir D:\vms\pxs
 #   .\new-vm-from-iso.ps1 -NoStart        # only create files, do not launch VMware
 
 param(
     [string]$Iso      = (Resolve-Path -ErrorAction SilentlyContinue "$PSScriptRoot\..\iso\FSOS.iso"),
-    [string]$OutDir   = "E:\project\clion\project_system\output",
+    [string]$OutDir   = (Join-Path $PSScriptRoot "output"),
     [int]   $MemMB    = 4096,
     [switch]$NoStart
 )

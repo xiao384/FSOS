@@ -32,7 +32,7 @@ class TestUIRegressionV23(unittest.TestCase):
         self.assertIn('wm_demo_run();', app)
         self.assertIn('g_session = -1;', app)
         self.assertIn('static void wm_session_reset(void)', wm)
-        self.assertIn('if (g_app[i].open) close_app(i);', wm)
+        self.assertIn('if (g_app[i].open) destroy_app(i);', wm)
         self.assertIn('wm_session_reset();', wm)
 
     def test_wallpaper_covers_full_frame_below_dock(self):
@@ -45,7 +45,7 @@ class TestUIRegressionV23(unittest.TestCase):
         term = self.read('user/terminal.c')
         wm = self.read('user/wm.c')
         self.assertIn('#define TERM_COLS        240', term)
-        self.assertIn('int sc=gfx_font_scale()', term)
+        self.assertIn('theme_get_font_w(FONT_TOKEN_ASCII)', term)
         self.assertIn('console_drain', term)
         self.assertIn('terminal_draw, terminal_key, terminal_on_mouse, terminal_on_tick', wm)
         self.assertNotIn('terminal_run();', wm[wm.index('if (act == ACT_TERMINAL)'):wm.index('if (act == ACT_TERMINAL)')+500])

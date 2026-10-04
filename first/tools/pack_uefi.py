@@ -53,8 +53,12 @@ def _compile_uefi_efi(inject, repo, output_dir, build_dir):
         raise RuntimeError("compile uefi main.c failed: %s" %
                            (cp.stderr or b"").decode(errors="replace"))
 
+    # 映像基址必须抬高到内核加载区(0x100000~0x100000+kernel_size)之上, 否则 EFI 加载器
+    # 自身代码会被"搬内核到 0x100000"的循环覆盖 (内核 >3MB 时越过 0x400000),
+    # 导致交接代码执行到被踩坏的指令触发 #UD。0x1000000(16MB) 远超当前内核末端(~0x463000),
+    # 且位于 GOP 帧缓冲(0xF0000000)之下, 由 UEFI 页表 0~4GB 一致映射, 安全。
     lflags = ["-nostdlib", "-shared", "-Wl,--subsystem,10", "-Wl,-e,efi_main",
-              "-Wl,--image-base,0x400000", "-o", efi_path, uefi_main_o]
+              "-Wl,--image-base,0x1000000", "-o", efi_path, uefi_main_o]
     cxx = inject.facts.tools.get("cxx") or "g++"
     cp = inject.shell_cmd([cxx] + lflags, capture_output=True)
     if cp.returncode != 0:
@@ -124,7 +128,10 @@ ide0:0.mode = "persistent"
 ide0:0.startConnected = "TRUE"
 bios.bootOrder = "ide0:0"
 efi.quickBoot.enabled = "FALSE"
-ethernet0.present = "FALSE"
+ethernet0.present = "TRUE"
+ethernet0.connectionType = "nat"
+ethernet0.virtualDev = "e1000"
+ethernet0.addressType = "generated"
 usb.present = "FALSE"
 sound.present = "FALSE"
 serial0.present = "TRUE"

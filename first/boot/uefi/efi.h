@@ -273,22 +273,55 @@ typedef struct { EFI_GUID VendorGuid; void* VendorTable; } EFI_CONFIGURATION_TAB
 #define EFI_ACPI_10_TABLE_GUID_DATA2 0x2D88U
 #define EFI_ACPI_10_TABLE_GUID_DATA3 0x11D3U
 #define EFI_ACPI_10_TABLE_GUID_D4 {0x9A,0x16,0x00,0x90,0x27,0x3F,0xC1,0x4D}
-#define ACPI_RSDP_COPY_ADDR 0x6500UL
+// ---- ACPI RSDP 副本的落点 ----
+// 为什么不再是 0x6500: 0x6500/0x6600 是 BIOS 路径的 VBE 模式表 (loader.asm:737-760,
+// 内核按 gfx.h 的 GFX_MODE_TABLE_ADDR/GFX_MODE_COUNT_ADDR 读取)。同一个物理地址
+// 在两条引导路径上表示两种完全不同的东西, 极易被误读为另一种。
+// 0x6800 落在低内存已登记的空闲缝隙里: VBE 模式表结束于 0x65FF, 模式表计数在
+// 0x6600, VBE Ctrl Info 自 0x7000 起; RSDP 副本最长 36 字节 (0x6800-0x6823),
+// 0x6800 也满足 ACPI 要求的 16 字节对齐。
+// ⚠️ 内核侧消费者是 kernel/core/power.c 的 ACPI_RSDP_ADDR (不由引导器维护),
+//    它必须改成同一个值; 否则 UEFI 下会退化为扫描 EBDA / 0xE0000-0xFFFFF,
+//    而 UEFI 固件通常把 ACPI 表放在高内存, 那里扫不到 -> 关机失效。
+#define ACPI_RSDP_COPY_ADDR 0x6800UL
 
 // 交给内核的显示信息块: 引导器写在物理 GOP_INFO_ADDR, 内核 gfx.c 读取。
 // (复用内核原本留给 VBE 信息的 0x6400; BIOS 路径无人写它, 内核会走 mode13h 回退)
+//
+// ⚠️ 本结构体的物理布局是"引导器 <-> 内核"的 ABI: 它与内核
+//    first/kernel/drivers/gfx.c 顶部的同名结构体定义必须逐字段一致
+//    (字段顺序/偏移/总大小), 改任何一处都必须同步改另一处。
+//
+// 物理地址占用 (GOP_INFO_ADDR = 0x6400):
+//   +0 ..+31  (0x6400-0x641F) magic/width/height/pitch/bpp/format/fb_addr
+//   +32..+39  (0x6420-0x6427) reserved:
+//              BIOS loader.asm:150-156 把 e820 探测到的物理内存总量写在这 8 字节,
+//              kernel/core/kernel.c:136-140 无条件读取 (0x6420/0x6424)。
+//              旧定义把 acpi_rsdp 放在 +32, 正好覆盖该值, 只因内核只采纳 >=64MB
+//              的"总量"才没表现为内存识别错误。
+//              UEFI 路径没有 BIOS loader, 该处无有效值: main.c 显式写 0, 让内核
+//              确定性地忽略它 (而不是把固件残留当成物理内存总量)。
+//   +40..+47  (0x6428-0x642F) acpi_rsdp —— 既不压 e820 总量 (0x6420),
+//              也不碰 0x6430 起的 e820 临时缓冲。
 #define GOP_INFO_ADDR   0x6400UL
 #define GOP_INFO_MAGIC  0x4C584647UL   // 'GFXL'
 typedef struct {
-    uint32_t magic;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;      // 每行字节数
-    uint32_t bpp;
-    uint32_t format;     // GOP PixelFormat: 0=RGBX 1=BGRX
-    uint64_t fb_addr;
-    uint64_t acpi_rsdp;  // UEFI configuration table 中的 ACPI RSDP 地址
+    uint32_t magic;      // +0   'GFXL'
+    uint32_t width;      // +4
+    uint32_t height;     // +8
+    uint32_t pitch;      // +12  每行字节数
+    uint32_t bpp;        // +16
+    uint32_t format;     // +20  GOP PixelFormat: 0=RGBX 1=BGRX
+    uint64_t fb_addr;    // +24
+    uint64_t reserved;   // +32  对应 0x6420: BIOS loader 的 e820 内存总量 (UEFI 路径写 0)
+    uint64_t acpi_rsdp;  // +40  对应 0x6428: ACPI RSDP 副本地址 (ACPI_RSDP_COPY_ADDR)
 } gop_info_t;
+
+// 锁定偏移/大小, 防止再次与 0x6420 的 e820 值重叠 (内核 gfx.c 有同样的断言)
+_Static_assert(offsetof(gop_info_t, fb_addr)   == 24, "gop_info_t.fb_addr ABI @0x6418");
+_Static_assert(offsetof(gop_info_t, reserved)  == 32, "gop_info_t.reserved must cover the e820 total @0x6420");
+_Static_assert(offsetof(gop_info_t, acpi_rsdp) == 40, "gop_info_t.acpi_rsdp ABI @0x6428");
+_Static_assert(sizeof(gop_info_t)              == 48, "gop_info_t size must match gfx.c");
 
 #define EFI_FILE_MODE_READ   0x0000000000000001ULL
 #define EFI_FILE_READ_ONLY   0x0000000000000001ULL

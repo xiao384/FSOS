@@ -5,7 +5,10 @@
 // 2MB 大页在 PD 级, 4KB 页在 PT 级
 #include <stdint.h>
 #include "paging.h"
+#include "pmm.h"
+#include "cpu.h"
 #include "kheap.h"    // kmalloc/kfree
+#include "serial.h"
 #include "io.h"       // 串口调试
 
 // 页表项: 64 位
@@ -14,18 +17,74 @@ typedef uint64_t pte_t;
 
 // 当前页表基址 (CR3)
 static uint64_t s_cr3 = 0;
+#define PAGE_ADDR_MASK 0x000FFFFFFFFFF000ULL
+
+static uint64_t* alloc_table(void) {
+    uintptr_t raw = (uintptr_t)kmalloc(8192);
+    if (!raw) return 0;
+    uint64_t* p = (uint64_t*)((raw + sizeof(uintptr_t) + 0xFFF) & ~0xFFFULL);
+    ((uintptr_t*)p)[-1] = raw;
+    for (int i = 0; i < 512; i++) p[i] = 0;
+    return p;
+}
+
+static void free_table(uint64_t* table, int level) {
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = table[i];
+        if ((e & PG_PRESENT) && level < 3 && !(e & PG_PS))
+            free_table((uint64_t*)(uintptr_t)(e & PAGE_ADDR_MASK), level + 1);
+        else if ((e & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) && level == 3)
+            pmm_free_frame(e & PAGE_ADDR_MASK);
+    }
+    kfree((void*)((uintptr_t*)table)[-1]);
+}
+
+/* Page-table nodes must be private: replacing a mapping in a child must not
+ * overwrite a PDE/PTE still used by the desktop or another process.
+ *
+ * 4KB 私有用户叶子 (PG_PRESENT|PG_USER|PG_OWNED) 必须逐页复制: 克隆结果属于
+ * 另一个进程, 共享可写用户页会让子进程看到/改写父进程的内存 (隔离漏洞)。
+ * 其余叶子保持共享 —— PG_OWNED 的非用户叶子 (模块窗口) 沿用 retain 语义;
+ * 非 PG_OWNED 的叶子是内核堆共享映射 (sysgui 表面缓冲) 或引导期恒等映射, 它们
+ * 本来就不属于某个进程, 复制反而会破坏共享语义并凭空消耗大量物理帧。 */
+static uint64_t* clone_table(const uint64_t* src, int level) {
+    uint64_t* dst = alloc_table();
+    if (!dst) return 0;
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = src[i];
+        if ((e & PG_PRESENT) && level < 3 && !(e & PG_PS)) {
+            uint64_t* child = clone_table((uint64_t*)(uintptr_t)(e & PAGE_ADDR_MASK), level + 1);
+            if (!child) { free_table(dst, level); return 0; }
+            e = (e & ~PAGE_ADDR_MASK) | (uint64_t)(uintptr_t)child;
+        }
+        if (level == 3 && (e & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED)) {
+            if (e & PG_USER) {
+                // 私有用户页: 新帧 + 拷贝内容; 旧帧仍归父地址空间 (不 retain)
+                uint64_t nf = pmm_alloc_frame();
+                if (!nf) { free_table(dst, level); return 0; }
+                const uint8_t* s = (const uint8_t*)(uintptr_t)(e & PAGE_ADDR_MASK);
+                uint8_t* d = (uint8_t*)(uintptr_t)nf;
+                for (int k = 0; k < 4096; k++) d[k] = s[k];
+                e = (e & ~PAGE_ADDR_MASK) | nf;
+            } else {
+                pmm_retain_frame(e & PAGE_ADDR_MASK);
+            }
+        }
+        dst[i] = e;
+    }
+    return dst;
+}
 
 // 串口调试
 static void ser_putc(char c) {
-    while ((inb(0x3FD) & 0x20) == 0) {}
-    outb(0x3F8, (uint8_t)c);
+    serial_debug_putc(c);
 }
 static void ser_puts(const char* s) {
     for (; *s; ++s) ser_putc(*s);
 }
 
 void paging_init(void) {
-    __asm__ volatile("mov %%cr3, %0" : "=r"(s_cr3));
+    s_cr3 = cpu_read_cr3();
     ser_puts("paging_init: CR3=0x");
     // 简单 hex 输出
     uint64_t v = s_cr3;
@@ -37,31 +96,35 @@ void paging_init(void) {
 }
 
 uint64_t paging_get_cr3(void) {
-    __asm__ volatile("mov %%cr3, %0" : "=r"(s_cr3));
+    s_cr3 = cpu_read_cr3();
     return s_cr3;
 }
 
 void paging_switch(uint64_t cr3) {
     s_cr3 = cr3;
-    __asm__ volatile("mov %0, %%cr3" :: "r"(cr3));
+    cpu_write_cr3(cr3);
 }
 
 uint64_t paging_clone_kernel(void) {
+    uint64_t flags = irq_save();
     uint64_t old_cr3 = paging_get_cr3();
     uint64_t* old_pml4 = (uint64_t*)(uintptr_t)(old_cr3 & ~0xFFFULL);
-    // 多分配一页, 手动 4KB 对齐 (kmalloc 不保证 4KB 对齐)
-    uint64_t raw = (uint64_t)(uintptr_t)kmalloc(8192);
-    if (!raw) return 0;
-    uint64_t new_pml4_va = (raw + 0xFFF) & ~0xFFFULL;
-    uint64_t* new_pml4 = (uint64_t*)(uintptr_t)new_pml4_va;
-    for (int i = 0; i < 512; i++) new_pml4[i] = old_pml4[i];
-    return new_pml4_va;  // 直接映射区, va == pa, 已 4KB 对齐
+    uint64_t result = (uint64_t)(uintptr_t)clone_table(old_pml4, 0);
+    irq_restore(flags);
+    return result;
+}
+
+void paging_destroy(uint64_t cr3) {
+    uint64_t flags = irq_save();
+    if (cr3 && cr3 != paging_get_cr3())
+        free_table((uint64_t*)(uintptr_t)(cr3 & PAGE_ADDR_MASK), 0);
+    irq_restore(flags);
 }
 
 // 获取页表项指针, 自动创建中间级页表 (用 kmalloc 分配 4KB)
 // level: 要获取哪一级的表, vaddr 对应的索引
 static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
-    uint64_t* table = (uint64_t*)(uintptr_t)(s_cr3 & ~0xFFFULL);  // PML4 基址
+    uint64_t* table = (uint64_t*)(uintptr_t)(paging_get_cr3() & PAGE_ADDR_MASK);
     int shifts[] = {39, 30, 21, 12};  // 各级索引的位移
 
     for (int lvl = 0; lvl < (int)target_level; lvl++) {
@@ -73,17 +136,36 @@ static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
             // kmalloc 仅保证 16 字节对齐, 而页表必须 4KB 对齐, 否则写入 CR3
             // 的基址会偏移到错误的内存页 -> 新建中间页表时页故障/错映射。
             // 多分配一页并在块内向上对齐 (与 paging_clone_kernel 一致)。
-            uint64_t raw = (uint64_t)(uintptr_t)kmalloc(4096 + 0x1000);
-            if (!raw) return 0;
-            uint64_t new_table_va = (raw + 0xFFF) & ~0xFFFULL;
-            // 清零
-            uint64_t* p = (uint64_t*)(uintptr_t)new_table_va;
-            for (int i = 0; i < 512; i++) p[i] = 0;
+            uint64_t* p = alloc_table();
+            if (!p) return 0;
+            uint64_t new_table_va = (uint64_t)(uintptr_t)p;
             // 设置表项: present + rw + user + 物理地址
             table[idx] = new_table_va | PG_PRESENT | PG_RW | PG_USER;
             entry = table[idx];
         }
-        table = (uint64_t*)(uintptr_t)(entry & ~0xFFFULL);
+        if (entry & PG_PS) {
+            if (!create || lvl == 0) return 0;
+            uint64_t* child = alloc_table();
+            if (!child) return 0;
+            uint64_t span = 1ULL << shifts[lvl];
+            uint64_t base = (entry & PAGE_ADDR_MASK) & ~(span - 1);
+            uint64_t step = span / 512;
+            uint64_t leaf_flags = entry & ~PAGE_ADDR_MASK;
+            if (lvl == 2) {
+                leaf_flags &= ~PG_PS;
+                /* Large-page PAT is bit 12; 4KB PAT is bit 7. */
+                if (entry & 0x1000) leaf_flags |= 0x80;
+            } else if (entry & 0x1000) {
+                leaf_flags |= 0x1000;
+            }
+            for (int j = 0; j < 512; j++) child[j] = (base + j * step) | leaf_flags;
+            table[idx] = (uint64_t)(uintptr_t)child | PG_PRESENT | PG_RW | PG_USER;
+            entry = table[idx];
+        }
+        /* UEFI starts with supervisor-only upper levels. Permissions of
+         * neighbouring kernel leaves remain supervisor-only. */
+        table[idx] |= PG_RW | PG_USER;
+        table = (uint64_t*)(uintptr_t)(entry & PAGE_ADDR_MASK);
     }
     int idx = (int)((vaddr >> shifts[(int)target_level]) & 0x1FF);
     return (pte_t*)(uintptr_t)&table[idx];
@@ -92,23 +174,46 @@ static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
 int paging_map_4k(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     if (vaddr & 0xFFF) return -1;  // 必须 4KB 对齐
     if (paddr & 0xFFF) return -1;
+    uint64_t irq = irq_save();
     pte_t* entry = walk_pt(vaddr, PT_L1, 1);
-    if (!entry) return -1;
+    if (!entry) { irq_restore(irq); return -1; }
+    uint64_t old = *entry;
     *entry = (paddr & ~0xFFFULL) | flags | PG_PRESENT;
+    paging_switch(s_cr3);  // Also invalidate any former large-page translation.
+    if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) &&
+        (old & PAGE_ADDR_MASK) != paddr) pmm_free_frame(old & PAGE_ADDR_MASK);
+    irq_restore(irq);
+    return 0;
+}
+
+int paging_unmap_4k(uint64_t vaddr) {
+    if (vaddr & 0xFFF) return -1;
+    uint64_t irq = irq_save();
+    pte_t* entry = walk_pt(vaddr, PT_L1, 0);
+    if (!entry) { irq_restore(irq); return -1; }
+    uint64_t old = *entry;
+    *entry = 0;
+    paging_switch(s_cr3);
+    if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED))
+        pmm_free_frame(old & PAGE_ADDR_MASK);
+    irq_restore(irq);
     return 0;
 }
 
 int paging_map_2m(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     if (vaddr & 0x1FFFFF) return -1;  // 必须 2MB 对齐
     if (paddr & 0x1FFFFF) return -1;
+    uint64_t irq = irq_save();        // 与 paging_map_4k 一致: 改页表期间关中断
     pte_t* entry = walk_pt(vaddr, PT_L2, 1);
-    if (!entry) return -1;
+    if (!entry) { irq_restore(irq); return -1; }
     *entry = (paddr & ~0xFFFULL) | flags | PG_PRESENT | PG_PS;
+    paging_switch(s_cr3);
+    irq_restore(irq);
     return 0;
 }
 
 int64_t paging_query(uint64_t vaddr, uint64_t* flags) {
-    uint64_t* table = (uint64_t*)(uintptr_t)(s_cr3 & ~0xFFFULL);
+    uint64_t* table = (uint64_t*)(uintptr_t)(paging_get_cr3() & PAGE_ADDR_MASK);
     int shifts[] = {39, 30, 21, 12};
 
     for (int lvl = 0; lvl < 3; lvl++) {
@@ -120,17 +225,32 @@ int64_t paging_query(uint64_t vaddr, uint64_t* flags) {
             // 必须用对应层级的页内偏移掩码, 否则 1GB 页会算错物理地址。
             if (flags) *flags = entry & 0xFFF;
             uint64_t off = (1ULL << shifts[lvl]) - 1;  // 该级页大小 - 1
-            uint64_t paddr = entry & ~off;
+            uint64_t paddr = (entry & PAGE_ADDR_MASK) & ~off;
             paddr += vaddr & off;
             return (int64_t)paddr;
         }
-        table = (uint64_t*)(uintptr_t)(entry & ~0xFFFULL);
+        table = (uint64_t*)(uintptr_t)(entry & PAGE_ADDR_MASK);
     }
     int idx = (int)((vaddr >> shifts[3]) & 0x1FF);
     pte_t entry = table[idx];
     if (!(entry & PG_PRESENT)) return -1;
     if (flags) *flags = entry & 0xFFF;
-    uint64_t paddr = entry & ~0xFFFULL;
+    uint64_t paddr = entry & PAGE_ADDR_MASK;
     paddr += vaddr & 0xFFF;
     return (int64_t)paddr;
+}
+
+// ============================================================
+// 复制当前整个地址空间 (内核映射 + 所有用户页) —— 供 fork 使用 (阶段3)
+// 返回新 PML4 物理地址 (CR3), 0 = 失败。
+// 私有 4KB 用户页 (PG_OWNED) 已由 clone_table 逐页复制到新帧, 因此没有页数上限
+// —— 旧实现用 1024 页 (4MB) 的静态表暂存, 更大的地址空间会静默 fork 失败。
+// 非 PG_OWNED 的用户叶子 (sysgui 共享表面 / 引导期恒等映射) 与 2MB 大页按设计
+// 保持共享: 它们不是进程私有帧, 复制会破坏共享语义, 且每次 fork 白耗数 MB 帧。
+// 失败回滚: clone_table 出错时已用 free_table 释放本表及其子表所持有的帧。
+// ============================================================
+uint64_t paging_clone_full(void) {
+    uint64_t dst = paging_clone_kernel();
+    if (!dst) return 0;
+    return dst;
 }

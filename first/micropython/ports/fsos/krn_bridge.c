@@ -18,7 +18,7 @@
 #include "vga.h"        // 内核 VGA 文本原语 (krn.term_*)
 #include "kb.h"         // kb_poll(): 非阻塞键盘 (krn.kb_poll)
 #include "mouse.h"      // mouse_get(): 鼠标状态 (krn.mouse)
-#include "idt.h"        // get_ticks(): 毫秒计时 (krn.delay)
+#include "idt.h"        // sleep_ms(): 毫秒级睡眠 (krn.delay)
 #include "filesys.h"    // 内核文件区 (与桌面"开发"应用共用同一份磁盘文件)
 #include "power.h"      // 统一 ACPI 电源/复位服务
 
@@ -26,26 +26,46 @@
 // 文件层: 原先是本文件内的 static 实现, 已提到 kernel/core/filesys.c
 // (磁盘格式逐字节不变), 这样桌面应用 (user/devstudio.c) 与 Python 可以
 // 读写同一批工程文件, 而不是各存一份。
-//   目录: 1 扇区, 最多 16 个文件
-//   数据: 每文件最多 8 扇区 (4KB)
+//   目录: FS_DIR_SECS=4 扇区, 最多 FS_MAX_FILES=64 个文件
+//   数据: 每文件最多 FS_FILE_SECS=32 扇区 = FS_MAX_SIZE=16KB
+//   (上限的唯一定义在 kernel/core/filesys.h; 这里的旧注释曾写
+//    "1 扇区 / 16 个文件 / 4KB", 与实现早已不符, 已更正)
 //
 // 重要: 位置由 layout.h 统一给出, 必须位于内核镜像之后。
 // 旧值 LBA 300/320 落在内核镜像内部 (内核自 LBA 9 起), 于是 write_file()
 // 会把文件写进内核代码区 -> 内核被覆盖 -> 之后每次启动崩溃。
 // ============================================================
 // ============================================================
+// 版本字符串: krn 模块的唯一来源
+// ------------------------------------------------------------
+// 本树没有编译期版本宏 —— 版本只体现在 first/*_V2x.md 里程碑文档里
+// (当前里程碑: V27, 见 first/TERMINAL_SCROLL_FIX_V27.md)。以前这里写死
+// "FSOS v0.2", 早已与树的实际进度脱节。升级里程碑只需改这一行;
+// 其它地方要显示版本请引用本宏, 不要再另抄一份。
+// ============================================================
+#define FSOS_VERSION_STR "FSOS v27 (x86-64 bare-metal kernel)"
+
+// ============================================================
 // krn 模块函数
 // ============================================================
 STATIC mp_obj_t krn_whoami(void) {
-    return mp_obj_new_str("root", 4);  // 内核终端恒为 root
+    // 身份跟随登录会话 (user/app.c 的 user_session_name(); 未登录时它返回
+    // "Administrator"), 不再写死 "root" —— 否则 whoami 与桌面显示的当前
+    // 用户永远不一致。
+    // 权限说明: 系统终端本身始终以 root 权限运行 (设计如此, 见 user/terminal.c
+    // 与 kernel/main_kernel.py 里 config.root = SYSTEM_OS(..., 'root', ...)),
+    // 所以这里返回的是"已登录用户名", 不代表权限降级。
+    const char *name = user_session_name();
+    if (!name || !name[0]) name = "root";
+    return mp_obj_new_str(name, strlen(name));
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(krn_whoami_obj, krn_whoami);
 
 STATIC mp_obj_t krn_message(void) {
     const char *msg =
-        "FSOS v0.2 (x86-64 kernel)\r\n"
+        FSOS_VERSION_STR "\r\n"
         "MicroPython on bare metal\r\n"
-        "User: root (highest privilege)";
+        "Privilege: root (highest)";
     return mp_obj_new_str(msg, strlen(msg));
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(krn_message_obj, krn_message);
@@ -74,8 +94,10 @@ STATIC mp_obj_t krn_user_add(size_t n_args, const mp_obj_t *args) {
     uint8_t r = (role[0] == 'r' && role[1] == 'o') ? ROLE_ADMIN : ROLE_NORMAL;
     int rc = user_add(name, pass, r);
     if (rc == 0) user_save();
+    // 长度必须是不含 NUL 的字节数: 传短了会截断, 传长了会连带读出字面量后面的
+    // 相邻 .rodata 字节 (并且把 NUL 也纳入 Python 字符串)。
     return mp_obj_new_str(rc == 0 ? "user added" : "ERROR: add failed",
-                          rc == 0 ? 10 : 16);
+                          rc == 0 ? 10 : 17);   // "user added"=10, "ERROR: add failed"=17
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(krn_user_add_obj, 2, 3, krn_user_add);
 
@@ -86,7 +108,7 @@ STATIC mp_obj_t krn_user_del(mp_obj_t name_in) {
     int rc = user_remove(idx);
     if (rc == 0) user_save();
     return mp_obj_new_str(rc == 0 ? "user deleted" : "ERROR: delete failed",
-                          rc == 0 ? 13 : 21);
+                          rc == 0 ? 12 : 20);   // "user deleted"=12, "ERROR: delete failed"=20
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(krn_user_del_obj, krn_user_del);
 
@@ -109,7 +131,7 @@ STATIC mp_obj_t krn_user_setrole(mp_obj_t name_in, mp_obj_t role_in) {
     if (idx < 0) return mp_obj_new_str("ERROR: user not found", 21);
     user_setrole(idx, r);
     user_save();
-    return mp_obj_new_str("role updated", 13);
+    return mp_obj_new_str("role updated", 12);   // 13 会把结尾 NUL 也纳入字符串
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_2(krn_user_setrole_obj, krn_user_setrole);
 
@@ -178,7 +200,7 @@ STATIC mp_obj_t krn_del_file(mp_obj_t name_in) {
     const char *name = mp_obj_str_get_str(name_in);
     int rc = fs_remove(name);
     return mp_obj_new_str(rc == 0 ? "file deleted" : "ERROR: no such file",
-                          rc == 0 ? 12 : 20);
+                          rc == 0 ? 12 : 19);   // "file deleted"=12, "ERROR: no such file"=19
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(krn_del_file_obj, krn_del_file);
 
@@ -189,10 +211,19 @@ STATIC MP_DEFINE_CONST_FUN_OBJ_1(krn_del_file_obj, krn_del_file);
 // 因此修改配置/主题绝不会破坏内核。
 // ============================================================
 
-// 首 token 前缀匹配 (避免引入 libc 依赖)
-static int starts_with(const char *s, const char *p) {
-    while (*p) { if (*s != *p) return 0; s++; p++; }
-    return 1;
+// 首 token 是否恰好等于 word (整词匹配, 不是前缀匹配)。
+// 旧实现用 starts_with 前缀匹配, 于是 "pythonevil" / "btn" 这类命令名也会被
+// 误判成 python/bt 而被拒绝 —— 必须按"整词"比较 (词后只能是空白或结尾)。
+static int first_word_is(const char *s, const char *word) {
+    int i = 0;
+    while (s[i] == ' ' || s[i] == '\t') i++;    // 跳过前导空白
+    int n = 0;
+    while (word[n]) {
+        if (s[i + n] != word[n]) return 0;
+        n++;
+    }
+    char c = s[i + n];
+    return (c == '\0' || c == ' ' || c == '\t');
 }
 
 STATIC mp_obj_t krn_theme(mp_obj_t idx_in) {
@@ -201,7 +232,7 @@ STATIC mp_obj_t krn_theme(mp_obj_t idx_in) {
     sysconf_load();
     sysconf()->theme = (uint8_t)idx;
     sysconf_save();
-    return mp_obj_new_str("theme set (reboot to apply to GUI)", 33);
+    return mp_obj_new_str("theme set (reboot to apply to GUI)", 34);   // 33 会丢掉结尾的 ')'
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(krn_theme_obj, krn_theme);
 
@@ -213,7 +244,7 @@ STATIC mp_obj_t krn_hostname(mp_obj_t name_in) {
     while (name[n] && n < 15) { c->hostname[n] = name[n]; n++; }
     c->hostname[n] = '\0';
     sysconf_save();
-    return mp_obj_new_str("hostname set", 13);
+    return mp_obj_new_str("hostname set", 12);   // 13 会把结尾 NUL 也纳入字符串
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(krn_hostname_obj, krn_hostname);
 
@@ -232,8 +263,9 @@ STATIC MP_DEFINE_CONST_FUN_OBJ_0(krn_config_obj, krn_config);
 // 执行任意终端命令 (root 可借此脚本化系统管理)
 STATIC mp_obj_t krn_run(mp_obj_t line_in) {
     const char *line = mp_obj_str_get_str(line_in);
-    if (starts_with(line, "python") || starts_with(line, "bt"))
-        return mp_obj_new_str("ERROR: use 'exit' to leave REPL first", 38);
+    // 整词匹配 python / bt: 否则 "pythonevil" 也会被拦下 (见 first_word_is)。
+    if (first_word_is(line, "python") || first_word_is(line, "bt"))
+        return mp_obj_new_str("ERROR: use 'exit' to leave REPL first", 37);
     run_command(line);
     return mp_const_none;
 }
@@ -286,7 +318,7 @@ STATIC mp_obj_t krn_register_cmd(mp_obj_t name_in, mp_obj_t line_in) {
     const char *line = mp_obj_str_get_str(line_in);
     int rc = term_register_cmd(name, line);
     return mp_obj_new_str(rc == 0 ? "command registered" : "ERROR: register failed",
-                          rc == 0 ? 18 : 23);
+                          rc == 0 ? 18 : 22);   // 18 / 22 (23 会把结尾 NUL 也纳入)
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_2(krn_register_cmd_obj, krn_register_cmd);
 
@@ -348,11 +380,13 @@ STATIC mp_obj_t krn_screen_size(void) {
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(krn_screen_size_obj, krn_screen_size);
 
-// delay(ms) -> 忙等若干毫秒 (避免空转)
+// delay(ms) -> 阻塞睡眠若干毫秒 (BT 终端的输入轮询里每帧调用一次)
 STATIC mp_obj_t krn_delay(mp_obj_t ms_in) {
     uint32_t ms = (uint32_t)mp_obj_get_int(ms_in);
-    uint32_t start = get_ticks();
-    while (get_ticks() - start < ms) { __asm__ volatile("nop"); }
+    // 用内核的 PIT 睡眠原语 (idt.h: sleep_ms 内部 `sti; hlt`) 而不是 nop 忙等:
+    // 忙等会把模拟 CPU 跑满, 也会污染 CPU 利用率统计 (内核其它延迟循环统一用
+    // sleep_ms / cpu_idle_halt)。ms == 0 时直接返回, 不做无意义的 hlt。
+    if (ms) sleep_ms(ms);
     return mp_const_none;
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(krn_delay_obj, krn_delay);

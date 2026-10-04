@@ -32,6 +32,11 @@ int mp_fsos_run_buffered(void);
 // 保证任何构建配置下"终端"都不会变成一个不可用的死入口。
 int mp_available(void);
 
+// 运行时不可用的可读原因 (spec 5.2.7)。
+//   真实构建 -> NULL (可正常使用);
+//   桩构建   -> 静态可读文案 (调用方不得释放返回值)。
+const char* mp_unavailable_reason(void);
+
 // 桌面启动阶段调用: 预先初始化运行时并编译 Better terminal 字节码,
 // 使首次打开终端也瞬时 (无需现场编译而"卡一下")。
 // 真实实现会初始化运行时 + 编译一次; 占位实现为空操作。可安全多次调用。

@@ -47,7 +47,7 @@
 #define KB_MOD_ALT   0x4
 #define KB_MOD_GUI   0x8   // Win / Super 键
 
-// 返回当前修饰键状态 (KB_MOD_* 位掩码)
+// 返回最近一次 kb_poll/kb_wait 取出按键时的修饰键快照；释放按键不会丢失组合键。
 int kb_mods(void);
 
 void kb_init(void);

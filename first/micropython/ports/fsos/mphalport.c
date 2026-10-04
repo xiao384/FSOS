@@ -6,10 +6,11 @@
 #include "py/mpconfig.h"
 #include "py/mphal.h"
 #include "py/gc.h"
+#include "py/runtime.h"   // mp_raise_type (mp_hal_stdin_rx_chr 的中断字符分支)
 
 #include "vga.h"      // 内核 VGA 文本原语
 #include "kb.h"       // 内核键盘
-#include "idt.h"      // get_ticks()
+#include "idt.h"      // get_ticks() / sleep_ms()
 #include "io.h"       // inb/outb (串口访问)
 #include "cjk.h"      // 中英混排文本原语 (cjk_text / cjk_is_cjk)
 #include "gfx.h"      // gfx_clip_active / gfx_reset_clip
@@ -204,9 +205,8 @@ void com1_puthex(uint32_t v) {
 mp_uint_t mp_hal_stdout_tx_strn(const char *str, size_t len) {
     for (size_t i = 0; i < len; i++) {
         char c = str[i];
-        com1_putc(c);
         if (g_stdout_buffered) console_emit(c);
-        else console_putc(c);
+        else { com1_putc(c); console_putc(c); }
     }
     return len;
 }
@@ -215,6 +215,10 @@ mp_uint_t mp_hal_stdout_tx_strn(const char *str, size_t len) {
 static char g_pend[8];
 static int  g_np = 0;
 static int  g_cp = 0;
+
+// REPL 的中断字符 (Ctrl+C): -1 = 关闭。完整说明见文件后部
+// mp_hal_set_interrupt_char(); 读取点在 mp_hal_stdin_rx_chr()。
+static int g_interrupt_char = -1;
 
 static void pend_push(const char *s) {
     while (*s && g_np < (int)sizeof(g_pend)) g_pend[g_np++] = *s++;
@@ -226,6 +230,13 @@ int mp_hal_stdin_rx_chr(void) {
     g_np = g_cp = 0;
     for (;;) {
         int k = kb_wait();          // 内核阻塞读键 (无键时 hlt)
+        // 中断字符 (REPL 的 Ctrl+C) 已启用且用户按下的正是它 -> 就地中断输入。
+        // 启用/关闭由 mp_hal_set_interrupt_char() 负责; 见那里的说明。
+        // 该分支下调用方一定是 VM/nlr 保护的输入路径 (input() / pyexec),
+        // 因此抛异常安全。
+        if (g_interrupt_char >= 0 && k == g_interrupt_char) {
+            mp_raise_type(&mp_type_KeyboardInterrupt);
+        }
         // 注意: readline (shared/readline) 用 '\r' 作为行结束, 不能转成 '\n'!
         if (k == 13) return '\r';   // Enter
         if (k == 8)  return 8;      // Backspace
@@ -248,9 +259,39 @@ int mp_hal_stdin_rx_chr(void) {
     }
 }
 
-// REPL 的 Ctrl+C 中断字符: 本端口由键盘驱动直接翻译, 无独立中断通道, 空实现.
+// ============================================================
+// REPL 的 Ctrl+C 中断字符
+// ------------------------------------------------------------
+// 上游端口的完整语义 (py/*):
+//   执行 REPL/脚本前 pyexec 调 mp_hal_set_interrupt_char(3), 端口在"异步
+//   通道"(串口接收中断)里比较收到的字符, 命中就 mp_sched_keyboard_interrupt()
+//   -> 置 MP_STATE_THREAD(mp_pending_exception) -> VM 在每个分支点
+//   (py/vm.c: pending_exception_check) 调 mp_handle_pending() 抛
+//   KeyboardInterrupt; 执行结束再 mp_hal_set_interrupt_char(-1) 关闭。
+//
+// 本端口无法做到"异步", 三条硬约束 (此处记录以免后人反复试):
+//   a) 输入只有一条同步路径 mp_hal_stdin_rx_chr() -> kb_wait(), 只在
+//      input()/REPL 取键时被调用; 正在执行的 Python 代码不会经过它。
+//   b) 内核键盘缓冲 (kernel/drivers/kb.c) 只导出弹出式的 kb_poll(), 没有
+//      非破坏性的"看一眼"接口, 所以也不能在 VM hook 里轮询 Ctrl+C ——
+//      那会把用户的普通按键一起吃掉。
+//   c) 本端口是 ROM_LEVEL_MINIMUM: MICROPY_KBD_EXCEPTION=0, py/scheduler.c 的
+//      mp_sched_keyboard_interrupt() 与 MP_STATE_VM(mp_kbd_exception) 都没有
+//      编译进来 (调用会链接失败), py/micropython 模块的 kbd_intr() 也不存在。
+//
+// 因此这里实现"能实现的那一半": 记录中断字符, 并在唯一可用的中断点 ——
+// 输入路径 (mp_hal_stdin_rx_chr) 上抛 KeyboardInterrupt。
+// 局限 (必须知道): `while True: pass` 这类纯 Python 死循环仍然无法被 Ctrl+C
+//   打断 —— 没有任何可与 VM 并发的投递点。要真正打断, 需要内核侧配合
+//   (二者都超出本端口文件范围):
+//     1) 打开 MICROPY_KBD_EXCEPTION, 由键盘 IRQ 在收到中断字符时调用
+//        mp_sched_keyboard_interrupt() (需要 kb.c 暴露回调或标志位);
+//     2) 或在 kb.c 加一个非破坏性的 kb_peek()/Ctrl+C 标志, 再由
+//        mpconfigport.h 的 MICROPY_VM_HOOK_LOOP 轮询投递。
+//   (当前兜底: 内核 module.c 的 10 秒执行预算看门狗。)
+// ============================================================
 void mp_hal_set_interrupt_char(int c) {
-    (void)c;
+    g_interrupt_char = c;
 }
 
 // 毫秒计时 (PIT 1000Hz -> get_ticks() 即毫秒)
@@ -263,13 +304,16 @@ mp_uint_t mp_hal_ticks_us(void) {
 }
 
 void mp_hal_delay_ms(mp_uint_t ms) {
-    uint32_t start = get_ticks();
-    while (get_ticks() - start < ms) {
-        __asm__ volatile("nop");
-    }
+    // 真实睡眠: sleep_ms() (idt.h, 内核 PIT 睡眠原语) 内部 `sti; hlt` 到下一个
+    // tick, 不再用 nop 忙等把模拟 CPU 跑满 —— 旧实现与内核其它延迟循环不一致。
+    // (sleep_ms 的入参是 32 位毫秒计数; 超过 2^32 ms 的延时无意义, 直接截断。)
+    if (ms == 0) return;
+    sleep_ms((uint32_t)ms);
 }
 
 void mp_hal_delay_us(mp_uint_t us) {
+    // 亚毫秒级延时保留忙等: sleep_ms 的最小粒度是 1 个 tick (1ms), 用它会把
+    // 微秒级延时放大成毫秒级 (反而更慢), 且内核没有更细的睡眠原语。
     uint32_t start = get_ticks();
     uint32_t target_ms = (us + 999) / 1000;
     while (get_ticks() - start < target_ms) {

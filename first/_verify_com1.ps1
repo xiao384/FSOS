@@ -1,10 +1,12 @@
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$iso = Join-Path (Split-Path -Parent $ScriptDir) "iso\FSOS.iso"
+
 $qemu = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
 if (-not $qemu) {
     $cands = @(
-        "C:\Program Files\qemu\qemu-system-x86_64.exe",
-        "C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
-        "$env:LOCALAPPDATA\Programs\qemu\qemu-system-x86_64.exe",
-        "D:\Program Files\qemu\qemu-system-x86_64.exe"
+        "$env:ProgramFiles\qemu\qemu-system-x86_64.exe",
+        "${env:ProgramFiles(x86)}\qemu\qemu-system-x86_64.exe",
+        "$env:LOCALAPPDATA\Programs\qemu\qemu-system-x86_64.exe"
     )
     foreach ($c in $cands) { if (Test-Path $c) { $qemu = [PSCustomObject]@{ Source = $c }; break } }
 }
@@ -13,7 +15,7 @@ $src = if ($qemu.Source) { $qemu.Source } else { $qemu }
 
 $serf = "$env:TEMP\qemu_iso_com1.log"
 $p = Start-Process -FilePath $src `
-    -ArgumentList '-cdrom','E:\project\clion\project_system\iso\FSOS.iso','-serial',("file:$serf"),'-display','none','-no-reboot' `
+    -ArgumentList '-cdrom',$iso,'-serial',("file:$serf"),'-display','none','-no-reboot' `
     -NoNewWindow -PassThru
 Start-Sleep -Seconds 12
 if (-not $p.HasExited) { $p | Stop-Process -Force }

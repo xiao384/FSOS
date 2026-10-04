@@ -13,7 +13,14 @@
 #define ACPI_RSDT_SIG 0x54445352UL /* "RSDT" */
 #define ACPI_XSDT_SIG 0x54445358UL /* "XSDT" */
 #define ACPI_SDT_MIN  36
-#define ACPI_RSDP_ADDR 0x6500UL  /* UEFI copies the firmware RSDP here */
+// UEFI 引导器把固件 RSDP 复制到低内存固定地址, 这里是内核侧的唯一消费点。
+// !! 必须与 first/boot/uefi/efi.h 的 ACPI_RSDP_COPY_ADDR 保持一致 !!
+// 历史: 该值曾是 0x6500, 而 0x6500/0x6600 同时是 BIOS 路径的 VBE 模式表与计数
+// (loader.asm:737-760) —— 两条启动路径抢用同一地址。现引导器改用 0x6800
+// (VBE 模式表结束于 0x65FF, VBE Ctrl Info 自 0x7000 起, 0x6800 是已登记的空闲缝隙)。
+// 若此处与引导器不一致, 签名校验会失败并退化为下面的 EBDA/BIOS 区扫描 —— 功能尚存,
+// 但失去"优先使用固件权威副本"的意图, 在 UEFI 下可能找不到 RSDP。
+#define ACPI_RSDP_ADDR 0x6800UL  /* 必须等于 boot/uefi/efi.h: ACPI_RSDP_COPY_ADDR */
 
 typedef struct {
     const uint8_t *p;

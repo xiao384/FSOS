@@ -14,6 +14,7 @@
 #include "theme_api.h"
 #include "theme.h"       // 有效身份: 登录后切换为所登录用户角色
 #include "event_queue.h" // 事件队列 (登录界面事件驱动)
+#include "syslog.h"       // 登录审计
 
 // hires: 比例缩放宏 (320x200 基准, 高分辨率下按比例放大)
 #define SX(x) ((x) * VGA_W / 320)
@@ -29,6 +30,9 @@
 #define PSBX_AUTO_DESKTOP 1
 
 static int g_session = -1;   // 已登录用户索引, -1 = 未登录
+
+int user_session(void) { return g_session; }
+void user_session_set(int index) { g_session=(index>=0 && index<user_count())?index:-1; }
 
 // 当前会话显示名 (控制中心/面板使用); 会话状态在此模块维护
 const char* user_session_name(void) {
@@ -338,9 +342,11 @@ static void screen_login(void) {
                     need_redraw = 1;
                 } else if (k == KEY_ENTER) {
                     if (user_verify(sel, pass) == 0) {
+                        syslog(SYSLOG_SECURITY, "auth: login OK user='%s'", user_get(sel)->name);
                         g_session = sel;
                         return;
                     } else {
+                        syslog(SYSLOG_SECURITY, "auth: login FAIL user='%s'", user_get(sel)->name);
                         msg = "密码错误"; state = 0; need_redraw = 1;
                     }
                 }
@@ -354,9 +360,11 @@ static void screen_login(void) {
             } else if (h.kind == LOGIN_HIT_LOGIN_BTN) {
                 if (state == 1) {
                     if (user_verify(sel, pass) == 0) {
+                        syslog(SYSLOG_SECURITY, "auth: login OK user='%s'", user_get(sel)->name);
                         g_session = sel;
                         return;
                     } else {
+                        syslog(SYSLOG_SECURITY, "auth: login FAIL user='%s'", user_get(sel)->name);
                         msg = "密码错误"; state = 0; need_redraw = 1;
                     }
                 } else if (user_count() > 0) {
@@ -426,11 +434,13 @@ static void screen_main(void) {
                 int iy = y0 + row * (ICON_SIZE + 28);
                 icon_draw_auto(items[i].name, items[i].icon, ix, iy);
                 int lw = cjk_text_w(items[i].label);
-                cjk_text(ix + (ICON_SIZE - lw) / 2, iy + ICON_SIZE - 2,
+                icon_label_pos_t lp = icon_label_layout(ix, iy, ICON_SIZE, lw);
+                cjk_text(lp.x, iy + ICON_SIZE - 2,
                          items[i].label, COL_WHITE, COL_UI_BG_SOFT);
                 char kh[4] = {'[', (char)items[i].key, ']', 0};
                 int kw = vga_text_w(kh);
-                vga_draw_text(ix + (ICON_SIZE - kw) / 2, iy + ICON_SIZE + 12,
+                icon_label_pos_t kp = icon_label_layout(ix, iy, ICON_SIZE, kw);
+                vga_draw_text(kp.x, kp.y,
                               kh, COL_YELLOW, COL_UI_BG_SOFT);
             }
         }

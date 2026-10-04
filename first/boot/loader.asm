@@ -17,7 +17,7 @@
 ;   页表       : 0x9000-0xC000      (PML4@0x9000/PDPT@0xA000/PD@0xB000)
 ;   8x8 字体   : 0xB0000            (VGA 显存高 64KB, mode13h 不使用)
 ;
-; 构建注入: KERNEL_LBA / KERNEL_ENTRY / KERNEL_SECTORS
+; 构建注入: KERNEL_LBA / KERNEL_ENTRY / KERNEL_SECTORS / SYSCONF_LBA
 bits 16
 org 0x7E00
 
@@ -25,10 +25,21 @@ org 0x7E00
   %define KERNEL_LBA 9
 %endif
 %ifndef KERNEL_ENTRY
-  %define KERNEL_ENTRY 0x101000
+  ; 仅兜底: 正式构建由 kernel_build.py 用 nm 解析内核 _start 后经 -d 注入。
+  ; 三处兜底默认值必须一致 (本文件 / iso_boot.asm / uefi/main.c) = 0x100020:
+  ; 镜像开头是 Multiboot2 头 (24B + 对齐), _start 紧跟其后, 跳 0x100000 会 #UD。
+  %define KERNEL_ENTRY 0x100020
 %endif
 %ifndef KERNEL_SECTORS
   %define KERNEL_SECTORS 4096
+%endif
+; sysconf 区 (保存的显示分辨率) 所在 LBA —— 唯一权威定义在 layout.h: LBA_SYSCONF 7020。
+; 正式构建由 kernel_build.py 注入 -d SYSCONF_LBA=<layout.LBA_SYSCONF>; 这里的默认值
+; 只为单独汇编 (nasm loader.asm) 时兜底, 必须与 layout.h 保持一致。
+; 历史故障: 数据区从 LBA 6000 迁移到 7000 时漏改了此处的字面量 6020, 于是
+; load_disp_pref 读错扇区 -> 'PSFC' 魔数不匹配 -> 用户保存的分辨率被静默忽略。
+%ifndef SYSCONF_LBA
+  %define SYSCONF_LBA 7020
 %endif
 %ifndef CHUNK_SECTORS
   ; 每块 44 扇区 (22KB), 由 EDD int13h 单次直接落盘到高位内存。
@@ -541,7 +552,7 @@ probe_ext:
 ; ============================================================
 ; VBE 探测: 候选列表收集 → 排序 → 择优激活
 ; 遍历 VBE 模式列表, 收集满足 32bpp+LFB+DirectColor+≥640x480 的模式,
-; 按 width×height 降序排序 (同像素优先 16:9), 逐个尝试激活, 首个成功写 0x6400.
+; 按 width×height 降序排序，优先保存的模式，逐个尝试激活，首个成功写 0x6400.
 ; 成功: 物理地址 0x6400 写入 VBE 信息块 (magic 'VBE2'), 供 gfx_init() 激活 LFB
 ; 失败: 不写 magic, gfx_init() 回退 GOP/mode13h
 ; 内存: 0x7000=VBE Ctrl Info(512B), 0x7400=Mode Info(256B)
@@ -553,6 +564,9 @@ probe_ext:
 vbe_setup:
     pusha
     push es
+    mov byte [0x77FF], 0
+    mov word [0x6600], 0
+    mov dword [0x6400], 0
     ; 1. 获取 VBE 控制器信息 -> 0x7000 (AX=4F00, ES:DI=缓冲)
     xor ax, ax
     mov es, ax
@@ -582,17 +596,31 @@ vbe_setup:
     mov es, ax
     mov di, 0x7400
     mov ax, 0x4F01
+    push cx
     int 0x10
+    pop cx
     pop si
     pop es
     cmp ax, 0x004F
     jne .vs_collect
     ; 校验: ModeAttributes bit0(支持)+bit7(LFB), ≥640x480, 32bpp, DirectColor
-    test word [0x7400], 0x0081
-    jz .vs_collect
+    mov ax, [0x7400]
+    and ax, 0x0081
+    cmp ax, 0x0081
+    jne .vs_collect
     cmp word [0x7412], 640              ; XRes ≥ 640
     jb .vs_collect
     cmp word [0x7414], 480              ; YRes ≥ 480
+    jb .vs_collect
+    cmp word [0x7412], 4096
+    ja .vs_collect
+    cmp word [0x7414], 2160
+    ja .vs_collect
+    cmp dword [0x7428], 0
+    je .vs_collect
+    mov ax, [0x7412]
+    shl ax, 2
+    cmp word [0x7410], ax
     jb .vs_collect
     cmp byte [0x7419], 32               ; BitsPerPixel == 32
     jne .vs_collect
@@ -614,106 +642,45 @@ vbe_setup:
     inc byte [0x77FF]
     jmp .vs_collect
 
-    ; 4. 选择排序: 按 width×height 降序, 同像素优先 16:9
+    ; 4. 按像素面积降序排列。循环索引独立于乘法和 BIOS 的临时寄存器。
 .vs_sort:
-    mov cl, [0x77FF]                    ; cl = 候选计数
-    cmp cl, 2
-    jb .vs_activate                     ; 0 或 1 个候选, 无需排序
-    mov ch, 0                           ; ch = i = 0
+    xor si, si
 .vs_sort_outer:
-    mov al, cl
-    dec al                              ; al = count - 1
-    cmp ch, al
-    jae .vs_activate                    ; i ≥ count-1, 排序完成
-    mov bl, ch                          ; bl = max_idx = i
-    mov bh, ch
-    inc bh                              ; bh = j = i + 1
-.vs_sort_inner:
-    cmp bh, cl
-    jae .vs_sort_swap_check             ; j ≥ count, 内循环结束
-    ; 计算乘积并比较: product(j) vs product(max_idx)
-    movzx si, bh
-    shl si, 3                           ; si = j × 8
-    movzx di, bl
-    shl di, 3                           ; di = max_idx × 8
-    ; product(j) = width_j × height_j → DX:AX
-    mov ax, [0x7802 + si]
-    mul word [0x7804 + si]
-    push dx
-    push ax
-    ; product(max) = width_max × height_max → DX:AX
-    mov ax, [0x7802 + di]
-    mul word [0x7804 + di]
-    pop cx                              ; CX = low product(j)
-    pop bp                              ; BP = high product(j)
-    ; 比较 BP:CX (j) vs DX:AX (max), 32 位无符号
-    cmp bp, dx
-    ja .vs_j_better
-    jb .vs_j_worse
-    cmp cx, ax
-    ja .vs_j_better
-    jb .vs_j_worse
-    ; 乘积相等 — 16:9 偏好: |9×width - 16×height| 小者优先
-    mov ax, [0x7802 + si]               ; width_j
-    mov cx, ax
-    shl ax, 3                           ; 8×width
-    add ax, cx                          ; 9×width
-    mov dx, ax
-    mov ax, [0x7804 + si]               ; height_j
-    mov cx, ax
-    shl ax, 4                           ; 16×height
-    sub dx, ax                          ; 9×w_j - 16×h_j
-    jns .vs_j_abs
-    neg dx
-.vs_j_abs:
-    mov bp, dx                          ; bp = |9×w_j - 16×h_j|
-    mov ax, [0x7802 + di]               ; width_max
-    mov cx, ax
+    movzx ax, byte [0x77FF]
     shl ax, 3
-    add ax, cx                          ; 9×width_max
-    mov dx, ax
-    mov ax, [0x7804 + di]               ; height_max
-    mov cx, ax
-    shl ax, 4                           ; 16×height_max
-    sub dx, ax
-    jns .vs_max_abs
-    neg dx
-.vs_max_abs:
-    cmp bp, dx                          ; j 偏差 < max 偏差?
-    jb .vs_j_better
-    jmp .vs_j_worse
-.vs_j_better:
-    mov bl, bh                          ; max_idx = j
-.vs_j_worse:
-    inc bh
+    cmp si, ax
+    jae .vs_preference
+    mov di, si
+    add di, 8
+.vs_sort_inner:
+    cmp di, ax
+    jae .vs_sort_next
+    movzx eax, word [0x7802 + si]
+    movzx edx, word [0x7804 + si]
+    imul eax, edx
+    movzx ebx, word [0x7802 + di]
+    movzx edx, word [0x7804 + di]
+    imul ebx, edx
+    cmp ebx, eax
+    jbe .vs_sort_skip
+    mov eax, [0x7800 + si]
+    mov ebx, [0x7800 + di]
+    mov [0x7800 + si], ebx
+    mov [0x7800 + di], eax
+    mov eax, [0x7804 + si]
+    mov ebx, [0x7804 + di]
+    mov [0x7804 + si], ebx
+    mov [0x7804 + di], eax
+.vs_sort_skip:
+    movzx ax, byte [0x77FF]
+    shl ax, 3
+    add di, 8
     jmp .vs_sort_inner
-.vs_sort_swap_check:
-    cmp bl, ch                          ; max_idx == i?
-    je .vs_sort_next                    ; 无需交换
-    ; 交换候选 i 与 max_idx (8 字节 = 4 words)
-    movzx si, ch
-    shl si, 3
-    movzx di, bl
-    shl di, 3
-    mov ax, [0x7800 + si]
-    mov cx, [0x7800 + di]
-    mov [0x7800 + si], cx
-    mov [0x7800 + di], ax
-    mov ax, [0x7802 + si]
-    mov cx, [0x7802 + di]
-    mov [0x7802 + si], cx
-    mov [0x7802 + di], ax
-    mov ax, [0x7804 + si]
-    mov cx, [0x7804 + di]
-    mov [0x7804 + si], cx
-    mov [0x7804 + di], ax
-    mov ax, [0x7806 + si]
-    mov cx, [0x7806 + di]
-    mov [0x7806 + si], cx
-    mov [0x7806 + di], ax
 .vs_sort_next:
-    inc ch
+    add si, 8
     jmp .vs_sort_outer
+.vs_preference:
+    call load_disp_pref
 
     ; 5. 择优激活: 遍历排序后候选, 逐个 4F02 设置, 首个成功写信息块
 .vs_activate:
@@ -731,7 +698,9 @@ vbe_setup:
     mov bx, cx
     or bx, 0x4000
     mov ax, 0x4F02
+    push cx
     int 0x10
+    pop cx
     cmp ax, 0x004F
     jne .vs_act_next                     ; 失败, 尝试下一候选
     ; 重新获取模式信息 -> 0x7400
@@ -771,12 +740,126 @@ vbe_setup:
     mov eax, [0x7428]                    ; PhysBasePtr (+40)
     mov [0x6418], eax
     mov dword [0x641C], 0                ; 高 32 位 (32 位物理地址)
-    jmp .vs_done
+    jmp .vs_transfer
 .vs_act_next:
     inc byte [0x77FE]
     jmp .vs_act_loop
 .vs_fail:
+    ; T3.1: 传输候选列表到 0x6500/0x6600 供内核 gfx_mode_table_init() 读取
+    ;   源 0x7800: mode_id(2)+width(2)+height(2)+padding(2)
+    ;   目标 0x6500: mode_id(2)+width(2)+height(2)+bpp(1)+reserved(1)
+    ;   仅 +6 处改为 bpp=32, +7 处 reserved=0, 其余逐字拷贝
+.vs_transfer:
+    movzx cx, byte [0x77FF]             ; cx = 候选计数
+    mov [0x6600], cx                    ; 写计数 (uint16_t) 到 0x6600
+    test cx, cx
+    jz .vs_done                         ; 无候选, 跳过传输
+    xor si, si                          ; si = index
+.vs_tr_loop:
+    mov di, si
+    shl di, 3                           ; di = index × 8
+    mov ax, [0x7800 + di]               ; mode_id
+    mov [0x6500 + di], ax
+    mov ax, [0x7802 + di]               ; width
+    mov [0x6502 + di], ax
+    mov ax, [0x7804 + di]               ; height
+    mov [0x6504 + di], ax
+    mov byte [0x6506 + di], 32          ; bpp = 32
+    mov byte [0x6507 + di], 0           ; reserved = 0
+    inc si
+    cmp si, cx
+    jb .vs_tr_loop
 .vs_done:
+    pop es
+    popa
+    ret
+
+; ============================================================
+; load_disp_pref: 读取 sysconf 显示偏好, 匹配候选并交换到首位
+; 读取 LBA SYSCONF_LBA (layout.h: LBA_SYSCONF = 7020) 到 0x7200, 校验 magic 'PSFC',
+; 读 disp_w(偏移26)/disp_h(偏移28), 在 0x7800 候选中查找匹配,
+; 找到则与候选[0]交换 (8 字节). 读取失败/无 magic/无匹配时不改变状态.
+; 使用 0x7200 缓冲 (512B, 位于 VBE Ctrl Info 与 Mode Info 之间空闲区).
+; ============================================================
+load_disp_pref:
+    pusha
+    push es
+    ; 按住 Shift 启动时忽略保存值，优先 640x480，便于恢复显示。
+    mov ah, 0x02
+    int 0x16
+    test al, 3
+    jnz .ldp_safe
+    ; 复用 DAP / CHS 读取，配置读失败不阻止启动。
+    mov dword [dap_lba], SYSCONF_LBA   ; 由 layout.h 注入的 LBA, 不得写死字面量
+    mov word [dap_count], 1
+    mov word [batch_n], 1
+    mov word [dap_offset], 0x7200
+    mov word [dap_segment], 0
+    cmp byte [lba_ok], 0
+    je .ldp_chs
+    mov si, dap
+    mov dl, [boot_drv]
+    mov ah, 0x42
+    int 0x13
+    jnc .ldp_read
+.ldp_chs:
+    call chs_read_sectors
+    jc .ldp_done
+.ldp_read:
+    ; 3. 校验 magic 'PSFC' = 0x50434653
+    cmp dword [0x7200], 0x50434653
+    jne .ldp_done
+    cmp byte [0x721E], 32
+    jne .ldp_done
+    ; 4. 读 disp_w (偏移 26) / disp_h (偏移 28)
+    mov ax, [0x721A]                   ; disp_w
+    test ax, ax
+    jz .ldp_done                       ; 未设置偏好, 跳过
+    mov bx, [0x721C]                   ; disp_h
+    test bx, bx
+    jz .ldp_done                       ; 未设置偏好, 跳过
+    jmp .ldp_match
+.ldp_safe:
+    mov ax, 640
+    mov bx, 480
+.ldp_match:
+    ; 5. 在候选列表中查找匹配 (width=ax, height=bx)
+    movzx cx, byte [0x77FF]            ; cx = 候选计数
+    test cx, cx
+    jz .ldp_done
+    xor si, si                         ; si = index
+.ldp_search:
+    mov di, si
+    shl di, 3                          ; di = index × 8
+    cmp ax, [0x7802 + di]              ; width 匹配?
+    jne .ldp_next
+    cmp bx, [0x7804 + di]              ; height 匹配?
+    jne .ldp_next
+    ; 6. 匹配! 交换候选[index] 与 候选[0] (4 个 word)
+    test si, si
+    jz .ldp_done                       ; 已在首位, 无需交换
+    mov dx, [0x7800 + di]              ; mode_id[idx]
+    mov bp, [0x7800]                   ; mode_id[0]
+    mov [0x7800], dx
+    mov [0x7800 + di], bp
+    mov dx, [0x7802 + di]              ; width[idx]
+    mov bp, [0x7802]                   ; width[0]
+    mov [0x7802], dx
+    mov [0x7802 + di], bp
+    mov dx, [0x7804 + di]              ; height[idx]
+    mov bp, [0x7804]                   ; height[0]
+    mov [0x7804], dx
+    mov [0x7804 + di], bp
+    mov dx, [0x7806 + di]              ; padding[idx]
+    mov bp, [0x7806]                   ; padding[0]
+    mov [0x7806], dx
+    mov [0x7806 + di], bp
+    jmp .ldp_done
+.ldp_next:
+    inc si
+    cmp si, cx
+    jb .ldp_search
+.ldp_done:
     pop es
     popa
     ret

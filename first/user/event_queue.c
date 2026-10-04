@@ -151,3 +151,8 @@ void event_queue_dispatch(void) {
         }
     }
 }
+// Phase 16: Command Key 映射 (macOS → Cmd, 其他 → Ctrl)
+// FSOS 裸机使用 Ctrl，macOS 宿主使用 Cmd
+int event_map_command_key(int key) {
+    return key;  // FSOS: 直接返回，应用使用 Ctrl 组合键
+}

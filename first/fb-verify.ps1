@@ -2,8 +2,21 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
-$qemu = "C:\Program Files\qemu\qemu-system-i386.exe"
-$dir  = "e:\project\clion\project_system\first\output"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$qemu = (Get-Command qemu-system-i386.exe -ErrorAction SilentlyContinue).Source
+if (-not $qemu) {
+    $qemuCands = @(
+        "$env:ProgramFiles\qemu\qemu-system-i386.exe",
+        "${env:ProgramFiles(x86)}\qemu\qemu-system-i386.exe",
+        "$env:LOCALAPPDATA\Programs\qemu\qemu-system-i386.exe"
+    )
+    foreach ($c in $qemuCands) { if (Test-Path $c) { $qemu = $c; break } }
+}
+if (-not $qemu) {
+    Write-Host "[!] qemu-system-i386 not found. Install QEMU and add it to PATH." -ForegroundColor Yellow
+    exit 4
+}
+$dir  = Join-Path $ScriptDir "output"
 $img  = Join-Path $dir "image.img"
 $out  = Join-Path $dir "fbverify"
 $port = 12400

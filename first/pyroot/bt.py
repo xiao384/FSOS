@@ -1662,11 +1662,14 @@ class SYSTEM_OS(object):
                 continue
             out = run_cmd_text(line)
             if out:
-                outputs.append('[%s:%d] %s' % (filename, lineno, out))
+                # 注意: 不能用 '%s:%d' % (...) —— 内嵌 MP 关闭了
+                # MICROPY_PY_BUILTINS_STR_OP_MODULO, 字符串 % 格式化会抛
+                # TypeError。拼接 + str() 在 CPython/MP 下行为一致。
+                outputs.append('[' + filename + ':' + str(lineno) + '] ' + str(out))
             low = (out or '').lower()
             if low.startswith('错误') or low.startswith('运行失败') or low.startswith('未知命令'):
                 stopped = True
-                outputs.append('脚本已停止: 第 %d 行执行失败' % lineno)
+                outputs.append('脚本已停止: 第 ' + str(lineno) + ' 行执行失败')
                 break
         if stopped:
             return '\n'.join(outputs)
@@ -1710,7 +1713,7 @@ class SYSTEM_OS(object):
             except SystemExit:
                 return ''
             except Exception as e:
-                return 'Python 运行失败 [%s]: %s' % (name, str(e))
+                return 'Python 运行失败 [' + name + ']: ' + str(e)
             return 'Python 脚本执行完成: ' + name
 
         # C/Java 源文件由内核已有语言模块执行；这里必须通过 krn.run 进入统一的 C 端
@@ -1743,7 +1746,7 @@ class SYSTEM_OS(object):
             except SystemExit:
                 return ''
             except Exception as e:
-                return '应用运行失败 [%s]: %s' % (name, str(e))
+                return '应用运行失败 [' + name + ']: ' + str(e)
             return '应用执行完成: ' + name
 
         return self._run_direct_file(name)
@@ -1785,6 +1788,30 @@ _USAGE = {
     'run': '用法: run <包名|文件>  (支持 .py/.sh/.bash/.cmd/.bat/.elf/.c/.cpp/.java)',
     'theme': '用法: theme <dark|light>',
 }
+
+# ============================================================
+# theme 命令的宿主换肤钩子
+#
+# theme 的实现绝不能直接引用 host.* 里的名字:
+#   tools/bundle_pt.py 拼合内核单文件时会剔除顶层跨模块 import (host/ 根本
+#   不在拼合范围内), 而函数体内残留的调用点会抛 NameError —— NameError 不在
+#   "try/except ImportError" 的覆盖范围内, 会一路击穿到内核 MicroPython 的
+#   nlr (历史事故: 内核终端里输入 theme dark 打印异常并退回桌面)。
+# 因此这里只保留一个"可选钩子", 不 import 任何 host 名字:
+#   - 宿主机 PySide6 版由 host/ui_pyside6.py 调 register_theme_hook() 注入,
+#     注入后 theme 命令立即实时换肤;
+#   - 内核拼合版 / 纯 CLI 版没有 UI, 钩子保持 None, theme 命令退化为
+#     "把选择记到 config.theme"。config 是拼合前后的同一个全局对象, 所以
+#     这条路径不依赖任何可能被剔除的名字。
+# ============================================================
+THEME_NAMES = ('dark', 'light')      # 与 host/theme.py 的 THEMES 键一致
+_theme_hook = None
+
+
+def register_theme_hook(func):
+    """宿主机注册换肤回调: func(name) -> bool, 返回是否切换成功。"""
+    global _theme_hook
+    _theme_hook = func
 
 
 def run_cmd_text(text_input):
@@ -1878,27 +1905,21 @@ def run_cmd_text(text_input):
 
 
 def theme_cmd(args):
-    """theme <dark|light> : 切换终端配色 (仅宿主机 PySide6 版有效)"""
+    """theme <dark|light> : 切换终端配色 (宿主机 PySide6 版会立即换肤)
+
+    只依赖 THEME_NAMES / config / _theme_hook 三个本文件内的名字, 因此拼合
+    进内核后行为同样确定 (见上方钩子说明)。"""
     a = (args or '').strip().lower()
-    if a not in ('dark', 'light'):
-        return '用法: theme <' + '|'.join(available_themes()) + '>'
-    # 设定主题 (config.theme 会被 host/theme.get_theme 优先使用)
-    try:
-        ok = set_theme(a)
-    except ImportError:
-        # 内核版拼合时不含 host 模块: 退回 config 上记一个标记, 但无 UI 可换肤
+    if a not in THEME_NAMES:
+        return '用法: theme <' + '|'.join(THEME_NAMES) + '>'
+    # 落点: config.theme —— host/theme.get_theme() 优先读它, 下次取色即生效
+    config.theme = a
+    if _theme_hook is not None:
         try:
-            config.theme = a
-            ok = True
-        except ImportError:
-            ok = False
-    if not ok:
-        return '主题切换失败'
-    # 若宿主机 UI 已启动, 立即重新套用样式 (通过 host/ui 暴露的回调)
-    try:
-        apply_theme_now()
-    except (ImportError, Exception):
-        pass
+            if not _theme_hook(a):
+                return '主题切换失败'
+        except Exception:
+            return '主题切换失败'
     return '终端配色已切换为: ' + a
 
 

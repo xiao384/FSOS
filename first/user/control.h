@@ -23,6 +23,7 @@ typedef enum {
     CTRL_IMAGE,
     CTRL_ICONBUTTON,
     CTRL_PROGRESSBAR,
+    CTRL_TEXTAREA, CTRL_TREEVIEW, CTRL_SCROLLBAR, CTRL_MENU, CTRL_CONTEXTMENU, CTRL_DIALOG,
     CTRL_TYPE_COUNT
 } control_type_t;
 
@@ -47,6 +48,11 @@ typedef struct control_s {
     int      min_val, max_val;  // 范围 (slider)
     int      visible;        // 1=可见
     int      enabled;        // 1=可用, 0=禁用
+    int armed, group, item_count, top, cursor, capacity;
+    char* buffer;
+    const char* const* items;
+    const unsigned char* depths;
+    uint32_t expanded;
     void    (*on_click)(struct control_s* self);
     void    (*on_change)(struct control_s* self);
 } control_t;
@@ -62,6 +68,10 @@ control_state_t control_get_state(control_t* c);
 // ==================== 控件绘制 ====================
 
 void control_draw(control_t* c);
+void control_bind_text(control_t* c,char* buffer,int capacity);
+void control_bind_items(control_t* c,const char* const* items,int count,const unsigned char* depths);
+void gui_clipboard_set(const char* text,int length);
+const char* gui_clipboard_get(void);
 
 // ==================== 控件事件 ====================
 

@@ -29,7 +29,6 @@ first_source_backup_*/
 first/build/
 first/build-mingw/
 first/output/
-first/python_terminal/
 first/_debug_archive/
 
 # ============================================================
@@ -37,10 +36,19 @@ first/_debug_archive/
 # ============================================================
 .idea/
 .vscode/
-.workbuddy/
 .arts/
-.codebuddy/
 .merkle-snapshot.json
+
+# 代理记忆: .codebuddy/ 与 .workbuddy/ 下只有 memory/*.md, 那是本项目需求与决策的
+# 唯一记录 (specs 中三份文档引用的上游《修改.txt》在工作区已不存在), 必须入库。
+# 注意不能直接写 `.codebuddy/` —— 父目录被整体排除后, 其中的文件无法再用 ! 规则
+# 救回; 故先忽略它的直接子项, 再显式放行 memory/。
+.codebuddy/*
+!.codebuddy/memory/
+!.codebuddy/memory/**
+.workbuddy/*
+!.workbuddy/memory/
+!.workbuddy/memory/**
 
 # Python caches
 __pycache__/
@@ -56,5 +64,33 @@ first/_ref/
 cmake-build-debug/
 # ---- 备份目录 / 临时调试脚本 (不入版本库) ----
 first_bak_20260920/
-first/tools/_*.py
 nul
+
+# ============================================================
+# 工作区卫生: 一次性调试脚本、取证输出与本地缓存 (不入版本库)
+# ============================================================
+# first/tools/_*.py / _*.txt 是 CJK 字形取证、UI5 截图比对、pyfatfs API 试探留下的
+# 一次性脚本 (全仓检索确认无任何构建/打包/校验脚本引用)。唯一例外:
+# _verify_redraw.py 被截图辅助脚本 term_shot.py / vtest_shot.py 导入, 删除前需先处理
+# 这两个调用方。
+first/tools/_*.py
+first/tools/_*.txt
+# 该运行记录已被上面的 *.log 覆盖, 这里显式标注它是临时日志而非构建日志
+first/tools/tests_v23_run.log
+
+# 宿主 clangd/clang-tidy 索引缓存 (可重建, 体积大)
+.cache/
+
+# 内嵌 Linux 测试 ELF (由 tools/gen_linux_*.py 重新生成)
+*.ELF
+
+# MicroPython 端口子构建产物 (体积最大的一块构建垃圾)
+first/micropython/ports/fsos/build/
+
+# first/output/ 整目录已忽略, 以下两行显式列出其中的截图与散落脚本
+first/output/*.png
+first/output/*.py
+
+# 原 Better terminal 旧副本: 目录在【工作区根】, 旧规则写作 first/python_terminal/,
+# 而 first/ 下没有该目录, 等于从未生效。
+python_terminal/

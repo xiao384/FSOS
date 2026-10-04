@@ -1,0 +1,20 @@
+# .codeartsdoer/ 是本项目【需求规格】的存放处 (specs/ 下 13 个规格目录, 每个含
+# spec/design/tasks 等文档), 必须纳入版本控制。
+#
+# 历史教训: 本文件曾经只有一个裸 `*`, 于是 specs/ 下全部文档被 git 忽略 ——
+# 而它们与 .codebuddy/memory/ 一起构成本项目唯一的需求/意图记录: 三份文档
+# (GUI_UPGRADE.md、GUI_DESIGN_FOUNDATION.md、DISPLAY_SETTINGS.md) 引用的上游
+# 需求原件《修改.txt》在工作区中已不存在。若规格再不入库, 项目意图将彻底丢失。
+#
+# 因此这里只忽略真正的工具临时文件与缓存:
+
+# 代码索引数据库 (体积大, 可由工具重建)
+.codebase/
+
+# 工具会话临时目录 (temp/accept/ 下是编辑前的 .original 快照)
+temp/
+
+# 通用缓存
+__pycache__/
+*.pyc
+.cache/

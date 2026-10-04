@@ -11,7 +11,8 @@
 // 预留加载虚拟地址 (位于内核堆之上、0..4GB 恒等映射区内):
 //   CINT 窗口 0x40000000..0x80000000 (1GB)
 //   JVM  窗口 0x80000000..0xC0000000  (1GB)
-// 该区由 loader 以 2MB 大页恒等映射, 内核(CPL0)可直接读入并跳入执行。
+// 运行时按实际模块大小映射 PMM 物理页；不要求主机在上述地址具备物理 RAM。
+// 模块完成后清零、解除映射并释放页，最大载入 2MB。
 #define MOD_CINT_VA   0x40000000ULL
 #define MOD_JVM_VA    0x80000000ULL
 // 每模块窗口最大扇区数 (1GB); 内核按头部 size 精确读取/清零, 仅作上界保护
@@ -31,5 +32,12 @@ void console_emit(char c);
 void console_clear(void);
 // 取滚动缓冲最近 len 字节 (供 GUI 终端窗口/IDE 输出面板渲染), 返回拷贝长度
 int  console_drain(char* dst, int len);
+
+// 执行时间预算 (供 lang.c Python 路径对齐 C/C++ 模块的 10 秒超时语义)。
+// module_exec_begin() 设置截止时刻; module_exec_expired() 返回 -1 表示已超时;
+// module_exec_end() 清除预算。与 module.c 内部 sc_poll() 共享同一 g_exec_deadline。
+void module_exec_begin(uint32_t timeout_ms);
+void module_exec_end(void);
+int  module_exec_expired(void);
 
 #endif // MODULE_H

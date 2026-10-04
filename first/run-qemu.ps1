@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # 运行内核镜像 (QEMU) - 薄转发壳, 转发到 fsos.py run / verify
 #   .\run-qemu.ps1          -> fsos.py run (QEMU VGA 窗口)
 #   .\run-qemu.ps1 -Verify  -> fsos.py verify (串口哨兵验证, 25s)
@@ -15,14 +15,25 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $FsosPy = Join-Path $ScriptDir "tools\fsos.py"
 
-# 定位 Python: 优先 PATH, 回退到已知安装位置
+# 定位 Python: 优先 PATH, 再试 py 启动器, 最后搜用户级/全局安装目录 (不绑定用户名)
 $py = Get-Command python -ErrorAction SilentlyContinue
 if (-not $py) {
-    $pyCands = @(
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\python.exe",
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe",
-        "C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+    $py = Get-Command py -ErrorAction SilentlyContinue
+}
+if (-not $py) {
+    $pyCands = @()
+    $pyRoots = @(
+        "$env:LOCALAPPDATA\Programs\Python",
+        "$env:ProgramFiles\Python",
+        "${env:ProgramFiles(x86)}\Python"
     )
+    foreach ($v in @("Python314", "Python313", "Python312", "Python311", "Python310", "Python39")) {
+        foreach ($root in $pyRoots) {
+            if (-not $root) { continue }
+            $c = Join-Path $root "$v\python.exe"
+            if (Test-Path $c) { $pyCands += $c }
+        }
+    }
     foreach ($c in $pyCands) {
         if (Test-Path $c) { $py = [PSCustomObject]@{ Source = $c }; break }
     }
@@ -47,8 +58,8 @@ if ($Verify) {
         $qemu = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
         if (-not $qemu) {
             $qemuCands = @(
-                "C:\Program Files\qemu\qemu-system-x86_64.exe",
-                "C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
+                "$env:ProgramFiles\qemu\qemu-system-x86_64.exe",
+                "${env:ProgramFiles(x86)}\qemu\qemu-system-x86_64.exe",
                 "$env:LOCALAPPDATA\Programs\qemu\qemu-system-x86_64.exe"
             )
             foreach ($c in $qemuCands) {

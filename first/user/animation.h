@@ -17,6 +17,10 @@ typedef enum {
     ANIM_STARTMENU_CLOSE,
     ANIM_HOVER,
     ANIM_BUTTON_PRESS,
+    ANIM_LAUNCHER_OPEN,
+    ANIM_LAUNCHER_CLOSE,
+    ANIM_DOCK_MAGNIFY,
+    ANIM_SNAP_PREVIEW,
     ANIM_TYPE_COUNT
 } anim_type_t;
 
@@ -29,7 +33,7 @@ typedef int anim_id_t;
 #define ANIM_DURATION_MAX  250   // ms
 
 // ---- 动画实例池容量 ----
-#define ANIM_POOL_SIZE 16
+#define ANIM_POOL_SIZE 24
 
 // ==================== 接口 ====================
 
@@ -55,5 +59,9 @@ int  anim_get_progress(anim_id_t id);
 // 启用/禁用动画系统 (禁用时所有动画立即完成)
 void anim_set_enabled(int enabled);
 int  anim_get_enabled(void);
+
+// Phase 9: Reduced 模式 (时长缩半, 效果简化)
+void anim_set_reduced(int reduced);
+int  anim_get_reduced(void);
 
 #endif // ANIMATION_H

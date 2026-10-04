@@ -12,12 +12,12 @@
 #include "animation.h" // T3.4: 窗口动画 (anim_id_t / anim_type_t)
 
 // ---- 布局常量 (从 wm.c 迁移, 供 wm.c 与 window.c 共用) ----
-#define WM_TASKBAR_H  ((SCREEN_H) >= 700 ? 84 : ((SCREEN_H) >= 420 ? 64 : 24))
+#define WM_TASKBAR_H  theme_get_metric(METRIC_TASKBAR_HEIGHT)
 #define WM_TASKBAR_Y  (SCREEN_H - WM_TASKBAR_H)
-#define WM_TITLE_H    ((SCREEN_H) >= 700 ? 52 : ((SCREEN_H) >= 420 ? 42 : 20))
+#define WM_TITLE_H    theme_get_metric(METRIC_TITLE_HEIGHT)
 
-#define MAXAPP 9
-#define NAPP   9
+#define MAXAPP 17
+#define NAPP   17
 
 // ---- 特殊启动动作 ----
 #define ACT_TERMINAL  (-2)
@@ -27,6 +27,19 @@
 #define ACT_JAVA      (-6)
 #define ACT_POWEROFF  (-7)
 #define ACT_START     (-8)
+#define ACT_SEARCH    (-9)
+
+// ---- Window Snap 区域 (gui_full_upgrade Phase 4) ----
+typedef enum {
+    SNAP_NONE = 0,
+    SNAP_LEFT_HALF,
+    SNAP_RIGHT_HALF,
+    SNAP_TOP_HALF,
+    SNAP_QUARTER_TL,
+    SNAP_QUARTER_TR,
+    SNAP_QUARTER_BL,
+    SNAP_QUARTER_BR,
+} snap_region_t;
 
 // app_t::on_key 返回值：1=消费事件，0=未消费，2=请求窗口管理器关闭当前应用。
 #define GUI_KEY_CLOSE 2
@@ -45,6 +58,7 @@ typedef struct {
     int  (*on_mouse)(int x, int y, int ldown);
     int  (*on_tick)(void);
     int  (*on_rmouse)(int mx, int my);
+    snap_region_t snap_region;   // Phase 4: Window Snap 状态 (默认 SNAP_NONE)
 } app_t;
 
 // ---- 命中类型 ----
@@ -55,7 +69,13 @@ typedef enum {
     HT_MIN    = 2,
     HT_TITLE  = 3,
     HT_CLIENT = 4,
+    HT_RESIZE_LEFT=8, HT_RESIZE_RIGHT=16, HT_RESIZE_TOP=32, HT_RESIZE_BOTTOM=64,
 } hit_kind_t;
+
+void wm_constrain(app_t* a);
+void wm_resize(app_t* a, int edges, int x, int y);
+void wm_toggle_maximize(app_t* a);
+void wm_focus_top(void);
 
 // ==================== 全局状态访问器 ====================
 // g_maxz, g_focus, g_drag 从 wm.c 迁移至 window.c 内部静态
@@ -83,7 +103,7 @@ int  wm_hit_test(app_t* a, int mx, int my, int* what);
 // 圆角矩形命中判定 (供其他模块复用)
 int  wm_round_rect_hit(int mx, int my, int x, int y, int w, int h, int r);
 
-// 窗口按钮 x 坐标 (btn: 0=close, 1=max, 2=min)
+// 窗口按钮 x 坐标，从左到右 (btn: 0=close, 1=min, 2=max/restore)
 int  wm_win_btn_x(app_t* a, int btn);
 
 // ==================== 窗口动画状态机 (T3.4/T3.5) ====================
@@ -100,8 +120,12 @@ int  wm_window_anim_active(app_t* a);
 
 // 每帧推进: 动画完成时执行待定动作 (最小化), 并清除动画标记
 void wm_window_anim_tick(void);
+void wm_window_anim_cancel(app_t* a);
 
 // ==================== g_app 数组 (定义在 wm.c, extern 供 window.c 访问) ====================
 extern app_t g_app[NAPP];
+
+// 请求关闭窗口 (含关闭动画); 供内核图形服务器 sysgui 关闭 ring3 客户端窗口
+void wm_close_app(int idx);
 
 #endif // WINDOW_H

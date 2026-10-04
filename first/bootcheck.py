@@ -4,14 +4,23 @@
 # 改用 COM1 哨兵字符串 "FSOS_BOOT_OK": 内核 kernel_main 到达 GUI 后打印,
 # bootcheck 抓取 QEMU 的 -serial 文件判定。辅以 gdb 读 RIP 确认已进长模式内核。
 # 用法: python bootcheck.py <镜像路径> [--iso] [--port N]
+# QEMU 位置: 环境变量 FSOS_QEMU > host_platform 探测 > PATH 上的 qemu-system-x86_64;
+# gdb 脚本写在系统临时目录, 不再绑定任何单机绝对路径。
 import subprocess, socket, time, re, sys, os, tempfile
 
-QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "tools"))
+from host_platform import detect  # noqa: E402
+
+QEMU = (os.environ.get("FSOS_QEMU") or detect().tools.get("qemu")
+        or "qemu-system-x86_64")
 BOOT_SENTINEL = b"FSOS_BOOT_OK"
 BOOT_MAGIC = 0x424F4F54   # 仍写 0x7A00, 仅作弱信号
 
 def read_rip(port):
-    gs = r"e:\project\clion\project_system\first\bootcheck.gdb"
+    gs = os.path.join(tempfile.gettempdir(), "fsos_bootcheck.gdb")
     with open(gs, "w") as f:
         f.write(f"""target remote :{port}
 set pagination off

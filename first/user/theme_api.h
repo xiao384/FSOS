@@ -24,6 +24,7 @@ typedef enum {
     TOKEN_CATEGORY_MARGIN,
     TOKEN_CATEGORY_ANIM_DURATION,
     TOKEN_CATEGORY_ICON_SIZE,
+    TOKEN_CATEGORY_BLUR_LEVEL,
 } token_category_t;
 
 // ---- 主题模式 ----
@@ -32,7 +33,15 @@ typedef enum {
     THEME_MODE_LIGHT = 1,
 } theme_mode_t;
 
-// ---- 颜色令牌 ID (21 项, 覆盖背景/前景/强调/边框/阴影/任务栏/菜单/状态色) ----
+// ---- 模糊分级 (裸机默认 Level 0/1；高级模糊由调用者明确选择) ----
+typedef enum {
+    BLUR_LEVEL_0 = 0,   // 无模糊 (8bpp 降级)
+    BLUR_LEVEL_1,       // 半透明纯色 (裸机默认)
+    BLUR_LEVEL_2,       // 轻模糊 radius=4 (显式启用)
+    BLUR_LEVEL_3,       // 强模糊 radius=8
+} blur_level_t;
+
+// ---- 颜色令牌 ID (25 项, 覆盖背景/前景/强调/边框/阴影/任务栏/菜单/状态色) ----
 // 顺序固定, 索引用于 theme.c 内部令牌表数组下标。
 typedef enum {
     COLOR_BG = 0,            // 桌面/窗口背景
@@ -56,7 +65,11 @@ typedef enum {
     COLOR_DANGER,            // 危险/错误状态
     COLOR_FIELD,             // 输入框背景
     COLOR_FIELD_FOCUS,       // 输入框聚焦背景
-    COLOR_COUNT              // 令牌总数 = 21
+    COLOR_FSOS_ACCENT,       // FSOS 品牌强调色
+    COLOR_FSOS_LOGO,         // FSOS logo 色
+    COLOR_ON_ACCENT,         // Text on selected rows / accent buttons
+    COLOR_ON_STATUS,         // 高对比符号，绘制在红/黄/绿状态色上
+    COLOR_COUNT              // 令牌总数 = 25
 } color_token_t;
 
 // ---- 字体令牌 ID ----
@@ -106,6 +119,19 @@ typedef enum {
     ANIM_TOKEN_COUNT
 } anim_token_t;
 
+typedef enum { METRIC_TITLE_HEIGHT, METRIC_TASKBAR_HEIGHT, METRIC_ROW_HEIGHT,
+    METRIC_ICON_SIZE, METRIC_BORDER_WIDTH, METRIC_MARGIN,
+    METRIC_DOCK_HEIGHT, METRIC_DOCK_MARGIN_BOTTOM, METRIC_DOCK_ICON_SPACING,
+    METRIC_DOCK_ICON_SIZE, METRIC_DOCK_MAGNIFY_FACTOR,
+    METRIC_TOPBAR_HEIGHT, METRIC_TOPBAR_PADDING_X, METRIC_TOPBAR_ITEM_SPACING,
+    METRIC_WIN_CONTROL_RADIUS, METRIC_WIN_CONTROL_SPACING, METRIC_WIN_CONTROL_MARGIN_LEFT
+} metric_token_t;
+int theme_get_metric(metric_token_t id);
+int theme_get_accent_choice(void);
+void theme_set_accent_choice(int choice); // 0=blue, 1=violet, 2=teal, 3=amber
+uint32_t theme_get_revision(void);
+int theme_get_surface_alpha(void); // 0..256, respects low-cost effects preference
+
 // ==================== 查询接口 ====================
 
 // 初始化主题系统。is_lfb: 1=LFB 32bpp 真彩, 0=8bpp 调色板。
@@ -144,8 +170,12 @@ int theme_get_shadow_intensity(int focused);
 int theme_get_anim_duration(anim_token_t id);
 
 // 毛玻璃模糊半径查询。返回 0 表示降级为半透明纯色 (8bpp 或性能不足)。
-// LFB 真彩且 scale>=2 时返回 8, 否则返回 0。
+// 按 blur_level 返回: Level 0/1 → 0, Level 2 → 4, Level 3 → 8。
 int theme_get_blur_radius(void);
+
+// 模糊分级查询/设置。theme_set_blur_level 设置后由调用方负责全屏重绘。
+blur_level_t theme_get_blur_level(void);
+void theme_set_blur_level(blur_level_t level);
 
 // 主题模式切换/查询
 void theme_set_mode(theme_mode_t mode);

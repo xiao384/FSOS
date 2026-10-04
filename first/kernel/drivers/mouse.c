@@ -12,13 +12,18 @@
 //   即自愈, 不会像"整窗丢弃"那样长期乱序.
 //
 //   位移为 9 位二补数(低 8 位 + flag 的 bit4/bit5 作符号扩展).
-//   坐标钳制到 320x200 (mode13h); 屏幕 y 向下.
+//   坐标钳制到当前逻辑屏 (gfx_width()/gfx_height(); mode13h 下即 320x200); 屏幕 y 向下.
 //
 // 手感/防漂移:
-//   mode13h 逻辑屏仅 320x200, GOP 下按整数倍放大(如 3x). 若按 1 计数=1 逻辑
-//   像素累加, 指针可见速度会是宿主光标的 scale 倍 → 不跟手/过冲. 用亚像素残差
-//   把增量折算 SENS_FP/256(85/256≈1/3, 对 3x 放大视觉 1:1), 慢速移动不丢步.
-//   单包位移超过 MAX_STEP 视为误同步/异常, 丢弃.
+//   灵敏度按"是否线性帧缓冲"二选一 (见 mouse_apply 的 gfx_is_lfb() 判断):
+//     - LFB 路径 (VBE 640x480+ / UEFI GOP 原生 32bpp): sens = 256, 即 1 个设备计数
+//       = 1 个屏幕像素; gfx_width()/gfx_height() 就是物理像素, 没有放大系数;
+//     - mode13h (320x200 8bpp, gfx_is_lfb()==0): sens = SENS_FP = 85/256 ≈ 1/3,
+//       因为逻辑屏只有 320x200, 1:1 会让指针显得过快/过冲。
+//   两条路径都用 1/256 像素的亚像素残差累计, 慢速移动不丢步。
+//   单包位移超过 MAX_STEP 视为误同步/异常, 丢弃。
+//   注: 并不存在"GOP 按整数倍放大(如 3x)"的模式 —— g_scale 在所有显示路径上恒为 1
+//       (逻辑坐标 == 物理坐标, 见 gfx.c 的 gfx_scale()), 因此也不需要按 scale 折算。
 
 #include "mouse.h"
 #include "io.h"
@@ -31,7 +36,7 @@
 #define OBUF_BIT 0x01        // 0x64 bit0: 输出缓冲满
 #define AUX_BIT  0x20        // 0x64 bit5: 输出字节属于鼠标(aux)
 
-#define SENS_FP 85           // legacy mode13h fallback sensitivity
+#define SENS_FP 85           // mode13h(320x200) 路径灵敏度: 85/256 ≈ 1/3 像素/计数; LFB 路径用 256
 #define MAX_STEP 40          // 单包位移上限: 超过视为误同步/异常, 丢弃
 #define Y_DOWN_POSITIVE 0    // 1 = PS/2 dy 正值表示向下(与屏幕同向); 0 = dy 正值表示向上
 #define TRACE_EVERY 256      // 每 N 个有效包经 mouse_get 输出一行调试到 COM1

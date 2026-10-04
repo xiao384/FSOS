@@ -44,6 +44,9 @@ int  fs_write_bin(const char* name, const char* data, int len);
 // 二进制读/写的内核层实现 (针对某个目录块), 供 *_in 调用者与外部复用。
 int  fs_read_bin_in(uint32_t dir_lba, const char* name, char* buf, int cap);
 int  fs_write_bin_in(uint32_t dir_lba, const char* name, const char* data, int len);
+// 统一读取: 自动判别 "二进制(4 字节长度前缀)" 与 "文本(NUL 终止)" 两种落盘格式
+int  fs_read_any(const char* name, char* buf, int cap);
+int  fs_read_any_in(uint32_t dir_lba, const char* name, char* buf, int cap);
 // 删除文件 (释放目录项), 0 成功
 int  fs_remove(const char* name);
 // 重命名 (文件或目录), 0 成功; <0 失败 (-1 不存在, -3 目标名已存在)

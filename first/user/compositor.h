@@ -62,4 +62,8 @@ void compositor_force_full_redraw(void);
 // dst 需至少 (x1-x0+1)*(y1-y0+1)*4 字节 (32bpp)。非 LFB 路径下为空操作。
 void compositor_snapshot_backdrop(int x0, int y0, int x1, int y1, uint8_t* dst);
 
+// Actual composition rate. Idle sampling does not alter user-selected effects.
+void compositor_tick_fps(void);
+int compositor_get_fps(void);
+
 #endif // COMPOSITOR_H
