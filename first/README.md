@@ -2,38 +2,52 @@
 
 一个从零编写的 **64 位 x86-64 长模式裸机操作系统**：自研引导链、抢占式调度器、
 ring3 用户态与 `syscall/sysret`、VFS 与磁盘文件系统、UEFI GOP / VBE 图形栈、
-窗口管理器与桌面应用族，并内嵌 **MicroPython 1.22** 运行时、自制 C / JVM 子集解释器
-（以可加载 `.MOD` 模块按需载入）与 Linux ELF 兼容层。
+窗口管理器与桌面应用族，以及 Linux ELF 兼容层（BusyBox 命令子集）。
 
-> **版本标识**：本文件过去自称 “FSOS v0.2”，该标签已过期退役；当前状态以
-> [`REPAIR_NOTES.md`](REPAIR_NOTES.md) 的日期与边界声明为准。
+> **语言运行时现状**：**当前交付构建不包含任何内嵌语言运行时**。MicroPython 1.22 源树、
+> 自制 C / JVM 子集解释器仅作为遗留源码保留，不参与编译、不进入镜像；`mp_port/` 只保留
+> "不可用"桩（`mp_available()` 恒返回 0）。历史上"默认内嵌"的说法已失效，不要再据此推断功能。
+> 事实以 [`../README.md`](../README.md) 与构建脚本为准。
+>
+> **版本标识**：本文件过去自称 "FSOS v0.2"，该标签已过期退役；当前状态以
+> 根目录 [`../README.md`](../README.md) 的验证状态为准。
 >
 > 构建/验证的**唯一入口是 `tools/fsos.py`**（见下文「二、构建」）。仓库总览见
-> 根目录 [`../README.md`](../README.md)，完整静态分析与已知缺陷清单见
-> [`../PROJECT_ANALYSIS.md`](../PROJECT_ANALYSIS.md)。
+> 根目录 [`../README.md`](../README.md)。[`../PROJECT_ANALYSIS.md`](../PROJECT_ANALYSIS.md) 是
+> **修复前的历史基线快照**（不是当前缺陷清单），当前修复记录见 [`../FIXES.md`](../FIXES.md)；
+> 引用时请明确区分。
 
 ---
 
 ## 一、验证状态（先读这一节）
 
-[`REPAIR_NOTES.md:53`](REPAIR_NOTES.md) 的原文（权威表述）：
+**权威来源**：根目录 [`README.md` 第五节](../README.md#五验证状态诚实声明)。
+`REPAIR_NOTES.md`（2026-10-01）是当时的记录，只覆盖 Windows/MinGW + QEMU BIOS，
+其"未验证/已验证"清单已被后续工作部分更新，**不要把它当成当前唯一权威**。
 
-> - 本次验证针对 Windows/MinGW 与 QEMU BIOS 引导。尚未验证实体硬件、VMware、UEFI、Linux/macOS 宿主构建。
-
-- **已验证**：Windows/MinGW 宿主构建（完整镜像 + CMake）；**QEMU BIOS 引导**（判据是串口哨兵
-  `FSOS_BOOT_OK`，不是“没有异常”）；原生 ELF / Linux ELF / 子进程等待演示；宿主侧单元测试。
-- **未验证**：UEFI 引导、VMware（vmdk/VMX 产物）、实体硬件、Linux/macOS 宿主构建、
-  ISO / El Torito 引导、图形安装器写盘流程。
-- 上表来自项目自身的记录文件；本文件整理时**没有重新运行**任何构建、测试或 QEMU。
+- **已验证**（2026-11-27 本机实测）：构建通过，内核 2,053,856 字节；QEMU BIOS 与 UEFI
+  启动、初始化及全部 7 项自检通过，UEFI GOP 为 1920×1080；另已验证关闭 HPET 后的 PIT 回退。
+  BIOS / UEFI 的真实 BusyBox 基础命令、SSH 未安装提示与关闭窗口验收通过。
+- **测试**：开发前全量 1278 项 unittest 通过（1 项跳过）；上一轮相关 109 项通过，
+  本轮 timer / ISO 数据盘等相关 103 项全部通过，未再次运行全量。
+  当前日志在 `../build/development-20261127-iso-data/`，原镜像备份在 `../build/development-20261127-203644/`。
+- **ISO**：配套数据盘的全部 7 项自检、BusyBox 基础命令及嵌套目录操作通过；仅挂光盘时无 ATA 数据盘，
+  `fsmount fail/notready`，不能通过包含文件系统在内的完整自检。
+- **已验证**（2026-10-01 历史记录）：Windows/MinGW 宿主构建；QEMU BIOS 引导（256MB/1024MB）；
+  原生 ELF / Linux ELF / 子进程等待演示。
+- **未验证**：VMware 运行（vmdk/VMX 已生成）、实体硬件、Linux/macOS 宿主构建、
+  图形安装器写盘流程。
+- 上表标注日期与来源；引用任何"已验证"结论前先核对日期，过期结论不得当作当前事实。
 
 ---
 
 ## 二、构建
 
 需要：**MinGW-w64 gcc/g++**（Linux 用 gcc/g++，macOS 用 x86_64-elf-gcc）、**NASM ≥ 2.14**、
-GNU `ar` / `nm` / `objcopy` / `objdump`、**make 或 mingw32-make**、**python 3.12+**，
+GNU `nm` / `objcopy` / `objdump`、**python 3.12+**，
 以及 Python 包 `pyfatfs` + `fs`（UEFI/vmdk 打包必需）、`Pillow`（截图/字体/壁纸工具）。
 完整清单与安装提示见根目录 [`../requirements.txt`](../requirements.txt)。
+`ar`、`make` 仅供遗留运行时的独立构建，当前交付构建不需要。
 
 在**仓库根目录**执行：
 
@@ -41,14 +55,15 @@ GNU `ar` / `nm` / `objcopy` / `objdump`、**make 或 mingw32-make**、**python 3
 python first/tools/fsos.py checkenv    # 工具链 + Python 包自检（缺项给出安装命令）
 python first/tools/fsos.py build       # → first/output/image.img（4GB 稀疏镜像）
 python first/tools/fsos.py verify      # QEMU 启动 + FSOS_BOOT_OK 哨兵断言
-python first/tools/fsos.py pack --iso  # → iso/FSOS.iso（El Torito）
-python first/tools/fsos.py run         # 用 QEMU 窗口运行最近构建的镜像
+python first/tools/fsos.py pack --iso  # → first/iso/FSOS.iso（El Torito）
+python first/tools/fsos.py run         # 无头启动验证（最长等待 120 秒）
 python first/tools/fsos.py clean       # 清理构建中间/产物目录
 ```
 
-- `first/*.ps1`（`build-mingw.ps1`、`pack_iso.ps1`、`run-qemu.ps1` …）现在都是转发到
-  `fsos.py` 的**薄壳**。旧文档里的 `.\build-mingw.ps1 -WithPython` 等价于 `fsos.py build`
-  —— 交付构建默认已含 MicroPython，只有 `-NoPython` / `--no-python` 才退回轻量桩构建。
+- `first/*.ps1`（`build-mingw.ps1`、`pack_iso.ps1`、`run-qemu.ps1` …）都是转发到
+  `fsos.py` 的**薄壳**。**旧参数 `-WithPython` / `-NoPython` / `--no-python` 已全部移除**；
+  `fsos.py build --with-python` 会被明确拒绝（运行时已退役，不存在"含 Python"的构建变体）。
+  不要再向用户推荐这些参数。
 - `FSOS_SKIP_USERLAND=1` 可跳过 `userland/` 用户态程序构建；`FSOS_CC` / `FSOS_CXX` /
   `FSOS_NM` / `FSOS_OBJCOPY` / `FSOS_AR` / `FSOS_CROSS_PREFIX` 覆盖工具选择。
 - 退出码：`0` 成功 / `1` 构建失败 / `2` 产物校验失败 / `3` 运行验证失败 /
@@ -61,13 +76,16 @@ python first/tools/fsos.py clean       # 清理构建中间/产物目录
 | `output/kernel.bin` / `output/kernel_clean.bin` | 平坦内核（已裁掉 Multiboot2 前导空洞） |
 | `output/image.img` | **4GB 稀疏**可启动磁盘镜像（`DISK_SECTORS = 8388608`） |
 | `output/boot.bin` / `output/loader.bin` | 引导扇区（严格 512B）/ 二级引导 loader |
-| `output/CINT.MOD` / `output/JVM.MOD` | 可加载解释器模块（≤2MB，CRC32 校验） |
-| `output/Auto/FSOS_UEFI.{vmdk,vmx}` | UEFI + VMware 产物（`pack --uefi --vmdk`） |
-| `../iso/FSOS.iso` | El Torito ISO（`pack --iso`） |
+| `output/Auto/FSOS_UEFI.{vmdk,vmx}` | UEFI + VMware 产物（`pack --uefi` 或 `pack --vmdk`，后者隐式启用前者） |
+| `iso/FSOS.iso` | El Torito ISO（`pack --iso`） |
 
-最近一次已知内核产物体积：**约 2.84 MB**（2,840,336 字节 = 5,548 扇区，结束于 LBA 5,558）。
-内核可用上限是 [`layout.h`](layout.h) 的 `KERNEL_MAX_SECTORS = LBA_USER_SB - LBA_KERNEL = 6991` 扇区（≈3.5MB）。
-（该数字取自 `PROJECT_ANALYSIS.md` 的产物统计，本次整理未重新构建核对。）
+> **已移除的产物**：`output/CINT.MOD` / `output/JVM.MOD` 不再由构建链生成。
+> `output/` 下若残留同名文件，是历史构建遗留，不会被写入新镜像。
+
+内核体积上限见 [`layout.h`](layout.h) 的
+`KERNEL_MAX_SECTORS = LBA_USER_SB - LBA_KERNEL = 6991` 扇区（≈3.5MB）。
+历史记录中的"约 2.84 MB"来自更早的构建，**不作为当前值**；实际体积以本次
+`fsos.py build` 输出为准。
 
 ---
 
@@ -76,13 +94,18 @@ python first/tools/fsos.py clean       # 清理构建中间/产物目录
 ### QEMU（当前唯一被验证的路径）
 
 ```bash
-python first/tools/fsos.py run
-# 等价: qemu-system-x86_64 -drive file=first/output/image.img,format=raw,index=0,media=disk
 python first/tools/fsos.py verify --timeout 30 --no-gdb   # 无头验证，断言 FSOS_BOOT_OK
+python first/tools/fsos.py verify --no-gdb --assert-selftest 7 --assert-init-stages --settle 2
+# 交互式窗口运行（临时快照）：
+qemu-system-x86_64 -drive file=first/output/image.img,format=raw -snapshot -m 256
 ```
 
-**成功判据**是串口（COM1）出现 `FSOS_BOOT_OK`：内核在启动 3 个 ring3 进程之后、进入 GUI 主循环
+**成功判据**是串口（COM1）出现 `FSOS_BOOT_OK`：内核在启动原生 ring3 演示后、进入 GUI 主循环
 之前写入。[`tools/verify_boot.py`](tools/verify_boot.py) 与 CI 都以它为准。
+验证默认使用临时磁盘快照；每次运行独立保存串口、QEMU stderr 和 JSON 报告到
+`first/build/verify/`。`--serial-out <路径>` 可额外导出串口日志，`--no-hpet` 可验证定时源回退。
+观察期间的致命内核异常会使验证失败；自检记录中的合法 `skip` 会单独报告。
+启动哨兵不代表所有桌面或 BusyBox 功能已验收。
 
 ### 启动流程与登录
 
@@ -107,20 +130,24 @@ python first/tools/fsos.py pack --uefi --vmdk
 ```
 
 用 VMware Workstation/Player 打开 `first/output/Auto/FSOS_UEFI.vmx`。
-**重打包前请删除旧的 vmdk / `.nvram` / VMX**：残留 `.nvram` 会沿用错误的 EFI 配置，
-旧 vmdk 里是旧内核。注意 `run-vmware.ps1` 仍在找过期的 `first/output/vmware/FSOS.vmx`。
+重打包会更新 vmdk/VMX，需保留旧状态时先备份；已有虚拟机可能沿用 `.nvram` 中的旧 EFI 配置。
+`run-vmware.ps1` 优先查找 `first/output/Auto/FSOS_UEFI.vmx`，
+仅在新产物不存在时回退到旧的 `first/output/vmware/FSOS.vmx`。
 
 ### ISO
 
 ```bash
-python first/tools/fsos.py pack --iso      # → iso/FSOS.iso
+python first/tools/fsos.py pack --iso      # → first/iso/FSOS.iso
+python first/tools/fsos.py verify iso/FSOS.iso --mode cdrom --data-disk output/image.img --no-gdb --assert-selftest 7 --assert-init-stages --settle 5
 ```
 
 旧脚本 [`make_iso.py`](make_iso.py) 断言输入恰为 1.44MB 软盘镜像
 （`assert len(floppy) == 1474560`），与当前 4GB 稀疏 `image.img` 不符，**请勿使用**；
 请用 `pack --iso`（由 [`tools/build_iso.py`](tools/build_iso.py) 实现）。
-ISO / El Torito **引导路径本身未验证**（分析报告另记录过引导加载器宏名不同步缺陷，
-见 `PROJECT_ANALYSIS.md` P0-5）。
+2026-11-27 已修复模式切换、远跳指针与入口段选择子，并验证 BIOS El Torito 启动至桌面。
+当前 ISO 不提供完整数据盘；仅挂光盘时文件系统自检失败，BusyBox/持久化不可据此验收。
+`--data-disk` 显式附加已有 FSOS raw/VMDK 数据盘，以临时快照运行；仅接受 BIOS 光盘启动，
+不允许光盘失败后回退硬盘。`fsos.py verify` 的相对镜像路径以 `first/` 为基准。
 
 ---
 
@@ -131,10 +158,10 @@ ISO / El Torito **引导路径本身未验证**（分析报告另记录过引导
 - **窗口管理**：标题栏拖动、八方向缩放、最小化 / 最大化 / 还原、焦点与层级、窗口动画、
   任务栏与 Dock、吸附（snap）。窗口按钮从左到右为关闭 ×、最小化 —、最大化 □
   （最大化后显示两个重叠方框表示还原）。
-- **桌面图标（7 个）**：此电脑、编辑器、Chrome、安全中心、系统日志、文档、FSOS 应用。
-- **开始菜单（17 项）**：文件管理器、编辑器、终端、开发、设置、关于、用户、时钟、
-  Python、C/C++、Java、磁盘工具、任务管理器、Chrome、安全中心、系统日志、注销。
-- **桌面右键菜单**：打开终端、文件管理器、编辑器、磁盘工具、刷新桌面、自动排列图标、
+- **桌面图标（7 个）**：此电脑、Visual Studio Code、Chrome、安全中心、系统日志、文档、FSOS 应用。
+- **开始菜单（13 项）**：文件管理器、Visual Studio Code、终端、设置、关于、用户、时钟、
+  磁盘工具、任务管理器、Chrome、安全中心、系统日志、注销。
+- **桌面右键菜单**：打开终端、文件管理器、Visual Studio Code、磁盘工具、刷新桌面、自动排列图标、
   关于本机、关机、重启。
 
 ### 快捷键（`wm.c` 的 `g_hotkeys[]` 表，14 项）
@@ -157,40 +184,42 @@ ISO / El Torito **引导路径本身未验证**（分析报告另记录过引导
 
 ### 应用
 
-文件管理器、编辑器（VSCode 风格多标签）、终端、开发（DevStudio 统一编辑
-Python / C/C++ / Java，可切换 VSCode 风格编辑器）、设置、用户管理、时钟、关于、磁盘工具、
+文件管理器、终端、设置、用户管理、时钟、关于、磁盘工具、
 任务管理器、Chrome 风格浏览器（Omnibox + 真实 DNS/TCP/HTTP 下载并渲染）、
 安全中心（明文口令 + XTEA 加密演示 + 审计）、系统日志查看器。
 
 - **任务管理器**：作为普通窗口打开（开始菜单「任务管理器」或 `Ctrl+Alt+Del`），
   含性能面板与结束进程。
-- **Python / C/C++ / Java 菜单项**：都打开 DevStudio 的对应语言模板，由自制子集解释器执行
-  （`cint` / `jvm` 模块，非完整语言标准）。
+- **Visual Studio Code**：当前入口展示兼容性状态页，原版 VS Code 尚不能运行。
+  Python / C/C++ / Java 菜单项已移除，旧动作 ID 转到该状态页；遗留 DevStudio 源码不代表可用语言环境。
 
 ### 终端（两个实现，注意区别）
 
-1. **ring3 用户态终端**（`userland/terminal.c`，提示符 `FSOS> `）——**桌面/开始菜单/快捷键
+1. **ring3 用户态终端**（`userland/terminal.c`，提示符 `fsos$ `）——**桌面/开始菜单/快捷键
    「终端」打开的就是它**（`wm.c` 的 `ACT_TERMINAL` → `kernel_spawn_userland("terminal")`），
-   内核启动时也会派生一个。它是迁到用户空间的“内置 App”，崩溃只杀自己。
-   命令集较小：`help`、`ls`、`cat <file>`、`echo <text>`、`about`、`whoami`、`sysinfo`、
-   `clear`、`exit`。
-2. **内核内 C 终端**（`user/terminal.c`，60+ 命令：`help`/`ls`/`cat`/`grep`/`wget`/`ping`/
-   `ifconfig`/`bb`/`run`/`vtest`/`python`/`bt` …）。它作为 WM 应用注册在 `g_app[8]`，
-   但**当前没有任何菜单/快捷键打开它**（唯一调用 `terminal_run()` 的 `screen_main()` 已无调用点），
-   属于“已实现但当前不可达”。
+   按需派生。命令通过 `fsos_shell` 异步交给真实 BusyBox ELF；兼容层仍只覆盖部分 Linux 能力。
+   本轮实测命令及限制见 [`LINUX_TERMINAL.md`](LINUX_TERMINAL.md) 和第一节。
+2. **内核内 C 终端**（`user/terminal.c`）保留在 `g_app[8]`，但当前无桌面菜单/快捷键入口。
+   历史同步 mini-shell 自检与异步 BusyBox 不兼容，启动时明确报告
+   `shell-selftest status=skip reason=legacy-sync-shell-retired`；真实命令使用 QEMU 终端验收脚本验证。
 
-> 因此 **`bt`（Better terminal）当前无法从桌面进入**；`python` 命令也在上面那个不可达的
-> C 终端里，且它本身是空操作（`terminal.c` 调 `mp_fsos_run(MP_MODE_REPL)`，
-> 而 `mp_entry.c` 在启用编译器时直接 `return 1`，可用的缓冲式 REPL `mp_fsos_run_buffered()`
-> 没有调用方）。内嵌 MicroPython v1.22.0 确实以 `libfsos.a` 链接进内核，并通过 `krn` 模块
-> 向 Python 暴露系统服务，但“输入 `python` 进 REPL”这条旧文档描述**与实现不符**。
+`bt` / Better terminal 无桌面入口，交付内核不链接 MicroPython，不能通过 `python` 进入内嵌 REPL。
 
-### Better terminal（`apps/pt`，宿主侧仍可用）
+从仓库根目录复现基础终端验收（报告包含逐命令输出；默认临时快照）：
 
-一份核心 + 两个后端（宿主 PySide6 / 内核文本）。模块化源码由
+```bash
+python first/tools/verify_linux_terminal.py first/output/image.img --output build/linux-terminal-bios
+python first/tools/verify_linux_terminal.py first/output/uefi_disk.img --firmware uefi --output build/linux-terminal-uefi
+# ISO 启动 + 临时数据盘，含嵌套目录创建/切换/删除：
+python first/tools/verify_linux_terminal.py first/output/image.img --cdrom first/iso/FSOS.iso --kernel-paths --output build/linux-terminal-iso
+```
+
+### Better terminal（`apps/pt`，遗留源码与宿主工具）
+
+历史实现包含宿主 PySide6 / 内核文本两个后端。模块化源码曾由
 `python tools/bundle_pt.py --frozen` 拼成单文件 `pyroot/bt.py` →
-`micropython/ports/fsos/gen_frozen_fsos.c`；**改终端请改 `apps/pt`，不要手改 `pyroot/bt.py`**。
-包管理能力：`pkg list` / `install <pkg>` / `run <pkg>` / `unzip [-l] <pkg>` / `pkg remove <pkg>`。
+`micropython/ports/fsos/gen_frozen_fsos.c`；修改这套遗留应用应改 `apps/pt`，不要手改生成的 `pyroot/bt.py`。
+该冻结流程不再进入交付构建，不能用来修改当前 BusyBox 终端。宿主工具本轮未验收。
 
 - 逐字节对照副本在 `apps/pt/_upstream/`，由 [`tools/sync_pt.py`](tools/sync_pt.py) 维护。
   外部原项目目录默认 `D:\better terminal_project\pt`，**可用环境变量 `FSOS_PT_UPSTREAM`
@@ -219,16 +248,16 @@ Python / C/C++ / Java，可切换 VSCode 风格编辑器）、设置、用户管
 | 7040 | krn 文件系统目录（`LBA_FS_DIR`，4 扇区） |
 | 7060 .. 9107 | krn 文件系统数据（`LBA_FS_DATA`，`FS_DATA_SECS = 2048` 扇区 = 64 文件 × 32 扇区） |
 | 9300 / 9312 | 大二进制原始区（`LBA_BIGBIN_HDR` / `LBA_BIGBIN`，静态 busybox 等） |
-| 4,000,000 | CINT.MOD 模块窗口（1GB 预留） |
-| 6,097,152 | JVM.MOD 模块窗口（1GB 预留） |
+| 4,000,000 | 历史 CINT.MOD 窗口（1GB 预留，不再打包模块） |
+| 6,097,152 | 历史 JVM.MOD 窗口（1GB 预留，不再打包模块） |
 | 8,388,607 | 安装标记 `"PSB1"`（`DISK_SECTORS - 1`，由图形安装器写入） |
 
 - 整盘 `DISK_SECTORS = 8388608` 扇区 = **4GB**（512B/扇区）；构建产物是**稀疏文件**。
 - 内核加载于 `0x100000`；内核堆 `KHEAP_START=0x01800000` .. `0x1C000000`；
   用户空间 `0x20000000` .. `0xC0000000`（`USER_CODE_BASE=0x20020000`）；
-  Linuxulator 自 `0x28000000` 起；MicroPython GC 堆是固定的 8MB 窗口 @ `0x01000000`。
-- 解释器模块从固定高地址窗口按需映射（CINT@`0x40000000`、JVM@`0x80000000`），
-  运行结束即清零并解除映射——**空闲内核中不含任何解释器代码**。
+  Linuxulator 自 `0x28000000` 起；历史 MicroPython 的 8MB 窗口 @ `0x01000000` 仍被 PMM 保留。
+- 解释器模块不再编译或写入交付镜像。UEFI 将持久化区和 BusyBox 原始区涉及的 FAT 簇
+  标为坏簇保留，避免分配给 `BOOTX64.EFI` 或 `KERNEL.BIN`。
 
 ### 引导内存布局（[`boot/loader.asm`](boot/loader.asm)）
 
@@ -273,26 +302,31 @@ first/
 
 ---
 
-## 七、已知限制
+## 七、已知限制（术语界定）
 
-- 教学性质：**GUI 与用户态程序都编译进内核**，`app_run()` 运行在 ring0；只有 3 个内嵌 ELF
-  真正跑在 ring3。
-- **没有真正的物理内存分配器**（`pmm_alloc_frame()` 是对 `kmalloc` 的包装），
-  **系统调用不校验用户指针**（全树没有 `copy_from_user` / `copy_to_user`）。
-- 多用户为“仿真”：角色只控制 GUI 功能开关，终端固定 root；密码明文存储
-  （用户明确要求保留该格式；`crypto.c` 的 XTEA 只被演示按钮调用）。
-- 沙盒安全子系统与更新器**未接线**（`sandbox_init()` 无调用点，`updater_verify()` 恒返回成功）。
-- `python` 命令是空操作、内核 C 终端当前不可达（见上文）；C/C++ 与 Java 是自制子集解释器，
-  不提供完整语言标准。
-- 抗锯齿文字路径依赖 `g_scale > 1`，而 `g_scale` 在三条初始化路径中恒为 1（死代码）；
-  实际的中文放大是 `cjk.c` 的最近邻整数拉伸。
-- 终端 / REPL 中文输入不受支持（PS/2 键盘映射为 ASCII）。
+先明确术语，避免把不同层级的问题混为一谈：
+- **隔离架构**：指 ring0/ring3 边界与地址空间保护的整体设计；
+- **用户指针校验**：指 syscall 入参/出参缓冲区的范围与权限检查；
+- **物理帧分配器**：指 PMM 是否基于真实物理内存位图而非内核堆别名。
+
+- **隔离仍不完整**：GUI 与多数内建应用运行在 ring0；ring3 进程已有独立页表和调度时的
+  CR3 切换，不能再描述为全部共享同一地址空间，但仍需持续核查用户映射和 syscall 边界。
+- **用户指针校验**：2026-11-15 已新增 `uaccess_write_ok` 等检查并接入多条 syscall
+  （见 [`KERNEL_HARDENING_20261115.md`](KERNEL_HARDENING_20261115.md)），但**尚未覆盖全部路径**。
+- **物理帧分配器**：PMM 已使用真实页帧位图和引用计数；当前主要依赖物理内存总量和
+  固定保留区，尚未完整按逐段 E820/UEFI 内存图管理可用范围。
+- 多用户为"仿真"：角色只控制 GUI 功能开关；密码明文存储（用户明确要求保留）。
+- **语言运行时已移除**：`python` 命令不再提供内嵌 REPL；内核 C 终端注册了但无桌面入口；
+  不存在 C/C++/Java 解释器功能。
+- 中文放大用最近邻整数拉伸；抗锯齿路径未启用（旧的 `g_scale>1` 说法来自历史基线）。
+- 终端中文输入不受支持（PS/2 键盘映射为 ASCII）。
 - ATA 仅主通道 PIO 轮询（含 LBA48 能力位探测），无 DMA。
-- `tools/tests/` 中至少 `test_terminal_app.py` 的若干断言与当前代码不一致
-  （仍期望 `NAPP = 10` 与 `ACT_TERMINAL` 调用 `terminal_open()`），
-  因此 `python -m pytest tools/tests` 预计会在该文件失败。
+- **测试状态**：2026-11-27 开发前全量 1278 项通过（1 项跳过）；本轮相关 103 项通过。
+  旧文档中 "test_terminal_app.py 会失败"的说法已过时。
 
-更完整的缺陷清单（含证据行号）见 [`../PROJECT_ANALYSIS.md`](../PROJECT_ANALYSIS.md) 第六节。
+[`../PROJECT_ANALYSIS.md`](../PROJECT_ANALYSIS.md) 第六节是**修复前基线**，
+只用于理解历史根因；当前状态请以 [`../FIXES.md`](../FIXES.md)、本文件第一节与近期
+`*_20261115.md` 文档为准。
 
 ---
 
@@ -302,12 +336,12 @@ first/
   （避开 SeaBIOS 运行期清低内存造成的竞态）。
 - 64 位长模式：PML4 / PDPT / PD 三级页表 + 2MB 大页恒等映射；`idt.c` 用 `cs & 3` 做 ring3
   故障隔离（用户态崩溃只杀进程，不拖垮内核）。
-- **可加载解释器模块 ABI**：固定 VA 窗口 + `'OSM1'` 魔数 + ABI 版本 + 入口范围 + 大小一致性
-  + CRC32 校验，10 秒执行预算，运行后清零并解除映射。
+- **Linux ELF 兼容层**：运行真实 BusyBox 命令子集；支持范围与未完成能力单独记录，
+  不等于完整 Linux 用户空间。
 - **真实单元测试**：把内核 `.c` 连同桩化硬件头 `#include` 进宿主测试程序执行，
-  能捕获真实回归（`tools/tests/`，历史记录 108 项通过，后续文档提到 133–135 项）。
-- **产物守卫**：内核 / 模块魔数、引导扇区严格 512B、镜像尺寸 == `DISK_SECTORS*512`、
-  模块 ≤2MB、LBA 区域重叠校验。
+  能捕获真实回归（`tools/tests/`，测试数量与执行范围见第一节）。
+- **产物守卫**：引导扇区严格 512B、镜像尺寸 == `DISK_SECTORS*512`、
+  LBA 区域重叠、UEFI FAT 文件完整性与 ISO 加载器页表边界校验。
 - **单一构建驱动** `fsos.py`：退出码分层（0/1/2/3/4/5）+ 跨平台注入表 + 增量构建缓存；
   旧 PowerShell 编排已全部退化为转发壳，消除了双构建系统漂移。
 - `layout.h` 的故障笔记与 `REPAIR_NOTES.md` 的诚实边界声明。

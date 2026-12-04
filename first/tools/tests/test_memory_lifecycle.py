@@ -52,12 +52,32 @@ static unsigned char arena[16*1024*1024] __attribute__((aligned(4096)));
 #include "kheap.c"
 char __kernel_end;
 #include "pmm.c"
+uint64_t mm_reclaim(uint64_t budget) { (void)budget; return 0; }
+int mm_oom_handle(uint64_t free_frames) { (void)free_frames; return 0; }
 #include "paging.c"
 char stack_top[128];
 void gdt_set_rsp0(uint64_t p) {(void)p;}
 void syscall_set_kernel_rsp(uint64_t p) {(void)p;}
 void linux_ctx_free(int pid) {(void)pid;}
 uint32_t get_ticks(void) { return 0; }   /* sched.c 的休眠/唤醒记账引用 (idt.c 提供, 签名见 idt.h) */
+#include "diag_perf.h"
+void perf_task_init(int pid) { (void)pid; }
+void perf_task_clear(int pid) { (void)pid; }
+void perf_account(int pid, perf_key_t key, uint64_t delta) {
+    (void)pid; (void)key; (void)delta;
+}
+void trace_emit(uint8_t type, int32_t pid, uint64_t arg1, uint64_t arg2) {
+    (void)type; (void)pid; (void)arg1; (void)arg2;
+}
+int wq_drain_budget(int budget) { (void)budget; return 0; }
+void wd_tick(uint32_t now) { (void)now; }
+int mm_guard_install(uint64_t stack_base, uint32_t stack_size, uint64_t* guard_va) {
+    (void)stack_base; (void)stack_size;
+    if (guard_va) *guard_va = 0;
+    return -1;
+}
+void mm_guard_release(uint64_t guard_va) { (void)guard_va; }
+int mm_guard_hit(uint64_t addr) { (void)addr; return 0; }
 #include "sched.c"
 
 static void check_heap(void) {
@@ -132,6 +152,17 @@ static void host_safe_checks(void) {
         assert(kheap_used()==0);
         assert(sched_thread_count()==1);
     }
+    // A fork returns through the ISR frame with all syscall-preserved registers intact.
+    uint64_t sysframe[15]; for(int i=0;i<15;i++)sysframe[i]=0x100+i;
+    uint64_t* top=sysframe+15;
+    int child=sched_create_user_process_ex(0x1000,USER_CODE_BASE,USER_STACK_TOP,"fork",1);
+    assert(child>0 && sched_set_fork_state(child,top)==0);
+    uint64_t* f=(uint64_t*)(uintptr_t)g_threads[1].saved_rsp;
+    int indices[14]={9,8,7,6,2,12,10,11,15,14,5,4,13,3};
+    for(int i=0;i<14;i++)assert(f[i]==top[-indices[i]]);
+    assert(f[14]==0 && f[17]==USER_CODE_BASE && f[20]==USER_STACK_TOP);
+    g_threads[1].pml4_phys=0;g_threads[1].state=TS_DEAD;sched_reap();
+    assert(kheap_used()==0);
     assert(mock_if==0x200);
 }
 
@@ -187,8 +218,105 @@ static void frame_checks(void) {
     assert(pmm_allocated_bytes()==0 && kheap_used()==0);
 }
 
+static int g_obs_calls;
+static uint64_t g_obs_pml4;
+static void release_obs(uint64_t pml4) { g_obs_calls++; g_obs_pml4 = pml4; }
+
+static pcb_t* by_pid(int pid) {
+    for (int i=1;i<g_thread_count;i++)
+        if (g_threads[i].pid==pid) return &g_threads[i];
+    assert(0); return 0;
+}
+
+static void shared_space_checks(void) {
+    uint64_t baseline=kheap_used();
+    for (int order=0;order<3;order++) {
+        uint64_t shared=(uintptr_t)alloc_table(); assert(shared);
+        uintptr_t raw=((uintptr_t*)shared)[-1];
+        pcb_t* owner=by_pid(sched_create_user_process_ex(
+            shared,USER_CODE_BASE,USER_STACK_TOP,"owner",1));
+        g_current=owner;   /* P0B.1: 模拟 owner 调用 clone, tgid 取调用者 */
+        pcb_t* worker=by_pid(sched_create_user_thread(
+            shared,USER_CODE_BASE,USER_STACK_TOP,"worker"));
+        g_current=&g_threads[0];
+        // P0B.1: tgid 归属 — 主进程自成组, 线程归属父进程组
+        assert(owner->tgid==owner->pid);
+        assert(worker->tgid==owner->tgid);
+        pcb_t* first=order==1 ? worker : owner;
+        pcb_t* last=order==1 ? owner : worker;
+        first->state=TS_DEAD;
+        if (order==2) { last->state=TS_DEAD; g_current=last; paging_switch(shared); }
+        sched_reap();
+        assert(!first->pml4_phys && !first->kstack_base);
+        assert(last->pml4_phys==shared && GET_ALLOC(HDRP((void*)raw)));
+        if (order!=2) assert(last->state==TS_READY);
+        last->state=TS_DEAD;
+        g_current=&g_threads[0]; paging_switch(g_kernel_cr3);
+        sched_reap(); sched_reap();
+        assert(!last->pml4_phys && kheap_used()==baseline);
+        check_heap();
+    }
+    // exec drops only the caller's old reference, preserving a live sibling.
+    uint64_t shared=(uintptr_t)alloc_table(), image=(uintptr_t)alloc_table();
+    assert(shared && image);
+    uintptr_t raw=((uintptr_t*)shared)[-1];
+    pcb_t* owner=by_pid(sched_create_user_process_ex(
+        shared,USER_CODE_BASE,USER_STACK_TOP,"exec-owner",1));
+    pcb_t* worker=by_pid(sched_create_user_thread(
+        shared,USER_CODE_BASE,USER_STACK_TOP,"sibling"));
+    g_current=owner; paging_switch(image);
+    sched_replace_current_image(image,USER_CODE_BASE,USER_STACK_TOP);
+    assert(owner->pml4_phys==image && worker->pml4_phys==shared);
+    assert(GET_ALLOC(HDRP((void*)raw)));
+    worker->state=TS_DEAD;
+    sched_reap(); // Frees shared while the new image remains active.
+    assert(!worker->pml4_phys);
+    uint64_t replacement=(uintptr_t)alloc_table(); assert(replacement);
+    uint64_t before=kheap_used();
+    paging_switch(replacement);
+    sched_replace_current_image(replacement,USER_CODE_BASE,USER_STACK_TOP);
+    assert(kheap_used()<before); // No sibling owns image, so exec frees it.
+    owner->state=TS_DEAD;
+    g_current=&g_threads[0]; paging_switch(g_kernel_cr3);
+    sched_reap();
+    assert(kheap_used()==baseline && mock_if==0x200);
+    check_heap();
+
+    // P0B.2: 线程组退出 — 同 tgid 全部置 DEAD, 主线程组不参与
+    {
+        assert(g_threads[0].tgid==0);
+        assert(sched_mark_group_dead(0)==0);     // 主线程组不杀
+        uint64_t gshared=(uintptr_t)alloc_table(); assert(gshared);
+        pcb_t* gowner=by_pid(sched_create_user_process_ex(
+            gshared,USER_CODE_BASE,USER_STACK_TOP,"gowner",1));
+        g_current=gowner;
+        pcb_t* gw1=by_pid(sched_create_user_thread(
+            gshared,USER_CODE_BASE,USER_STACK_TOP,"gw1"));
+        pcb_t* gw2=by_pid(sched_create_user_thread(
+            gshared,USER_CODE_BASE,USER_STACK_TOP,"gw2"));
+        g_current=&g_threads[0];
+        assert(gowner->tgid==gowner->pid);
+        assert(gw1->tgid==gowner->tgid && gw2->tgid==gowner->tgid);
+        assert(sched_mark_group_dead(gowner->tgid)==3);
+        assert(gowner->state==TS_DEAD && gw1->state==TS_DEAD && gw2->state==TS_DEAD);
+        // P0B.3: 释放观测 — 最后一个使用者释页表时回调恰好一次
+        sched_reset_release_count();
+        g_obs_calls=0; g_obs_pml4=0;
+        sched_set_release_observer(release_obs);
+        g_current=&g_threads[0]; paging_switch(g_kernel_cr3);
+        sched_reap(); sched_reap();
+        assert(g_obs_calls==1 && g_obs_pml4==gshared);
+        assert(sched_release_count()==1);
+        sched_set_release_observer(0);
+        assert(kheap_used()==baseline);
+        check_heap();
+    }
+    puts("shared address-space lifecycle PASS");
+}
+
 int main(int argc, char** argv) {
     host_safe_checks();
+    shared_space_checks();
     if (argc > 1 && strcmp(argv[1],"--frames")==0) {
         frame_checks();
         puts("heap/page/process lifecycle PASS");
@@ -225,6 +353,7 @@ class TestMemoryLifecycle(unittest.TestCase):
         code, output = self.run_program()
         self.assertEqual(code, 0, output)
         self.assertIn("heap/scheduler lifecycle PASS", output)
+        self.assertIn("shared address-space lifecycle PASS", output)
 
     @unittest.skipUnless(shutil.which("gcc"), "native GCC is required")
     @unittest.skipUnless(os.environ.get("FSOS_HOST_PHYSICAL_FRAMES") == "1",

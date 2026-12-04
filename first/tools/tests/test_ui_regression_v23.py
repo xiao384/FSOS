@@ -9,12 +9,12 @@ class TestUIRegressionV23(unittest.TestCase):
 
     def test_mouse_has_native_xy_scaling_and_fullscreen_clamp(self):
         mouse = self.read('kernel/drivers/mouse.c')
-        wm = self.read('user/wm.c')
+        window = self.read('user/window.c')
         self.assertIn('int sens = gfx_is_lfb() ? 256 : SENS_FP;', mouse)
         self.assertIn('int ysens = gfx_is_lfb() ? 256 : SENS_FP;', mouse)
         self.assertIn('/ 0xFFFF', mouse)
-        self.assertIn('maxy=SCREEN_H-1', wm)
-        self.assertIn('static const uint8_t outer[16]', wm)
+        self.assertIn('maxy=SCREEN_H-1', window)
+        self.assertIn('static const uint8_t outer[16]', window)
 
     def test_language_runtime_is_windowed_and_c_template_is_valid(self):
         mp = self.read('micropython/ports/fsos/mp_entry.c')

@@ -7,7 +7,8 @@ import struct
 import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from kernel_build import SectionLog, step_assemble_image, _patch_mod
+from kernel_build import SectionLog, step_assemble_image, BuildError
+from patch_mod import patch_module
 
 
 class Layout(dict):
@@ -28,12 +29,12 @@ class TestImageModulePayload(unittest.TestCase):
             header = struct.pack("<Q6I", 0x4f534d31, 2, 32, 0, 0, 0, 0)
             payload = b"actual-code-payload"
             path.write_bytes(header + payload)
-            _patch_mod(None, path)
+            patch_module(path)
             magic, abi, entry, size, crc, flags, reserved = struct.unpack("<Q6I", path.read_bytes()[:32])
             self.assertEqual((magic, abi, entry, size), (0x4f534d31, 2, 32, 32 + len(payload)))
             self.assertEqual(crc, zlib.crc32(payload) & 0xffffffff)
 
-    def test_both_module_payloads_are_present_at_their_lbas(self):
+    def test_stale_module_files_are_not_packaged(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             files = {"kernel.bin": b"kernel", "boot.bin": b"boot", "loader.bin": b"loader",
@@ -52,8 +53,12 @@ class TestImageModulePayload(unittest.TestCase):
             context = types.SimpleNamespace(output_dir=directory, loader_sectors=8)
             image, _, _ = step_assemble_image(
                 context, SectionLog(None), layout, root / "kernel.bin",
-                root / "boot.bin", root / "loader.bin",
-                {"CINT": root / "CINT.MOD", "JVM": root / "JVM.MOD"})
+                root / "boot.bin", root / "loader.bin")
             payload = pathlib.Path(image).read_bytes()
             for key, lba in (("CINT.MOD", 40), ("JVM.MOD", 50)):
-                self.assertEqual(payload[lba * 512:lba * 512 + len(files[key])], files[key])
+                self.assertEqual(payload[lba * 512:lba * 512 + len(files[key])], bytes(len(files[key])))
+                self.assertEqual((root / key).read_bytes(), files[key])
+            with self.assertRaisesRegex(BuildError, "embedded_runtimes_removed"):
+                step_assemble_image(context, SectionLog(None), layout,
+                                    root / "kernel.bin", root / "boot.bin", root / "loader.bin",
+                                    {"CINT": root / "CINT.MOD"})

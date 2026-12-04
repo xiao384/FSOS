@@ -20,6 +20,8 @@ from host_platform import detect, new  # noqa: E402
 from artifact_check import ArtifactError  # noqa: E402
 
 BLK = 2048
+# iso_boot.asm lives at 0x7C00 and clears page tables starting at 0x9000.
+ISO_BOOT_MAX_BYTES = 0x9000 - 0x7C00
 CD001 = b"CD001"
 EXIT_ARGS = 5
 EXIT_TOOLS = 4
@@ -78,6 +80,10 @@ def _assemble_iso_boot(inject, repo, build_dir, kernel_entry, kernel_lba, kernel
                            (cp.stderr or b"").decode(errors="replace"))
     with open(iso_boot_bin, "rb") as fh:
         data = fh.read()
+    if len(data) > ISO_BOOT_MAX_BYTES:
+        raise RuntimeError("ISO boot loader overlaps page tables at 0x9000 "
+                           "(%d bytes, maximum %d)" %
+                           (len(data), ISO_BOOT_MAX_BYTES))
     padded_len = _pad_to(len(data), BLK)
     if padded_len > len(data):
         data = data + b"\x00" * (padded_len - len(data))
@@ -109,8 +115,10 @@ def build_noemul(repo, output_dir, build_dir, inject, out_path):
         if not os.path.isfile(p):
             raise ArtifactError(p, "missing %s (run fsos.py build first)" % desc)
 
-    with open(img_path, "rb") as fh:
-        img_bytes = fh.read()
+    # image.img 是 4GB 稀疏镜像: 这里只需要它的"大小"来做布局/目录项,
+    # 绝不整体读入内存 (曾因此 MemoryError 让 ISO 构建失败)。真正要写入
+    # 镜像内容时 (include_img, 见下) 才按需读取。
+    img_size = os.path.getsize(img_path)
     with open(ker_path, "rb") as fh:
         ker_bytes = fh.read()
     with open(boot_path, "rb") as fh:
@@ -125,6 +133,8 @@ def build_noemul(repo, output_dir, build_dir, inject, out_path):
     kernel_sectors = _ceil_div(len(ker_bytes), BLK)
     iso_boot = _assemble_iso_boot(inject, repo, build_dir, entry, kernel_lba, kernel_sectors)
     boot_load_sectors = _ceil_div(len(iso_boot), BLK)
+    if kernel_lba != 24 + boot_load_sectors:
+        raise RuntimeError("ISO boot loader size changed between assembly passes")
 
     pvd_sec, boot_rec_sec, term_sec = 16, 17, 18
     cat_sec = 19
@@ -134,8 +144,8 @@ def build_noemul(repo, output_dir, build_dir, inject, out_path):
     boot_start_sec = kernel_start_sec + kernel_sectors
     boot_sectors = _ceil_div(len(boot_bytes), BLK)
     img_start_sec = boot_start_sec + boot_sectors
-    img_sectors = _ceil_div(len(img_bytes), BLK)
-    include_img = len(img_bytes) <= 0xFFFFFFFF
+    img_sectors = _ceil_div(img_size, BLK)
+    include_img = img_size <= 0xFFFFFFFF
     total_sectors = img_start_sec + (img_sectors if include_img else 0)
 
     iso = bytearray(total_sectors * BLK)
@@ -219,7 +229,7 @@ def build_noemul(repo, output_dir, build_dir, inject, out_path):
         (boot_start_sec, len(boot_bytes), 0x00, b"BOOT.BIN;1"),
     ]
     if include_img:
-        dir_entries.append((img_start_sec, len(img_bytes), 0x00, b"IMAGE.IMG;1"))
+        dir_entries.append((img_start_sec, img_size, 0x00, b"IMAGE.IMG;1"))
     for extent, dlen, flags, name in dir_entries:
         rec = _dir_record(extent, dlen, flags, name)
         rd[off:off + len(rec)] = rec
@@ -231,7 +241,10 @@ def build_noemul(repo, output_dir, build_dir, inject, out_path):
     put(kernel_start_sec, ker_bytes)
     put(boot_start_sec, boot_bytes)
     if include_img:
-        put(img_start_sec, img_bytes)
+        # 仅在真的要嵌入镜像时才读盘; 4GB 镜像会走 include_img=False 分支 (不读)。
+        # 注意: 此时 ISO 会整体驻留内存, 镜像接近 4GB 时仍会吃紧 —— 与本次修复无关。
+        with open(img_path, "rb") as fh:
+            put(img_start_sec, fh.read())
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "wb") as fh:

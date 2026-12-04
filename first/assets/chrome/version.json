@@ -1,0 +1,18 @@
+{
+    "name": "Google Chrome",
+    "version": "120.0.0.0",
+    "arch": "x86_64",
+    "target": "linux",
+    "min_caps": {
+        "interp": 1,
+        "threads": 1,
+        "futex": 1,
+        "sockets": 1,
+        "gfx": 1,
+        "mem_ok": 1
+    },
+    "mem_budget_mb": 256,
+    "user_config_path": "/home/user/.config/chrome",
+    "user_data_path": "/home/user/.local/share/chrome",
+    "note": "P0 placeholder; Chrome binary and deps to be populated in P1-P5"
+}

@@ -18,3 +18,4 @@ temp/
 __pycache__/
 *.pyc
 .cache/
+*

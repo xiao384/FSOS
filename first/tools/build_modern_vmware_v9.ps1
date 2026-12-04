@@ -15,7 +15,7 @@ if (-not (Get-Command qemu-img -ErrorAction SilentlyContinue)) { throw 'qemu-img
 Write-Host '[FSOS v9] Full clean build...' -ForegroundColor Yellow
 python tools/fsos.py clean --arch x64
 if ($LASTEXITCODE -ne 0) { throw 'Clean failed.' }
-python tools/fsos.py build --arch x64 --with-python --clean
+python tools/fsos.py build --arch x64 --clean
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
 Write-Host '[FSOS v9] Packaging UEFI + VMware...' -ForegroundColor Yellow

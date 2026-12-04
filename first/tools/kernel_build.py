@@ -2,7 +2,7 @@
 """kernel_build.py - FSOS 内核构建步骤组件与编排器 (cross_platform 组2/3)
 
 将 build-mingw.ps1 的构建流程移植为跨平台步骤: 汇编 → C/C++ 编译 → 链接 →
-nm 解析入口 → objcopy 转平坦内核 → 解释器模块 → 引导扇区 → 稀疏镜像拼装。
+nm 解析入口 → objcopy 转平坦内核 → 引导扇区 → 稀疏镜像拼装。
 全部格式类参数经 PlatformInjector 读取 (唯一平台分支点在 host_platform.py)。
 
 承载对象:
@@ -22,6 +22,7 @@ import json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from host_platform import detect, new  # noqa: E402
 from layout_parse import load_layout  # noqa: E402
+import layout_guard  # noqa: E402  M0-T3: 既有 LBA 零改动守卫
 from build_config import BuildConfig  # noqa: E402
 
 EXIT_ARGS = 5
@@ -111,12 +112,16 @@ class IncrementalCache:
 
 
 class BuildContext:
-    def __init__(self, arch="x64", with_python=True, clean=False, run=False, sandbox=True):
+    def __init__(self, arch="x64", with_python=False, clean=False, run=False, sandbox=True):
+        if with_python:
+            raise ValueError("Embedded language runtimes have been removed; with_python is unsupported")
         self.arch = arch
         self.with_python = with_python
         self.clean = clean
         self.run = run
         self.sandbox = sandbox
+        # 可选 LAPIC 定时源: FSOS_TIMER_LAPIC=1 启用 (默认 PIT, 避免双源 tick)。
+        self.lapic_timer = os.environ.get("FSOS_TIMER_LAPIC") == "1"
         self.facts = detect()
         self.inject = new(self.facts)
         self.layout = load_layout()
@@ -136,13 +141,15 @@ class BuildContext:
         # 沙盒开关必须在此显式注入: 否则 user/sandbox.h 的 #ifndef 兜底会让宏恒为 1,
         # 规格中的构建期验收条件 (OFF 时产物与现状一致) 无法成立。
         return (self.mflag + " " + arch + " " + cfg.flags_common + " " +
-                cfg.sandbox_define(self.sandbox)).split()
+                cfg.sandbox_define(self.sandbox) + " " +
+                cfg.timer_define(getattr(self, "lapic_timer", False))).split()
 
     def include_flags(self):
         dirs = [self.repo,
                 os.path.join(self.repo, "mp_port"),
                 os.path.join(self.repo, "kernel", "core"),
                 os.path.join(self.repo, "kernel", "drivers"),
+                os.path.join(self.repo, "kernel", "fs"),
                 os.path.join(self.repo, "user")]
         out = []
         for d in dirs:
@@ -225,16 +232,10 @@ def step_cpp(ctx, log, cache, src, obj):
 # ---------------------------------------------------------------------------
 def step_link_kernel(ctx, log, objs):
     inj = ctx.inject
-    # -Wl,--allow-multiple-definition 的存留理由 (不要轻易移除):
-    #   MicroPython 的 shared/libc/string0.c 会提供 memcpy/memset/strlen/strcmp 等,
-    #   而内核自有实现位于 kernel/core/string.c 与 kstring.c。该 .o 必然会因
-    #   MicroPython 内部的其他引用被拉入 (非仅因 libc 符号), 两套定义因此并存。
-    # 已消除的部分: 内核自有文件之间曾互相重复定义 strlen/strcmp/memcmp 且语义不一致,
-    # 现已各自唯一归属 (string.c / kstring.c 顶部均有说明)。若将来把 MicroPython libc
-    # 符号也做成可条件排除, 即可整体去掉该标志, 让重复定义重新成为硬错误。
+    # Runtime libc duplicates were removed with the embedded interpreters.
     argv = ([ctx.facts.tools.get("cxx") or "g++", ctx.mflag] + inj.link_image_base + inj.link_freestanding +
             ["-Wl,-m" + inj.ld_emu, "-T", os.path.join(ctx.repo, "linker.ld"),
-             "-nostdlib", "-Wl,--gc-sections", "-Wl,--allow-multiple-definition",
+             "-nostdlib", "-Wl,--gc-sections",
              "-o", os.path.join(ctx.output_dir, "kernel.exe")] + objs + ["-lgcc"])
     log.begin("LD", "Linking kernel.exe")
     _run(inj, argv, "link_kernel", "g++")
@@ -296,135 +297,6 @@ def step_extract_kernel(ctx, log, kernel_exe, tmpdir):
 
 
 # ---------------------------------------------------------------------------
-# 步骤 2b: MicroPython 子构建 (桩路径或 --with-python 完整构建)
-# ---------------------------------------------------------------------------
-def _mp_make_env(ctx):
-    """Use the running Python interpreter; Windows also needs Git's POSIX tools."""
-    import shutil as _sh
-    env = os.environ.copy()
-    extra = ['PYTHON="' + sys.executable.replace("\\", "/") + '"']
-    if ctx.inject.is_windows():
-        if _sh.which("touch") is None:
-            for cand in ("D:/Git/usr/bin", "C:/Program Files/Git/usr/bin",
-                        "C:/Git/usr/bin", "D:/Program Files/Git/usr/bin"):
-                if os.path.isfile(os.path.join(cand, "touch.exe")):
-                    env["PATH"] = cand + os.pathsep + env.get("PATH", "")
-                    break
-    return env, extra
-
-
-def step_micropython(ctx, log, cache, tmp):
-    """Build MicroPython by default; only explicit no-Python builds use the stub."""
-    if not ctx.with_python:
-        stub_c = os.path.join(ctx.repo, "mp_port", "mp_stub.c")
-        obj = os.path.join(tmp, "mp_stub.o")
-        step_c(ctx, log, cache, stub_c, obj)
-        return [obj]
-
-    port_dir = os.path.join(ctx.repo, "micropython", "ports", "fsos")
-    if not os.path.isdir(port_dir):
-        print("[MP] micropython/ports/fsos not found")
-        print("[MP] 拉取指引: cd first/micropython && git submodule update --init ports/fsos")
-        raise BuildError("mp_port_missing", "micropython", 1)
-
-    bundle = os.path.join(ctx.repo, "tools", "bundle_pt.py")
-    if os.path.isfile(bundle):
-        log.begin("MP", "bundle_pt.py --frozen")
-        _run(ctx.inject, [sys.executable, bundle, "--frozen"], "bundle_pt", "python")
-        log.ok()
-
-    log.begin("MP", "Building MicroPython (make)")
-    make = ctx.facts.tools.get("make") or "make"
-    if ctx.inject.is_windows():
-        for cand in ("mingw32-make", "make"):
-            p = ctx.facts.resolve_tool([cand])
-            if p:
-                make = p
-                break
-    mp_env, mp_extra = _mp_make_env(ctx)
-    mp_build = getattr(ctx, "mp_build_dir", os.path.join(port_dir, "build"))
-    mp_extra += ["BUILD=" + mp_build.replace("\\", "/"),
-                 "CC=" + (ctx.facts.tools.get("cc") or "gcc").replace("\\", "/"),
-                 "AR=" + (ctx.facts.tools.get("ar") or "ar").replace("\\", "/"),
-                 "NASM_FMT=" + ctx.inject.asm_fmt,
-                 "NASM_DEF=" + " ".join(ctx.inject.asm_defs)]
-    os.makedirs(mp_build, exist_ok=True)
-    signature_path = os.path.join(mp_build, "fsos-toolchain.json")
-    signature = json.dumps(mp_extra, sort_keys=True)
-    try:
-        with open(signature_path, encoding="utf-8") as stream:
-            rebuild = stream.read() != signature
-    except OSError:
-        rebuild = True
-    _run(ctx.inject, [make, "-C", port_dir] + (["-B"] if rebuild else []) + mp_extra,
-         "mp_build", "make", env=mp_env)
-    with open(signature_path, "w", encoding="utf-8") as stream:
-        stream.write(signature)
-    log.ok()
-
-    objs = []
-    if os.path.isdir(mp_build):
-        for fn in sorted(os.listdir(mp_build)):
-            if fn.endswith(".a"):
-                objs.append(os.path.join(mp_build, fn))
-    if not objs:
-        lib = os.path.join(mp_build, "libfsos.a")
-        if os.path.isfile(lib):
-            objs.append(lib)
-    if not objs:
-        raise BuildError("mp_no_output", "make", 1)
-    log.ok("MicroPython objects: %d" % len(objs))
-    return objs
-
-
-# ---------------------------------------------------------------------------
-# 步骤 6: 解释器模块 (build-mingw.ps1:238-264 语义)
-# ---------------------------------------------------------------------------
-def step_modules(ctx, log, tmpdir):
-    inj = ctx.inject
-    mod_src = os.path.join(ctx.repo, "modules")
-    outputs = {}
-    for m in ("cint", "jvm"):
-        objs = []
-        for s in ("mod_rt.c", m + "_mod.c"):
-            obj = os.path.join(tmpdir, "mod_%s_%s.o" % (m, os.path.splitext(s)[0]))
-            argv = ([ctx.facts.tools.get("cc") or "gcc", "-ffreestanding", "-nostdlib", "-fno-pie",
-                     "-fno-stack-protector", "-mno-red-zone",
-                     "-fno-asynchronous-unwind-tables", "-Os",
-                     "-I", os.path.join(ctx.repo, "user"),
-                     "-I", mod_src, "-c", "-o", obj,
-                     os.path.join(mod_src, s)])
-            log.begin("MOD", "%s (%s)" % (m, s))
-            _run(inj, argv, "mod_%s_%s" % (m, s), "gcc")
-            log.ok()
-            objs.append(obj)
-        elf = os.path.join(tmpdir, m + ".elf")
-        ld = os.path.join(mod_src, "mod_%s.ld" % m)
-        argv = ([ctx.facts.tools.get("cxx") or "g++", "-nostdlib", "-nodefaultlibs"] + inj.link_image_base + inj.link_freestanding +
-                ["-Wl,-m" + inj.ld_emu, "-T", ld, "-Wl,--gc-sections",
-                 "-Wl,--build-id=none", "-o", elf] + objs + ["-lgcc"])
-        log.begin("MOD", "Linking %s module" % m)
-        _run(inj, argv, "link_mod_" + m, "g++")
-        mod_path = os.path.join(ctx.output_dir, m.upper() + ".MOD")
-        _run(inj, [ctx.facts.tools.get("objcopy") or "objcopy", "-O", "binary", elf, mod_path],
-             "objcopy_mod_" + m, "objcopy")
-        size = os.path.getsize(mod_path)
-        if size > BuildConfig.MOD_MAX_BYTES:
-            raise BuildError("guard_mod_%s" % m, "objcopy", size)
-        _patch_mod(ctx, mod_path)
-        outputs[m.upper()] = mod_path
-        log.ok("%s.MOD (%d bytes, KB-scale ok)" % (m.upper(), size))
-    return outputs
-
-
-def _patch_mod(ctx, mod_path):
-    """回填 size/crc32 到模块头 (与 tools/patch_mod.py 同语义, 直接内联避免子进程)。"""
-    from patch_mod import patch_module
-    patch_module(mod_path)
-
-
-
-# ---------------------------------------------------------------------------
 # 步骤 7: boot.bin / loader.bin (build-mingw.ps1:305-320)
 # ---------------------------------------------------------------------------
 def step_boot_sectors(ctx, log, kernel_lba, entry, sectors, out_dir):
@@ -461,7 +333,9 @@ def step_boot_sectors(ctx, log, kernel_lba, entry, sectors, out_dir):
 # ---------------------------------------------------------------------------
 # 步骤 8: 稀疏拼装 image.img (build-mingw.ps1:322-362)
 # ---------------------------------------------------------------------------
-def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modules):
+def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modules=None):
+    if modules:
+        raise BuildError("embedded_runtimes_removed", "image", EXIT_ARGS)
     ker = os.path.join(ctx.output_dir, "kernel.bin")
     ksize = os.path.getsize(ker)
     sectors = (ksize + 511) // 512 + 1
@@ -497,19 +371,6 @@ def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modu
         fh.seek(kernel_lba * 512)
         pad = sectors * 512 - len(kb)
         fh.write(kb + (b"\0" * pad if pad > 0 else b""))
-        for key, path in (("CINT", "CINT.MOD"), ("JVM", "JVM.MOD")):
-            if key not in modules:
-                raise BuildError("missing_module_" + key, "image", 1)
-            lba = layout["LBA_MOD_" + key]
-            with open(modules[key], "rb") as mf:
-                m = mf.read()
-            m = m.ljust((len(m) + 511) // 512 * 512, b"\0")
-            off = lba * 512
-            if off + len(m) > floppy_size:
-                raise BuildError("module_overflow_" + key, "image", lba)
-            fh.seek(off)
-            fh.write(m)
-            log.ok("LBA %d: %s (%d bytes)" % (lba, path, len(m)))
         # ---- 大二进制 (静态 busybox): 写入原始区, 供 Linuxulator 按扇区流式加载 ----
         big = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "vendor", "busybox.x86_64")
@@ -530,18 +391,74 @@ def step_assemble_image(ctx, log, layout, kernel_bin, boot_bin, loader_bin, modu
                    % (bin_lba, len(bdata), len(padded) // 512))
         else:
             log.ok("busybox.x86_64 not vendored (skip; run tools/fetch_busybox.py)")
-    log.ok("image.img %d bytes (boot + loader + %d kernel sectors + modules)"
+        # ---- 用户态运行时资产注入 (FSCH 清单 + blob 区, 缺失只告警) ----
+        # Chrome 与 OpenSSH 共用同一 FSCH 区 (LBA 30000); 必须合并成一次注入,
+        # 否则后写的清单会覆盖前一份。
+        repo_dir = getattr(ctx, "repo", None)
+        if repo_dir:
+            try:
+                import chrome_assets
+                merged_files = []
+                declared = 0
+                for kind, manifest_name in (("Chrome", "chrome"), ("OpenSSH", "openssh")):
+                    asset_dir = os.path.join(repo_dir, "assets", manifest_name)
+                    manifest = chrome_assets.load_manifest(
+                        os.path.join(asset_dir, "manifest.json"))
+                    if not manifest:
+                        continue
+                    declared += len(manifest.get("files") or [])
+                    for entry in manifest.get("files") or []:
+                        # 注入器按 path.lstrip("/") 在原 assets_dir 找文件,
+                        # 合并后需改为各资产自己的目录 —— 用临时清单各自注入会覆盖,
+                        # 故先把文件复制/映射到统一目录后一次注入。
+                        merged_files.append((asset_dir, entry))
+                if merged_files:
+                    # 用临时目录汇总所有资产文件 (保持来宾路径), 再注入一次。
+                    import tempfile, shutil
+                    with tempfile.TemporaryDirectory(prefix="fsos-assets-") as td:
+                        for asset_dir, entry in merged_files:
+                            rel = entry.get("path", "").lstrip("/")
+                            fp = os.path.join(asset_dir, *rel.split("/"))
+                            if not os.path.isfile(fp):
+                                continue
+                            dst = os.path.join(td, *rel.split("/"))
+                            os.makedirs(os.path.dirname(dst), exist_ok=True)
+                            shutil.copyfile(fp, dst)
+                        unified = {"files": [
+                            e for _, e in merged_files
+                            if os.path.isfile(os.path.join(
+                                td, *e.get("path", "").lstrip("/").split("/")))
+                        ]}
+                        n_inj, n_skip = chrome_assets.inject(
+                            img, unified, td, disk_sectors)
+                    if n_inj > 0:
+                        log.ok("LBA %d: runtime assets (%d file(s), %d skipped)"
+                               % (chrome_assets.LBA_CHROME_MANIFEST, n_inj, n_skip))
+                    else:
+                        log.ok("Runtime assets not provided (skip; %d declared)" % declared)
+            except chrome_assets.ChromeAssetError as ce:
+                raise BuildError("chrome_assets", "image", str(ce))
+    log.ok("image.img %d bytes (boot + loader + %d kernel sectors)"
            % (floppy_size, sectors))
     return img, sectors, end
+
+
+def retired_kernel_sources(repo):
+    """The same exclusion list is consumed by CMake; stale objects never get linked."""
+    path = os.path.join(repo, "tools", "retired_kernel_sources.txt")
+    with open(path, encoding="utf-8") as stream:
+        return {line.strip() for line in stream if line.strip() and not line.startswith("#")}
 
 
 # ---------------------------------------------------------------------------
 # build 子命令主入口
 # ---------------------------------------------------------------------------
 def build_kernel(ctx):
+    try:
+        layout_guard.assert_build_layout()
+    except RuntimeError as exc:
+        raise BuildError("layout_guard", str(exc), EXIT_BUILD)
     required = ["cc", "cxx", "nasm", "nm", "objcopy"]
-    if ctx.with_python:
-        required += ["make", "ar"]
     for tool in required:
         if not ctx.facts.tools.get(tool):
             raise BuildError("missing_target_tool", tool, EXIT_TOOLS)
@@ -560,10 +477,13 @@ def build_kernel(ctx):
                              os.path.join(core, n + ".asm"),
                              os.path.join(tmp, n + ".obj")))
 
-    # 2. 白名单目录 C/C++ 编译
-    for d in ("kernel/core", "kernel/drivers", "user", "platform"):
+    # 2. Compile the delivery source list; retired environments stay source-only.
+    retired = retired_kernel_sources(ctx.repo)
+    for d in ("kernel/fs", "kernel/core", "kernel/drivers", "user", "platform"):
         dpath = os.path.join(ctx.repo, d)
         for fn in sorted(os.listdir(dpath)):
+            if d + "/" + fn in retired:
+                continue
             s = os.path.join(dpath, fn)
             if not os.path.isfile(s):
                 continue
@@ -574,22 +494,16 @@ def build_kernel(ctx):
                 objs.append(step_c(ctx, log, cache, s,
                                    os.path.join(tmp, os.path.splitext(fn)[0] + ".o")))
 
-    # 2b. MicroPython: 桩路径或完整 --with-python 构建
-    mp_objs = step_micropython(ctx, log, cache, tmp)
-    objs.extend(mp_objs)
-
     # 3-5. 链接 + 解析入口 + 转平坦内核
     kernel_exe = step_link_kernel(ctx, log, objs)
     entry = step_resolve_start(ctx, log, kernel_exe)
     kernel_bin, ksize = step_extract_kernel(ctx, log, kernel_exe, tmp)
 
-    # 6-8. 模块 + 引导扇区 + 镜像
-    modules = step_modules(ctx, log, tmp)
+    # 6-8. Boot sectors and image (no embedded language modules).
     sectors = (ksize + 511) // 512 + 1
     boot, loader = step_boot_sectors(ctx, log, 1 + ctx.loader_sectors, entry, sectors,
                                      ctx.output_dir)
-    img, sectors, end = step_assemble_image(ctx, log, ctx.layout, kernel_bin, boot, loader,
-                                            modules)
+    img, sectors, end = step_assemble_image(ctx, log, ctx.layout, kernel_bin, boot, loader)
 
     print("  -> kernel ends at LBA %d; data regions %d+, image %d sectors (ok)"
           % (end, ctx.layout.LBA_USER_SB, ctx.layout.DISK_SECTORS))

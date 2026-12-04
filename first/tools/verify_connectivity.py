@@ -11,6 +11,7 @@ import time
 
 from verify_gui import DesktopVM
 from windows_bluetooth import BluetoothBridge, Device, Radio
+from runtime_probe import GuestProbe, fixture
 
 
 def wait_for(predicate, message, timeout=25):
@@ -34,8 +35,8 @@ class TestRadio:
         self.scans += 1
         return [Device(0xAABBCCDDEEFF, 'TEST ONLY keyboard', 0x540)]
 
-    def pair(self, address):
-        assert address == 0xAABBCCDDEEFF
+    def pair(self, device):
+        assert device.address == 0xAABBCCDDEEFF
         self.pairs += 1
         return 0
 
@@ -63,18 +64,30 @@ def verify(image, output):
     bridge = BluetoothBridge(backend=radio).start()
     vm = None
     try:
-        vm = DesktopVM(image, output, extra_args=[
-            '-nic', 'user,model=e1000', '-serial', f'tcp:127.0.0.1:{bridge.port}'])
+        disk = fixture(image, output / 'test-only.img')
+        vm = DesktopVM(disk, output, extra_args=[
+            '-netdev', 'user,id=u0', '-device', 'e1000,id=nic0,netdev=u0',
+            '-serial', f'tcp:127.0.0.1:{bridge.port}'])
         serial = output / 'serial.log'
         wait_for(lambda: serial.exists() and b'FSOS_BOOT_OK' in serial.read_bytes(), 'Guest failed to boot')
         wait_for(lambda: b'net: DHCP bound ip=' in serial.read_bytes(), 'DHCP did not bind')
         wait_for(lambda: b'net: ping gw ' in serial.read_bytes(), 'Gateway ICMP self-test did not finish')
         time.sleep(3)
+        vm.capture('desktop')
+        probe = GuestProbe(vm)
         assert radio.scans == radio.pairs == 0, 'Startup must not discover or pair'
 
         def key(k):
             vm.key(k)
+            time.sleep(.7)
+
+        def click(x, y):
+            vm.move(x, y)
             time.sleep(.4)
+            vm.button(True)
+            time.sleep(.4)
+            vm.button(False)
+            time.sleep(.7)
 
         def command(text):
             names = {':': 'shift-semicolon', '/': 'slash', '-': 'minus'}
@@ -85,17 +98,23 @@ def verify(image, output):
                     vm.type_text(char)
             key('ret')
 
-        key('meta_l-i')
-        for _ in range(3):
-            key('tab')
+        # Open Settings from its pinned Dock icon, then select exact categories.
+        click(476, 446)
+        wait_for(lambda: probe.app(3).open, 'Settings did not open')
+        time.sleep(1)
+        a = probe.app(3)
+        x, y = a.x + 10, a.y + 32 + 8
+        vm.capture('settings-open')
+        click(x + 25, y + 8 + 3 * 28 + 5)
+        wait_for(lambda: probe.integer('g_category') == 3, 'Network category did not open')
         vm.capture('network-address')
         key('ret')
         vm.capture('network-disabled')
         key('ret')
         time.sleep(3)
         vm.capture('network-reenabled')
-        for _ in range(5):
-            key('tab')
+        click(x + 25, y + 8 + 8 * 28 + 5)
+        wait_for(lambda: probe.integer('g_category') == 8, 'Bluetooth category did not open')
         vm.capture('bluetooth-ready-test-radio')
         key('right')
         key('ret')
@@ -108,16 +127,49 @@ def verify(image, output):
         time.sleep(1)
         vm.capture('bluetooth-paired-test-device')
         key('alt-f4')
-        vm.launch('terminal')
-        time.sleep(2)
+        # The dedicated Dock terminal shortcut starts the native ring3 app.
+        click(366, 446)
+        wait_for(lambda: any(probe.app(i).open for i in range(13, 17)), 'Terminal did not open')
+        time.sleep(1)
+        command('ifconfig')
+        wait_for(lambda: b'DHCP: bound' in probe.read('g_net_service_output', 4096),
+                 'Terminal did not receive network status')
+        time.sleep(1)
+        vm.capture('terminal-network-status')
+        command('ping 10.0.2.2')
+        wait_for(lambda: b'Reply from 10.0.2.2:' in probe.read('g_net_service_output', 4096),
+                 'Terminal gateway ping failed')
+        time.sleep(1)
+        vm.capture('terminal-gateway-ping')
         command(f'wget http://10.0.2.2:{server.server_port}/probe.txt')
         wait_for(lambda: '/probe.txt' in requests, 'Guest never requested real HTTP data')
+        wait_for(lambda: probe.read('g_net_service_output', len(body)) == body and
+                 not probe.integer('g_net_service_busy'), 'HTTP body did not reach the guest')
         time.sleep(3)
         vm.capture('http-download')
-        command('cat probe.txt')
         vm.capture('http-body')
+        vm.command('set_link', name='nic0', up=False)
+        time.sleep(1)
+        command('ifconfig')
+        wait_for(lambda: b'Link: down' in probe.read('g_net_service_output', 4096),
+                 'Disconnected cable status did not reach the terminal')
+        vm.capture('cable-disconnected')
+        command(f'wget http://10.0.2.2:{server.server_port}/offline.txt')
+        assert '/offline.txt' not in requests, 'Disconnected adapter sent HTTP request'
+        vm.command('set_link', name='nic0', up=True)
+        time.sleep(3)
+        command(f'wget http://10.0.2.2:{server.server_port}/reconnected.txt')
+        wait_for(lambda: '/reconnected.txt' in requests, 'Cable reconnection did not restore DHCP/HTTP')
+        wait_for(lambda: probe.read('g_net_service_output', len(body)) == body and
+                 not probe.integer('g_net_service_busy'), 'Reconnected HTTP body did not reach the guest')
+        time.sleep(2)
+        vm.capture('cable-reconnected-http')
         assert b'EXCEPTION' not in serial.read_bytes(), 'Kernel exception'
-        print('PASS: QEMU e1000 DHCP, gateway ICMP, local HTTP request, settings off/on; simulated H4 inquiry/pairing', flush=True)
+        print('PASS: QEMU e1000 DHCP, terminal gateway ICMP and HTTP body, cable disconnect/reconnect, settings off/on; simulated H4 inquiry/pairing', flush=True)
+    except Exception:
+        if vm:
+            vm.capture('failure')
+        raise
     finally:
         if vm:
             vm.close()

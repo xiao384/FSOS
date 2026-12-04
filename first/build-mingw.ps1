@@ -6,15 +6,15 @@
 #
 # 产出: kernel.exe (PE 参考) + kernel.bin (干净扁平内核)
 #       + boot.bin (引导扇区) + image.img (可启动软/硬盘镜像)
-#       + CINT.MOD / JVM.MOD (解释器模块) + FSOS.iso (El Torito)
+#       + FSOS.iso (El Torito); 旧内置解释器和 IDE 不再进入交付镜像
 #
 # 参数映射 (与 fsos.py build 一一对应):
 #   -Arch x64 (默认) : 64 位长模式内核   -> --arch x64
 #   -Arch x86        : 32 位保护模式内核  -> --arch x86
 #   -Clean           : 清理后全量构建     -> --clean
 #   -Run             : 构建后启动 QEMU    -> --run
-#   -NoPython        : 轻量桩构建 (不链接 MicroPython) -> --no-python
-#                       默认(无开关)交付构建已接入 MicroPython 运行时
+#   -WithPython      : 已移除, 明确报错
+#   -NoPython        : 已弃用; 所有构建均不含旧运行时
 #
 # 注意: PowerShell 5.1 的 -Clean 会触发 Remove-Item bug,
 #       建议手动清理目录后用不带 -Clean 的构建。
@@ -64,8 +64,7 @@ if (-not $py) {
 $cmdArgs = @("--platform", "win32", "build", "--arch", $Arch)
 if ($Clean)     { $cmdArgs += "--clean" }
 if ($Run)       { $cmdArgs += "--run" }
-# 默认交付构建已接入运行时; -NoPython 才退回轻量桩构建 (与 fsos.py 语义一致)。
-# 保留 -WithPython 开关仅为向后兼容, 其行为与默认一致。
+if ($WithPython) { $cmdArgs += "--with-python" }
 if ($NoPython)   { $cmdArgs += "--no-python" }
 
 Write-Host ("[build-mingw] Forwarding to fsos.py {0} ..." -f ($cmdArgs -join ' ')) -ForegroundColor Cyan

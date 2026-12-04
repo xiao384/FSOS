@@ -1,0 +1,41 @@
+{
+    "chrome_version": "120.0.0.0",
+    "arch": "x86_64",
+    "interp": "/lib64/ld-linux-x86-64.so.2",
+    "min_caps": {
+        "interp": 1,
+        "threads": 1,
+        "futex": 1,
+        "sockets": 1,
+        "gfx": 1,
+        "mem_ok": 1
+    },
+    "files": [
+        {
+            "path": "/opt/chrome/chrome",
+            "size": 0,
+            "sha256": ""
+        },
+        {
+            "path": "/lib/x86_64-linux-gnu/libc.so.6",
+            "size": 0,
+            "sha256": ""
+        },
+        {
+            "path": "/lib/x86_64-linux-gnu/libpthread.so.0",
+            "size": 0,
+            "sha256": ""
+        },
+        {
+            "path": "/lib/x86_64-linux-gnu/libdl.so.2",
+            "size": 0,
+            "sha256": ""
+        },
+        {
+            "path": "/lib64/ld-linux-x86-64.so.2",
+            "size": 0,
+            "sha256": ""
+        }
+    ],
+    "note": "size=0 表示本体/依赖暂未提供: 构建只告警不阻断, 运行时降级到原生浏览器。"
+}

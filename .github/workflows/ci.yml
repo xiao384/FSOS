@@ -59,7 +59,10 @@ jobs:
 
       - name: Verify boot (sentinel)
         working-directory: first
-        run: python tools/fsos.py verify --timeout 30 --no-gdb
+        run: >-
+          python tools/fsos.py verify --timeout 30 --no-gdb
+          --assert-selftest 7 --assert-init-stages --settle 2
+          --serial-out build/verify/ci-serial.log
 
       - name: Pack ISO
         working-directory: first

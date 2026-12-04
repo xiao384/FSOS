@@ -38,6 +38,23 @@
       ],
       "disabled": false,
       "timeout": 60
+    },
+    "Smithery": {
+      "command": "npx.cmd",
+      "args": [
+        "-y",
+        "time-mcp"
+      ],
+      "disabled": false,
+      "timeout": 60
+    },
+    "bilibili-mcp-js": {
+      "command": "npx.cmd",
+      "args": [
+        "bilibili-mcp-js"
+      ],
+      "disabled": false,
+      "timeout": 60
     }
   }
 }

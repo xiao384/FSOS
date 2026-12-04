@@ -3,7 +3,8 @@
 # Usage:
 #   1) Run with the prebuilt hard-disk image:
 #        .\run-vmware.ps1
-#      (needs output\vmware\image.vmdk + FSOS.vmx, produced by build-mingw.ps1)
+#      (uses output\Auto\FSOS_UEFI.vmx + .vmdk from `fsos.py pack --vmdk`;
+#       falls back to legacy output\vmware\image.vmdk + FSOS.vmx)
 #
 #   2) Graphical install from ISO (like a Windows setup disc):
 #        .\run-vmware.ps1 -Iso ..\iso\FSOS.iso
@@ -56,15 +57,22 @@ if ($Iso) {
 }
 
 # ---- run with the prebuilt hard-disk image ----
-$vmDir  = Join-Path $PSScriptRoot "output\vmware"
-$vmx    = Join-Path $vmDir "FSOS.vmx"
-$vmdk   = Join-Path $vmDir "image.vmdk"
+# Current canonical artifacts live under output\Auto (UEFI VMDK/VMX produced by
+# `fsos.py pack --vmdk`). The legacy output\vmware\image.vmdk + FSOS.vmx pair is
+# kept as a fallback for old workspaces.
+$autoVmx  = Join-Path $PSScriptRoot "output\Auto\FSOS_UEFI.vmx"
+$autoVmdk = Join-Path $PSScriptRoot "output\Auto\FSOS_UEFI.vmdk"
+$legacyVmx  = Join-Path $PSScriptRoot "output\vmware\FSOS.vmx"
+$legacyVmdk = Join-Path $PSScriptRoot "output\vmware\image.vmdk"
 
-$hasVmx  = Test-Path $vmx
-$hasVmdk = Test-Path $vmdk
-if (-not $hasVmx -or -not $hasVmdk) {
+if ((Test-Path $autoVmx) -and (Test-Path $autoVmdk)) {
+    $vmx = $autoVmx
+} elseif ((Test-Path $legacyVmx) -and (Test-Path $legacyVmdk)) {
+    Write-Host "Using legacy output\vmware VM; consider 'fsos.py pack --vmdk' to regenerate output\Auto." -ForegroundColor Yellow
+    $vmx = $legacyVmx
+} else {
     Write-Host "Missing VM files. Options:" -ForegroundColor Red
-    Write-Host "  a) Run build-mingw.ps1 -WithPython to rebuild image.vmdk" -ForegroundColor Yellow
+    Write-Host "  a) python first/tools/fsos.py pack --vmdk   (produces output\Auto\FSOS_UEFI.vmx)" -ForegroundColor Yellow
     Write-Host "  b) Install from ISO: .\run-vmware.ps1 -Iso ..\iso\FSOS.iso" -ForegroundColor Yellow
     exit 1
 }

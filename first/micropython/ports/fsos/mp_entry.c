@@ -16,6 +16,7 @@
 #include "vga.h"
 #include "mp_entry.h"
 #include "filesys.h"
+#include "cpu.h"       // irq_save/irq_restore: 预编译临界区 (见 mp_fsos_prefetch)
 
 // T4.1: HAL 缓冲输出开关 (mphalport.c)
 extern void mp_hal_set_buffered(int on);
@@ -261,6 +262,13 @@ void mp_fsos_prefetch(void) {
     vga_clear(COL_BLACK);
     vga_draw_text_center(96, "Loading desktop...", COL_LGRAY, COL_BLACK);
 
+    // 一次性初始化 + 预编译放进**关中断**临界区。
+    // 原因: 本函数跑在桌面主线程栈上, 期间一旦被定时器抢占 (切到 net/ring3 线程再切回),
+    // 实机上出现过内核跳飞 —— 串口现场为 "GENERAL PROTECTION ... eip 落在解析器函数之间的
+    // 填充字节", 表现为"先没有界面, 然后 VMware 直接关闭虚拟 CPU"。
+    // 预编译的收益只是"首次打开终端更快"(失败本就可回退到现场编译, 见上), 与整机级
+    // 风险不成比例: 这里干脆消除抢占这一不确定性 (编译期为纯计算, 不依赖中断)。
+    uint64_t irq = irq_save();
     if (!g_mp_ready) {
         nlr_buf_t nlr;
         if (nlr_push(&nlr) == 0) {
@@ -271,11 +279,13 @@ void mp_fsos_prefetch(void) {
         } else {
             // 运行时初始化失败: 不致命, 桌面照常启动, 打开终端时回退到现场编译
             g_mp_ready = 0;
+            irq_restore(irq);
             mp_obj_print_exception(&mp_plat_print, (mp_obj_t)nlr.ret_val);
             return;
         }
     }
     G_BT_FUN = compile_bt_once();               // 编译失败返回 NULL, 打开终端时回退到带提示的现场编译
+    irq_restore(irq);
 }
 
 // 运行时入口: mode = MP_MODE_REPL 或 MP_MODE_BT

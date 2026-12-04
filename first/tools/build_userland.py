@@ -38,9 +38,9 @@ USER_CODE_BASE = 0x20020000
 USER_SPACE_START = 0x20000000
 USER_SPACE_END = 0xC0000000
 
-# ELF64 文件头 (64 字节) + 1 个程序头 (56 字节) = 120 字节; 扁平镜像紧随其后。
+# ELF64 文件头 (64 字节) + 最多 2 个程序头 (56 字节各) = 176 字节; 扁平镜像紧随其后。
 # p_offset 必须指向镜像起点, 否则内核会把 ELF 文件头也拷进用户空间 (见 make_elf 说明)。
-ELF_HDR_TOTAL = 64 + 56
+ELF_HDR_TOTAL = 64 + 2 * 56
 
 DEFAULT_PROGRAMS = ["hello_c", "gui_demo", "terminal"]
 
@@ -79,7 +79,7 @@ def run(cmd, **kw):
 
 def parse_nm(nm_tool: str, pe: str) -> dict:
     """返回 {符号名: 地址}"""
-    out = subprocess.run([nm_tool, pe], capture_output=True, text=True).stdout
+    out = subprocess.run([nm_tool, pe], capture_output=True, text=True, check=True).stdout
     syms = {}
     for line in out.splitlines():
         parts = line.split()
@@ -92,25 +92,98 @@ def parse_nm(nm_tool: str, pe: str) -> dict:
 
 
 def parse_sections(objdump_tool: str, pe: str):
-    """解析 objdump -h, 返回 [(vma, size)] —— 用于确定镜像跨度与入口偏移"""
-    out = subprocess.run([objdump_tool, "-h", pe], capture_output=True, text=True).stdout
+    """Return runtime/load [(VMA, size, writable)] sections.
+
+    objcopy -O binary places bytes by LMA; execution uses VMA. This loader does
+    not relocate sections, so those addresses must agree. Debug/comment sections
+    at address zero must not influence the actual runtime image base.
+
+    `writable` is True for ALLOC sections without READONLY (e.g. PE .data/.bss,
+    ELF .data/.bss). It drives the RX/RW PT_LOAD split so W^X can be enabled.
+    """
+    out = subprocess.run([objdump_tool, "-h", pe], capture_output=True, text=True, check=True).stdout
     secs = []
-    for line in out.splitlines():
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
         p = line.split()
-        if len(p) >= 4 and p[0].isdigit():
+        if len(p) >= 5 and p[0].isdigit():
             try:
-                secs.append((int(p[3], 16), int(p[2], 16)))   # VMA, Size
+                size, vma, lma = int(p[2], 16), int(p[3], 16), int(p[4], 16)
             except ValueError:
-                pass
+                continue
+            flags = lines[i + 1].replace(",", " ").split() if i + 1 < len(lines) else []
+            # PE .reloc is LOAD without ALLOC, but objcopy still emits it.
+            if not size or not ("ALLOC" in flags or "LOAD" in flags):
+                continue
+            if vma != lma:
+                raise SystemExit(f"[userland] {p[1]} VMA/LMA mismatch; relocation is unsupported")
+            writable = "READONLY" not in flags
+            secs.append((vma, size, writable))
     return secs
 
 
-def make_elf(bin_bytes: bytes, entry_off: int, span: int) -> bytes:
-    """封装为 ELF64 EXEC: 单个 PT_LOAD, 扁平镜像映射到 USER_CODE_BASE。
+def user_link_options(inject, script_path: str):
+    """Link absolute references for the exact address used by elf_load.
 
-    entry_off = 入口在扁镜像内的偏移; span = 镜像总跨度 (含 .bss)。
+    Rewrapping a flat image in an ELF header cannot relocate pointers. PE keeps
+    its first section at RVA 0x1000; ELF uses an explicit fixed-address script.
+    """
+    if inject.ld_emu == "i386pep":
+        return [f"-Wl,--image-base,0x{USER_CODE_BASE - 0x1000:x}",
+                "-Wl,--section-alignment,0x1000"]
+    if inject.ld_emu == "elf_x86_64":
+        script = f"""OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(_start)
+SECTIONS {{
+  . = 0x{USER_CODE_BASE:x};
+  .text : {{ *(.text .text.*) }}
+  .rodata : ALIGN(16) {{ *(.rodata .rodata.*) }}
+  .data : ALIGN(16) {{ *(.data .data.*) }}
+  .bss : ALIGN(16) {{ *(COMMON) *(.bss .bss.*) }}
+  /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) *(.interp) }}
+}}
+"""
+        with open(script_path, "w", encoding="utf-8") as target:
+            target.write(script)
+        return ["-Wl,--build-id=none", "-Wl,-T," + script_path]
+    raise SystemExit("[userland] Unsupported 64-bit linker format: " + inject.ld_emu)
 
-    !! 关键: p_offset 必须指向"扁平镜像"在 ELF 文件中的位置 (ELF_HDR_TOTAL = 120),
+
+def linked_layout(syms: dict, secs, image_size: int):
+    """Refuse an image whose linked addresses differ from the runtime mapping.
+
+    Also derive the RX/RW split: the first writable ALLOC section's VMA. The
+    linker aligns sections to 4KB, so the split is page-safe; if not, fall back
+    to a single RW segment (W^X cannot be enabled for that binary).
+    """
+    if not secs or not image_size or "_start" not in syms:
+        raise SystemExit("[userland] Missing allocated image or _start entry")
+    base = min(v for v, size, w in secs if size)
+    if base != USER_CODE_BASE:
+        raise SystemExit(f"[userland] Linked base 0x{base:x} differs from runtime 0x{USER_CODE_BASE:x}")
+    span = max(v + size for v, size, w in secs) - base
+    if span < image_size or span > 4 * 1024 * 1024:
+        raise SystemExit(f"[userland] Invalid section span ({span} bytes), flat image {image_size} bytes")
+    entry_off = syms["_start"] - base
+    if not 0 <= entry_off < image_size:
+        raise SystemExit("[userland] _start is outside loaded file contents")
+    writable_bases = [v for v, size, w in secs if size and w]
+    split = min(writable_bases) - base if writable_bases else 0
+    if split and (split % 0x1000 or split >= span):
+        split = 0   # not page-aligned: keep legacy single RW segment
+    return base, span, entry_off, split
+
+
+def make_elf(bin_bytes: bytes, entry_off: int, span: int, split: int = 0) -> bytes:
+    """封装为 ELF64 EXEC: 1 或 2 个 PT_LOAD, 扁平镜像映射到 USER_CODE_BASE。
+
+    split>0 且页对齐时生成两段:
+      - PT_LOAD #1: [0, split)      p_flags=R|X (5)  代码/只读数据
+      - PT_LOAD #2: [split, span)   p_flags=R|W (6)  可写数据/BSS
+    这样内核 elf_load 可按 p_flags 设置 NX, 让 W^X 生效。
+    split=0 时退回历史单段 R|X|W (7), 兼容无法页对齐分段的工具链。
+
+    !! 关键: p_offset 必须指向"扁平镜像"在 ELF 文件中的位置 (ELF_HDR_TOTAL),
        而不是 0。内核 elf_load 会把 [p_offset, p_offset+p_filesz) 拷贝到 p_vaddr;
        若 p_offset=0, 被拷贝到用户空间的是整个 ELF 文件 (含文件头), 入口将落在
        ELF 头部的填充零上, 执行 00 00 (= add %al,(%rax)) 触发 cr2=0 的空指针 #PF。
@@ -122,6 +195,9 @@ def make_elf(bin_bytes: bytes, entry_off: int, span: int) -> bytes:
         raise SystemExit("[userland] 基址不在用户空间")
     if entry_off < 0 or entry_off >= memsz:
         raise SystemExit(f"[userland] 入口偏移 0x{entry_off:x} 不在段内 (span=0x{memsz:x})")
+    two_seg = split > 0 and split % 0x1000 == 0 and split < memsz
+    if not two_seg:
+        split = 0
 
     e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
     ehdr = e_ident + struct.pack(
@@ -135,23 +211,25 @@ def make_elf(bin_bytes: bytes, entry_off: int, span: int) -> bytes:
         0,            # e_flags
         64,           # e_ehsize
         56,           # e_phentsize
-        1,            # e_phnum
+        2 if two_seg else 1,  # e_phnum
         64,           # e_shentsize
         0,            # e_shnum
         0,            # e_shstrndx
     )
-    phdr = struct.pack(
-        "<IIQQQQQQ",
-        1,                    # p_type  = PT_LOAD
-        7,                    # p_flags = R|W|X
-        ELF_HDR_TOTAL,        # p_offset: 指向扁平镜像 (跳过 ELF 头, 见函数说明)
-        USER_CODE_BASE,       # p_vaddr
-        USER_CODE_BASE,       # p_paddr
-        filesz,               # p_filesz
-        memsz,                # p_memsz
-        1,                    # p_align: 无对齐约束 (p_offset 与 p_vaddr 无需同余)
-    )
-    return ehdr + phdr + bin_bytes
+
+    def phdr(flags, off, vaddr, fsz, msz):
+        return struct.pack("<IIQQQQQQ", 1, flags, off, vaddr, vaddr, fsz, msz, 1)
+
+    if not two_seg:
+        return ehdr + phdr(7, ELF_HDR_TOTAL, USER_CODE_BASE, filesz, memsz) + bin_bytes
+
+    # 两段: RX 段文件部分 [0, min(split,filesz)), 内存部分 [0, split)
+    rx_filesz = min(split, filesz)
+    rw_filesz = max(0, filesz - split)
+    ph1 = phdr(5, ELF_HDR_TOTAL, USER_CODE_BASE, rx_filesz, split)
+    ph2 = phdr(6, ELF_HDR_TOTAL + split, USER_CODE_BASE + split,
+               rw_filesz, memsz - split)
+    return ehdr + ph1 + ph2 + bin_bytes
 
 
 def emit_header(elf: bytes, path: str, program: str, symbol: str) -> None:
@@ -185,12 +263,12 @@ def build_program(gcc, objcopy, nm, objdump, program, common_objs, inject) -> No
     obj = os.path.join(BUILD, f"{program}.o")
     run([gcc] + CFLAGS + ["-c", os.path.join(USERLAND, f"{program}.c"), "-o", obj])
 
-    # 2) 链接为可执行文件 (不指定链接脚本: 用默认布局; 运行地址由下方 ELF 封装施加。
-    #    本脚本对节布局/基址无假设 —— 从 objdump/nm 现算入口与跨度。
-    #    Windows=i386pep (PE, 兼容既有流程), POSIX=elf_x86_64 + -static -no-pie)
+    # 2) 必须先在真实运行地址链接非 PIC 程序。ELF 外壳只描述布局，不做重定位。
     pe = os.path.join(BUILD, f"{program}.exe")
+    layout_flags = user_link_options(inject, os.path.join(BUILD, "userland.ld"))
     run([gcc, "-nostdlib", "-nostartfiles", "-m64"] + inject.link_freestanding +
-        ["-Wl,-m" + inject.ld_emu, "-Wl,--entry,_start", "-o", pe] + common_objs + [obj])
+        ["-Wl,-m" + inject.ld_emu, "-Wl,--entry,_start"] + layout_flags +
+        ["-o", pe] + common_objs + [obj])
 
     # 3) 扁平化
     flat = os.path.join(BUILD, f"{program}.bin")
@@ -198,24 +276,14 @@ def build_program(gcc, objcopy, nm, objdump, program, common_objs, inject) -> No
     with open(flat, "rb") as f:
         image = f.read()
 
-    # 4) 取符号地址与节跨度 (兼容 PE 的 RVA/绝对地址两种呈现)
+    # 4) 验证链接/扁平文件/ELF 封装三个地址空间完全一致。
     syms = parse_nm(nm, pe)
-    start_va = syms.get("_start", 0)
     secs = parse_sections(objdump, pe)
-    if secs:
-        base_va = min(v for v, _ in secs)
-        span = max(v + s for v, s in secs) - base_va
-    else:
-        base_va, span = 0, len(image)
-    if span > 4 * 1024 * 1024:
-        raise SystemExit(f"[userland] 节跨度异常 ({span} 字节): 检查链接布局")
-    if span < len(image):
-        span = len(image)
-    entry_off = start_va - base_va
-    print(f"[userland] flat={len(image)}B base=0x{base_va:x} span={span}B entry_off=0x{entry_off:x}")
+    base_va, span, entry_off, split = linked_layout(syms, secs, len(image))
+    print(f"[userland] flat={len(image)}B base=0x{base_va:x} span={span}B entry_off=0x{entry_off:x} split=0x{split:x}")
 
     # 5) 封装 ELF + 生成内嵌头
-    elf = make_elf(image, entry_off, span)
+    elf = make_elf(image, entry_off, span, split)
     elf_path = os.path.join(BUILD, f"{program}.elf")
     with open(elf_path, "wb") as f:
         f.write(elf)

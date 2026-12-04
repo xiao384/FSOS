@@ -170,7 +170,7 @@ uint32_t get_ticks(void){return 100;}
 const char* user_session_name(void){return "test";}
 void draw_icon_big(int k,int x,int y,int s){(void)k;(void)x;(void)y;(void)s;}
 void wm_launch_app(int a){(void)a;}
-void editor_open_file_in(const char*n,uint32_t d){(void)n;(void)d;}
+void vscode_open_file_in(const char*n,uint32_t d){(void)n;(void)d;}
 int main(void){
     theme_init(1,2);anim_init();anim_set_enabled(0);
     startmenu_set_open(1);
@@ -241,6 +241,7 @@ int gfx_height(void){return height;}
 int gfx_font_scale(void){return 3;}
 void gfx_pixel_idx(int x,int y,unsigned char c){(void)y;(void)c;if(x>right)right=x;}
 void gfx_fill_idx(int x,int y,int r,int b,unsigned char c){(void)x;(void)y;(void)b;(void)c;if(r>right)right=r;}
+void gfx_blit_idx(int x,int y,int w,int h,const unsigned char*c){(void)h;(void)c;int r=x+w-1;if(r>right)right=r;}
 int main(void){
     theme_init(1,2);
     assert(cjk_ui_text_w("A中文9")==48);

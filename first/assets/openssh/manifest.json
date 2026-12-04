@@ -1,0 +1,103 @@
+{
+  "name": "openssh-client",
+  "arch": "x86-64",
+  "interp": "/lib64/ld-linux-x86-64.so.2",
+  "files": [
+    {
+      "path": "/lib/x86_64-linux-gnu/libc.so.6",
+      "size": 1926232,
+      "sha256": "6b4a45352fd0c540a9c7c718f35ce8c8e46a4e482f9d3885a910c32d1a0e1421"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libcom_err.so.2",
+      "size": 18344,
+      "sha256": "9e7fcace3503389261b3218fc1a38b4c0e4f7bf20a2f8197c9b26efeac28aabd"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libcrypto.so.3",
+      "size": 4734232,
+      "sha256": "72db1b3de8b7dfbaba4c056135f408da555f9d5e137c82129478e07e769f8070"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libdl.so.2",
+      "size": 14480,
+      "sha256": "95d521b2c39fd0333271b6fdcdddff878ae82001a304313a837b8e728ebe3cb1"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libgssapi_krb5.so.2",
+      "size": 338680,
+      "sha256": "850b2e9351a5aaffb92292c5b3e3d85ca21735d486714843d8b2870e9631e8bc"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libk5crypto.so.3",
+      "size": 183048,
+      "sha256": "6c7fa0480ed36f756eb63f83baef482bb2a01a5157f32d92be84832a63b926e6"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libkeyutils.so.1",
+      "size": 22448,
+      "sha256": "e5d5a7450d08eff7d4bbcaac75ef2b94d3447c81a1b2ddf3ab85d2de4709a9a8"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libkrb5.so.3",
+      "size": 888080,
+      "sha256": "47b51d738881cbab3825dfcf8eb69fc64922a60d67609bb55b3f46e69276d572"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libkrb5support.so.0",
+      "size": 52224,
+      "sha256": "2feeee09768665c44514696ef3b919426fc6f4726f8868e3d9a8885b7137215d"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libm.so.6",
+      "size": 911904,
+      "sha256": "7f2ca87f652f56b094462474b076749e90e689d0ecb9cb63c7679820b271b4e7"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libpcre2-8.so.0",
+      "size": 727712,
+      "sha256": "d145837c882e8798b93654676773807f51274020c757108f5b5325f451f2c6f0"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libpthread.so.0",
+      "size": 14480,
+      "sha256": "b93a680da8a05b939b235c1533572e7a2f6d3d8808bf70209997edc64ea5fedc"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libselinux.so.1",
+      "size": 207080,
+      "sha256": "33e179599943ba50d8cf724b6fa3660e8e959bd0945d1652796c9e48eea8ccda"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libssl.so.3",
+      "size": 688160,
+      "sha256": "9aec161fdbc82d3e4280f5084843118939f1f4acc53c98ec963de03cfe812fad"
+    },
+    {
+      "path": "/lib/x86_64-linux-gnu/libz.so.1",
+      "size": 129520,
+      "sha256": "e0d5aa725cb684e7bcc048c1cb1fbb314f7cb7b7203e8d623044bb6a043e1d61"
+    },
+    {
+      "path": "/lib64/ld-linux-x86-64.so.2",
+      "size": 215000,
+      "sha256": "02bcda52c1a5dfc236f94d9e5255b4a0e26347d8a372a5223b650e31f291ce3c"
+    },
+    {
+      "path": "/usr/bin/scp",
+      "size": 273024,
+      "sha256": "a99a107986931dbc34cdc5c1386ddbd4e58fb3ae720f0d172adce4ad2ab026f0"
+    },
+    {
+      "path": "/usr/bin/sftp",
+      "size": 289376,
+      "sha256": "485c2b41a1bc1f5613428ac6d1f344b54c1498311aba2ed2176b4cab7595b6ca"
+    },
+    {
+      "path": "/usr/bin/ssh",
+      "size": 1129504,
+      "sha256": "04f2ff5f506a3f332e7adeb1478a4c551ae74acdd328e6fb5c2495664d4064e6"
+    }
+  ],
+  "note": "P2 real runtime assets; injected via FSCH manifest (chrome_assets.py format)."
+}

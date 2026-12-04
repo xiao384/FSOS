@@ -1,5 +1,11 @@
 # apps/pt — Better terminal 移植与包管理系统
 
+> [!WARNING]
+> **历史/宿主侧文档**。本文描述的"内嵌到内核运行"是当时的设计目标；
+> 当前交付构建**不包含** MicroPython / Better terminal 运行时，本目录源码不参与内核编译。
+> 宿主侧（PySide6）工具仍可运行。`-WithPython` 参数已移除，下文相关命令仅作历史记录。
+> 当前事实以根 `README.md` 与 `first/README.md` 为准。
+
 把外部 `D:\better terminal_project\pt`（纯 tkinter 实现的终端程序）改造为
 **一份核心 + 两个后端**，并新增**解压 / 安装 / 运行**的包管理能力，使其既能
 以 PySide6 桌面程序运行，又能以内嵌方式运行在本内核（FSOS）里。

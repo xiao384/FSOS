@@ -31,8 +31,8 @@ class DesktopVM:
         self.messages.get(timeout=10)
         self.command("qmp_capabilities")
 
-    def command(self, name, **arguments):
-        self.process.stdin.write(json.dumps({"execute": name, "arguments": arguments}) + "\n")
+    def command(self, operation, **arguments):
+        self.process.stdin.write(json.dumps({"execute": operation, "arguments": arguments}) + "\n")
         self.process.stdin.flush()
         while True:
             result = self.messages.get(timeout=10)

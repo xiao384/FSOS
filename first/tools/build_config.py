@@ -42,6 +42,14 @@ flags_cxx_extra = "-fno-rtti -fno-exceptions"
 flags_link_common = ("-nostdlib -Wl,--gc-sections")
 
 
+def timer_define(lapic):
+    """定时源编译开关: FSOS_TIMER_LAPIC=1 时启用 LAPIC 周期定时器。
+
+    默认关闭 (PIT 驱动调度)。LAPIC 不可用时内核自动回退 PIT, 不会双源 tick。
+    """
+    return "-DFSOS_TIMER_LAPIC=%d" % (1 if lapic else 0)
+
+
 def sandbox_define(enabled):
     """沙盒安全机制编译开关 (规格 sandbox_security 任务 1.2)。
 
@@ -103,6 +111,10 @@ class BuildConfig:
     @staticmethod
     def sandbox_define(enabled):
         return sandbox_define(enabled)
+
+    @staticmethod
+    def timer_define(lapic):
+        return timer_define(lapic)
 
     QEMU_NAMES = QEMU_NAMES
     NASM_NAMES = NASM_NAMES

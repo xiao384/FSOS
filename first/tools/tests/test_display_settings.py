@@ -16,6 +16,8 @@ int gfx_is_lfb(void){return 1;}
 int gfx_mode_count(void){return 12;}
 int gfx_mode_current(void){return 0;}
 int gfx_mode_get(int i,gfx_mode_t*out){if(i<0||i>=12)return -1;*out=(gfx_mode_t){0,(uint16_t)(640+i*80),(uint16_t)(480+i*60),32,0};return 0;}
+int gfx_mode_find(uint16_t w,uint16_t h){for(int i=0;i<12;i++){gfx_mode_t m;gfx_mode_get(i,&m);if(m.width==w&&m.height==h)return i;}return -1;}
+int gfx_mode_target_missing(gfx_mode_t*out){if(gfx_mode_find(1920,1080)>=0)return 0;if(out){out->mode_id=0;out->width=1920;out->height=1080;out->bpp=32;out->reserved=0;}return 1;}
 int ata_read_sectors(uint32_t l,uint8_t n,void*b){assert(l==LBA_SYSCONF&&n==1);memcpy(b,disk,512);return 0;}
 int ata_write_sectors(uint32_t l,uint8_t n,const void*b){assert(l==LBA_SYSCONF&&n==1);writes++;if(fail_write)return -1;memcpy(disk,b,512);return 0;}
 void desktop_reboot(void){reboots++;}
@@ -33,7 +35,9 @@ int main(void){
     theme_init(1,2);anim_init();settings_open();settings_draw(10,20,550,300);
     assert(sysconf()->magic==SYSCONF_MAGIC);assert(disk[0]==0x53&&disk[1]==0x46&&disk[2]==0x43&&disk[3]==0x50);
     settings_on_key(KEY_TAB);assert(g_category==1);
-    settings_on_key(KEY_END);settings_draw(10,20,550,300);assert(g_disp_sel==11&&g_disp_top>0);
+    settings_on_key(KEY_END);settings_draw(10,20,550,300);assert(g_disp_sel==12&&g_disp_top>0);
+    settings_on_key(KEY_ENTER);assert(sysconf_disp_w()==0); // 1920x1080 未提供条目不可保存
+    settings_on_key(KEY_HOME);for(int k=0;k<11;k++)settings_on_key(KEY_DOWN);
     settings_on_key(KEY_ENTER);assert(sysconf_disp_w()==1520&&sysconf_disp_h()==1140);
     assert(disk[26]==0xf0&&disk[27]==5&&disk[28]==0x74&&disk[29]==4&&disk[30]==32);
     fail_write=1;settings_on_key(KEY_HOME);settings_on_key(KEY_ENTER);assert(sysconf_disp_w()==1520);
@@ -43,7 +47,7 @@ int main(void){
     settings_on_mouse(200,20+3*settings_row()+settings_row()+2,1);assert(g_disp_sel==1);
     settings_on_mouse(200,20+300-2*settings_row()+2,1);assert(sysconf_disp_w()==720);
     settings_on_mouse(500,20+300-2*settings_row()+2,1);assert(sysconf_disp_w()==640);
-    settings_on_key(KEY_END);settings_draw(10,20,550,200);assert(g_disp_top==11);
+    settings_on_key(KEY_END);settings_draw(10,20,550,200);assert(g_disp_top==12);
     int n=writes;assert(sysconf_save_disp(0,0,0)<0);assert(sysconf_save_disp(640,480,16)<0);assert(writes==n);
     assert(settings_on_key(KEY_ESC)==GUI_KEY_CLOSE);assert(!settings_is_open());
     settings_open();settings_draw(10,20,550,300);settings_on_mouse(20,20+8+6*settings_row()+2,1);

@@ -21,6 +21,7 @@ include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/core
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/drivers
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/fs
     ${CMAKE_CURRENT_SOURCE_DIR}/user
     ${CMAKE_CURRENT_SOURCE_DIR}/platform
     ${CMAKE_CURRENT_SOURCE_DIR}/mp_port
@@ -39,7 +40,7 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${KERNEL_COMMON_FLAGS} -fno-rtti -fno-ex
 # 链接器配置 (g++ 驱动带 libgcc, PE x86_64, 内核链接脚本; ld 模拟随平台注入)
 # ============================================================
 # 对齐正式构建的链接脚本和节回收; libgcc 在对象/运行时库之后链接。
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-m${HOST_LD_EMU} -T ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld -nostdlib -Wl,--gc-sections -Wl,--allow-multiple-definition")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-m${HOST_LD_EMU} -T ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld -nostdlib -Wl,--gc-sections")
 
 # ============================================================
 # 源文件: 按真实目录扫描, 与 tools/kernel_build.py 的目录白名单保持一致
@@ -53,16 +54,20 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-m${HOST_LD_EMU} -T ${
 file(GLOB KERNEL_C_SRCS CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/core/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/drivers/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/fs/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/user/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/*.c)
 file(GLOB KERNEL_CPP_SRCS CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/user/*.cpp)
 
-# IDE 构建选项: 默认交付构建接入 MicroPython 运行时; 仅显式开启 FSOS_NO_PYTHON 时才链接桩。
-# 注意: CMake 仅用于 IDE 索引/调试, 实际交付构建以 fsos.py / build-mingw.ps1 为准。
-option(FSOS_NO_PYTHON "轻量桩构建: 不链接 MicroPython, 使用 mp_port/mp_stub.c" OFF)
-if(FSOS_NO_PYTHON)
-    list(APPEND KERNEL_C_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/mp_port/mp_stub.c)
+# The delivery builder reads this same list. Historical sources remain in the
+# repository, but no built-in IDE, compiler, interpreter or module loader ships.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/tools/retired_kernel_sources.txt" FSOS_RETIRED_SOURCES)
+foreach(retired IN LISTS FSOS_RETIRED_SOURCES)
+    list(REMOVE_ITEM KERNEL_C_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${retired}")
+endforeach()
+if(DEFINED FSOS_NO_PYTHON)
+    message(WARNING "FSOS_NO_PYTHON is obsolete: embedded language runtimes are always excluded")
 endif()
 
 # 沙盒安全机制编译开关 (默认开启)
@@ -89,20 +94,6 @@ set_target_properties(kernel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/output"
 )
 
-# Reuse the authoritative MicroPython build, with a separate IDE build directory.
-if(NOT FSOS_NO_PYTHON)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    set(FSOS_MP_BUILD "${CMAKE_CURRENT_BINARY_DIR}/micropython")
-    add_custom_target(fsos_micropython
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_micropython.py"
-                --build-dir "${FSOS_MP_BUILD}"
-                --cc "${CMAKE_C_COMPILER}" --ar "${CMAKE_AR}"
-        BYPRODUCTS "${FSOS_MP_BUILD}/libfsos.a"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        VERBATIM)
-    add_dependencies(kernel fsos_micropython)
-    target_link_libraries(kernel PRIVATE "${FSOS_MP_BUILD}/libfsos.a")
-endif()
 target_link_libraries(kernel PRIVATE gcc)
 if(WIN32)
     target_link_options(kernel PRIVATE "-Wl,--image-base,0")

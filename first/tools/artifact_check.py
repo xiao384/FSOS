@@ -108,6 +108,33 @@ class ArtifactReport:
             boot = fh.read(512)
         if len(boot) < 512:
             raise ArtifactError(path, "cannot read boot sector")
+        # M0-T3: 保护型 MBR + GPT 主/备头（仅 GPT 磁盘；裸 BIOS 镜像跳过）
+        if boot[510:512] == b"\x55\xAA" and boot[0x1C2] == 0xEE:
+            with open(path, "rb") as fh:
+                fh.seek(512)
+                primary = fh.read(92)
+                if len(primary) < 92 or primary[0:8] != b"EFI PART":
+                    raise ArtifactError(path, "gpt: primary header missing")
+                fh.seek((disk_sectors - 1) * 512)
+                backup = fh.read(92)
+                if len(backup) < 92 or backup[0:8] != b"EFI PART":
+                    raise ArtifactError(path, "gpt: backup header missing")
+        return True
+
+    @staticmethod
+    def verify_no_embedded_runtimes(path):
+        """Stale .MOD files must never reappear in a newly delivered disk image."""
+        from layout_parse import load_layout
+        layout = load_layout()
+        size = os.path.getsize(path)
+        with open(path, "rb") as stream:
+            for key in ("LBA_MOD_CINT", "LBA_MOD_JVM"):
+                offset = layout[key] * 512
+                if offset >= size:
+                    continue
+                stream.seek(offset)
+                if any(stream.read(min(BuildConfig.MOD_MAX_BYTES, size - offset))):
+                    raise ArtifactError(path, "retired interpreter payload found at " + key)
         return True
 
     # ------------------------------------------------------------------
@@ -126,16 +153,10 @@ class ArtifactReport:
                 self.add(p, True, "%d bytes" % os.path.getsize(p))
             except ArtifactError as e:
                 self.add(p, False, e.reason)
-        for mod in ("CINT.MOD", "JVM.MOD"):
-            p = os.path.join(output_dir, mod)
-            try:
-                self.verify_module(p)
-                self.add(p, True, "%d bytes" % os.path.getsize(p))
-            except ArtifactError as e:
-                self.add(p, False, e.reason)
         img = os.path.join(output_dir, "image.img")
         try:
             self.verify_image(img, disk_sectors)
+            self.verify_no_embedded_runtimes(img)
             self.add(img, True, "%d bytes" % os.path.getsize(img))
         except ArtifactError as e:
             self.add(img, False, e.reason)

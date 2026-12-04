@@ -16,7 +16,7 @@ class TestTerminalAppArchitecture(unittest.TestCase):
         # 而是派生 ring3 进程 —— 桌面主循环天然不被阻塞 (非模态语义保持)。
         text = (ROOT / "user" / "wm.c").read_text(encoding="utf-8", errors="replace")
         start = text.index('if (act == ACT_TERMINAL)')
-        chunk = text[start:text.index('if (act == ACT_PYTHON', start)]
+        chunk = text[start:text.index('int app=act;', start)]
         self.assertIn('kernel_spawn_userland("terminal");', chunk)
         self.assertNotIn('terminal_run();', chunk)
         self.assertNotIn('terminal_open();', chunk)
@@ -51,7 +51,7 @@ class TestTerminalAppArchitecture(unittest.TestCase):
         self.assertIn('wm_session_reset();', text)
 
     def test_mouse_cursor_is_large_and_outlined(self):
-        text = (ROOT / "user" / "wm.c").read_text(encoding="utf-8", errors="replace")
+        text = (ROOT / "user" / "window.c").read_text(encoding="utf-8", errors="replace")
         self.assertIn('static const uint8_t outer[16]', text)
         self.assertIn('COL_BLACK', text)
         self.assertIn('COL_WHITE', text)

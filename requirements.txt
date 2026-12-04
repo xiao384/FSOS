@@ -21,7 +21,7 @@ Pillow
 # 可选依赖（按需取消注释）
 # ---------------------------------------------------------------------------
 # PySide6 —— 仅 apps/pt 的宿主图形界面需要（host/backend_pyside6.py、host/ui_pyside6.py）。
-#     未安装时内核内嵌终端（bt 命令）与纯 CLI 版照常工作。
+#     当前交付终端使用 BusyBox，不依赖 PySide6；内嵌 bt 运行时已退役。
 # PySide6
 # pytest —— 仅单元测试需要: python -m pytest first/tools/tests
 #     （CI 的 unit-tests 作业单独安装它, 见 .github/workflows/ci.yml）
@@ -32,6 +32,6 @@ Pillow
 # ---------------------------------------------------------------------------
 #   MinGW-w64 gcc/g++（Windows） / gcc+g++（Linux） / x86_64-elf-gcc（macOS）
 #   NASM >= 2.14
-#   GNU binutils: ar / nm / objcopy（objdump 供 tools/build_userland.py 使用）
-#   make 或 mingw32-make（MicroPython 子构建）
+#   GNU binutils: nm / objcopy / objdump（objdump 供默认用户态构建使用）
+#   ar、make 或 mingw32-make 仅用于遗留 MicroPython 源码的独立构建，默认构建不需要
 #   qemu-system-x86_64（运行/验证）与 qemu-img（UEFI / vmdk 打包）

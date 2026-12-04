@@ -3,8 +3,9 @@
 
 检测下列项目, 每项给出 OK/MISSING + 版本 + 补齐命令 (winget/brew/apt):
   1. 核心工具链: NASM / C/C++ 编译器 / Python 3 / QEMU
-  2. 构建后续步骤实际要用的工具: GNU ar / nm / objcopy / objdump / make
-     (kernel_build.py 的必检项 + build_userland.py 的 objdump)
+  2. 构建后续步骤实际要用的工具: GNU nm / objcopy / objdump
+     (objdump 随默认用户态程序构建必需; FSOS_SKIP_USERLAND 可跳过)
+     GNU ar / make 为遗留 MicroPython 工具, 仅报告、不阻塞
   3. 打包/辅助工具: qemu-img (UEFI/vmdk 打包)
   4. Python 包: pyfatfs / fs (UEFI 磁盘生成), Pillow (截图/字体工具),
      可选 PySide6 (pt 应用的宿主 GUI)
@@ -63,6 +64,19 @@ def check_tool(name, names, min_ver, facts):
 def check_python_package(module):
     """探测 Python 包能否导入 (未安装或导入链损坏都算不可用)。"""
     try:
+        if module in ("pyfatfs", "fs"):
+            # 使用磁盘生成器的兼容路径，并导入实际使用的类。
+            # 子进程隔离其 pkg_resources shim 和全局 warnings 过滤器。
+            tools_dir = os.path.dirname(os.path.abspath(__file__))
+            probe = (
+                "import sys; sys.path.insert(0, %r); "
+                "import make_uefi_disk; "
+                "from pyfatfs.PyFat import PyFat; "
+                "from pyfatfs.PyFatFS import PyFatFS; import fs"
+            ) % tools_dir
+            cp = subprocess.run([sys.executable, "-B", "-c", probe],
+                                capture_output=True, timeout=10)
+            return cp.returncode == 0
         importlib.import_module(module)
         return True
     except Exception:
@@ -141,9 +155,7 @@ _INSTALL_HINTS = {
     },
 }
 
-# 工具名候选表: build_config.py 目前只有 NASM/CC/CXX/QEMU/OBJCOPY 的表,
-# 以下五张表待补进 build_config.py (本次不改该文件, 见交付说明);
-# 运行时优先用 host_platform.detect() 已解析的 facts.tools, 这里只是兜底。
+# 运行时优先用 host_platform.detect() 已解析的 facts.tools, 以下候选表仅兜底。
 AR_NAMES = ["ar", "x86_64-linux-gnu-ar", "ar.exe"]
 NM_NAMES = ["nm", "x86_64-linux-gnu-nm", "nm.exe"]
 OBJDUMP_NAMES = ["objdump", "x86_64-linux-gnu-objdump", "objdump.exe"]
@@ -183,13 +195,13 @@ def generate_report(json_output=False):
         ("cxx", BuildConfig.CXX_NAMES, BuildConfig.GCC_MIN, True),
         ("python", ["python", "python3"], BuildConfig.PYTHON_MIN, True),
         ("qemu", BuildConfig.QEMU_NAMES, BuildConfig.QEMU_MIN, True),
-        # kernel_build.py:522-524 的必检项 (ar/make 在含 MicroPython 的默认构建里必需)
-        ("ar", AR_NAMES, None, True),
+        # 当前内核构建仅需 nm/objcopy; ar/make 属于已移除的 MicroPython 子构建。
+        ("ar", AR_NAMES, None, False),
         ("nm", NM_NAMES, None, True),
         ("objcopy", BuildConfig.OBJCOPY_NAMES, None, True),
-        ("make", MAKE_NAMES, None, True),
-        # objdump 仅 build_userland.py 使用 (可用 FSOS_SKIP_USERLAND=1 跳过)
-        ("objdump", OBJDUMP_NAMES, None, False),
+        ("make", MAKE_NAMES, None, False),
+        # 与 fsos.py 一致: 非空 FSOS_SKIP_USERLAND 跳过默认用户态构建。
+        ("objdump", OBJDUMP_NAMES, None, not os.environ.get("FSOS_SKIP_USERLAND")),
         # qemu-img 仅 UEFI/vmdk 打包 (pack_uefi.py) 使用
         ("qemu-img", QEMU_IMG_NAMES, None, False),
     ]
@@ -239,7 +251,7 @@ def generate_report(json_output=False):
             lines.append("  %s %-8s %s%s" % (tag, r["name"], r["path"], extra))
         else:
             tag = "[MISSING]"
-            suffix = "" if r["required"] else "  (非阻塞: 仅影响 UEFI/vmdk 打包或辅助工具)"
+            suffix = "" if r["required"] else "  (非阻塞: 当前构建不需要)"
             lines.append("  %s %-8s%s" % (tag, r["name"], suffix))
 
     if not cc_usable and any(r["name"] == "cc" and r["ok"] for r in results):

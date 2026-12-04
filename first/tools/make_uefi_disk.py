@@ -5,14 +5,13 @@
 #   LBA 0           保护型 MBR (PMBR)
 #   LBA 1           GPT 主头
 #   LBA 2..33       GPT 分区表 (主)
-#   LBA 34..ES        ESP 分区 (FAT32 真实格式), 仅含 \EFI\BOOT\BOOTX64.EFI
-#   LBA (34+ESP_SECTORS)       4 字节 LE = 内核扇区数 (供加载器读取)
-#   LBA (34+ESP_SECTORS+1)..   内核裸扇区 (来自 kernel_clean.bin)
+#   LBA 34..ES      ESP 分区 (FAT32): \EFI\BOOT\BOOTX64.EFI 和 KERNEL.BIN
+#   layout.h LBA_BIGBIN_HDR / LBA_BIGBIN: FSBI / BusyBox 原始区 (在 ESP 内保留坏簇)
 #   LBA ~DISK-33..             GPT 备份分区表 / 备份头
 #
 # 说明:
 #   * 固定磁盘的 ESP 必须是 FAT32 (UEFI 规范要求; FAT12/16 仅允许可移动介质)。
-#     故 ESP 取 64MB, 1 扇区/簇 => 约 13 万簇 (>=65525, 确为 FAT32)。
+#     故 ESP 取约 33MB, 1 扇区/簇 => 超过 65525 数据簇, 确为 FAT32。
 #   * 目录项首簇: 低 16 位在偏移 26-27, 高 16 位在偏移 20-21。早期版本错把首簇
 #     写进高 16 位、低 16 位留 0, 导致真实固件读到 first<<16 而找不到文件 -> "No Media"。
 #     此处已修正。
@@ -22,7 +21,10 @@
 #     ESP 声明范围内, 但内核用自身 ATA PIO 按绝对 LBA 访问, 与文件系统无关。为防 FAT
 #     把这些簇分配给 KERNEL.BIN 造成冲突, 构造时把对应簇标为坏簇保留 (簇号由 BPB
 #     几何动态算出, 见 reserve_persistence_clusters), 分配器跳过它们。
-import sys, struct, argparse, os, types, warnings, subprocess
+import sys, struct, argparse, os, types, warnings, subprocess, tempfile
+from layout_parse import load_layout
+
+_LAYOUT = load_layout()
 
 # pyfatfs 在 flush_fat 时会就 "多份 FAT 表不一致" 打印无害 UserWarning (本镜像
 # FAT 镜像由库内部处理, 实际只读首份), 但该警告走 stderr, 在调用方
@@ -36,8 +38,6 @@ if 'pkg_resources' not in sys.modules:
     _pr = types.ModuleType('pkg_resources')
     _pr.declare_namespace = lambda name: None
     sys.modules['pkg_resources'] = _pr
-from pyfatfs.PyFat import PyFat
-from pyfatfs.PyFatFS import PyFatFS
 
 SECTOR = 512
 ESP_START = 34
@@ -49,14 +49,38 @@ ROOT_CLUSTER = 2             # FAT32 根目录首簇
 
 ESP_TYPE_GUID = (0xC12A7328, 0xF81F, 0x11D2, bytes([0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B]))
 
+# M0-T3: GPT 项数组容量与安装分区模板。
+# 模板只描述"角色 -> 类型/GUID/大小策略"，不写死系统/数据/恢复分区的绝对 LBA；
+# 实际偏移由安装事务在目标盘上按角色分配。
+GPT_ENTRY_CAPACITY = 128
+PARTITION_TEMPLATE = [
+    {"role": "esp", "type": 0xEF00,
+     "guid": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+     "size_policy": "esp_sectors"},
+    {"role": "system", "type": 0x8300,
+     "guid": "4F534653-0000-4000-8000-000000000001",
+     "size_policy": "install_txn"},
+    {"role": "data", "type": 0x8301,
+     "guid": "4F534653-0000-4000-8000-000000000002",
+     "size_policy": "install_txn"},
+    {"role": "recovery", "type": 0x8302,
+     "guid": "4F534653-0000-4000-8000-000000000003",
+     "size_policy": "install_txn"},
+]
+
+
+def partition_template():
+    """返回 GPT 角色模板副本（不含绝对 LBA）。"""
+    return [dict(item) for item in PARTITION_TEMPLATE]
+
 # ---------- 解释器模块 (C/C++ 25 / Java 26 SE) ----------
 # 模块 blob 放在 ESP 之后的"未分区空间", 内核运行时用自身 ATA PIO 按 LBA 读取
 # (按需载入, 空闲不驻留内存)。以下常量必须与 first/user/module.h / first/layout.h 完全一致。
 # 每模块窗口 1GB (2097152 扇区); 两模块共 2GB, 位于 4GB 磁盘高位, 远离 UEFI ESP
 # (LBA 34..34+ESP_SECTORS-1)。
-MOD_SECTORS  = 2097152      # 每个模块最多占用扇区 (1GB, 与 layout.h MOD_REGION_SECTORS 一致)
-MOD_CINT_LBA = 4000000      # 必须与 layout.h LBA_MOD_CINT 完全一致
-MOD_JVM_LBA  = 6097152      # 必须与 layout.h LBA_MOD_JVM 完全一致
+MOD_SECTORS  = _LAYOUT.MOD_REGION_SECTORS
+MOD_CINT_LBA = _LAYOUT.LBA_MOD_CINT
+MOD_JVM_LBA  = _LAYOUT.LBA_MOD_JVM
 
 # ---------- CRC32 (IEEE 802.3) ----------
 def crc32(data):
@@ -80,10 +104,55 @@ def guid_bytes(d1, d2, d3, d4):
 # 破坏磁盘上的 KERNEL.BIN, 下次按文件名引导读到损坏内核。故必须在写文件前
 # 把这些簇标为坏簇, 让 pyfatfs 分配器跳过 (PyFat.allocate_bytes 会跳过
 # BAD_CLUSTER)。
-PERSIST_LBA_START = 7000          # 与 layout.h LBA_USER_SB 一致
-PERSIST_LBA_END   = 9107          # 内核持久化区 + FS 数据区末尾 (7060+2048-1, 与 FS_DATA_SECS 一致)
+PERSIST_LBA_START = _LAYOUT.LBA_USER_SB
+PERSIST_LBA_END   = _LAYOUT.LBA_FS_DATA + 2048 - 1  # FS_DATA_SECS
 
-def reserve_persistence_clusters(tmp_img):
+
+def busybox_regions(data, layout=None):
+    """Validate the same FSBI payload bounds used by linux_blob_open_busybox."""
+    layout = layout or _LAYOUT
+    size = len(data)
+    hdr = layout.LBA_BIGBIN_HDR
+    start = layout.LBA_BIGBIN
+    sectors = (size + SECTOR - 1) // SECTOR
+    end = start + sectors - 1
+    if size < 64 or size > 0xffffffff:
+        raise ValueError("BusyBox size must fit the FSBI u32 field and an ELF64 header")
+    if not (ESP_START <= hdr < start and end < ESP_START + ESP_SECTORS):
+        raise ValueError("BusyBox header/payload overlap or lie outside the ESP")
+    if end >= layout.DISK_SECTORS - 33:
+        raise ValueError("BusyBox payload overlaps the backup GPT or exceeds disk bounds")
+    if end >= layout.LBA_CHROME_MANIFEST:
+        raise ValueError("BusyBox payload overlaps the Chrome region")
+    regions = [("BusyBox header", hdr, hdr), ("BusyBox payload", start, end)]
+    persist_start = layout.LBA_USER_SB
+    persist_end = layout.LBA_FS_DATA + 2048 - 1
+    for name, first, last in regions:
+        if first <= persist_end and last >= persist_start:
+            raise ValueError("%s overlaps the persistence region" % name)
+    if (data[:7] != b"\x7fELF\x02\x01\x01" or
+            struct.unpack_from("<HHI", data, 16) not in ((2, 62, 1), (3, 62, 1)) or
+            struct.unpack_from("<H", data, 52)[0] != 64):
+        raise ValueError("BusyBox must be a little-endian x86-64 ELF executable")
+    return regions
+
+
+def load_busybox(path=None):
+    """Use the BIOS build's vendored resource; an explicit missing path is an error."""
+    explicit = path is not None
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "vendor", "busybox.x86_64")
+    if not os.path.isfile(path) and not explicit:
+        print("  busybox.x86_64 not vendored (skip; run tools/fetch_busybox.py); "
+              "Linux shell unavailable in this image")
+        return None
+    with open(path, "rb") as stream:
+        data = stream.read()
+    busybox_regions(data)
+    return data
+
+def reserve_persistence_clusters(tmp_img, layout=None):
     """把全局磁盘 LBA PERSIST_LBA_START..END 对应的 ESP 数据簇在 FAT 表 (两副本) 中
     直接标为坏簇 (0x0FFFFFF7)。
 
@@ -94,6 +163,13 @@ def reserve_persistence_clusters(tmp_img):
     不依赖 pyfatfs 的内存 fat 视图 (mkfs 后其内部 fat list 是占位态), 直接对
     文件字节打补丁最可靠。
     """
+    layout = layout or _LAYOUT
+    return reserve_raw_clusters(tmp_img, [("persistence", layout.LBA_USER_SB,
+                                          layout.LBA_FS_DATA + 2048 - 1)])
+
+
+def reserve_raw_clusters(tmp_img, regions):
+    """Reserve complete FAT clusters before allocating files; reject metadata/used clusters."""
     with open(tmp_img, "rb") as f:
         vol0 = f.read(SECTOR)
     def u16(b,o): return int.from_bytes(b[o:o+2],'little')
@@ -103,18 +179,34 @@ def reserve_persistence_clusters(tmp_img):
     fatsz = u32(vol0, 36)          # FATSz32
     spc = vol0[13]
     first_data = rsvd + numfats * fatsz          # 卷内首个数据扇区 (簇2)
-
-    patch = {}
-    for lba in range(PERSIST_LBA_START, PERSIST_LBA_END + 1):
-        vol_off = lba - ESP_START                 # 卷内扇区号
-        if vol_off < first_data:
-            continue
-        cl = 2 + (vol_off - first_data) // spc    # 簇2 起始于 first_data
-        patch[cl] = 1
+    total = u32(vol0, 32)
+    if (u16(vol0, 11) != SECTOR or not spc or spc & (spc - 1) or
+            not rsvd or not numfats or not fatsz or total <= first_data or
+            total * SECTOR > os.path.getsize(tmp_img)):
+        raise ValueError("Invalid FAT32 geometry for raw-region reservation")
+    clusters = (total - first_data) // spc
+    patch = set()
+    for name, first, last in regions:
+        if (first > last or first < ESP_START + first_data or
+                last >= ESP_START + first_data + clusters * spc):
+            raise ValueError("%s overlaps FAT metadata or lies outside FAT data clusters" % name)
+        first_cl = 2 + (first - ESP_START - first_data) // spc
+        last_cl = 2 + (last - ESP_START - first_data) // spc
+        if last_cl * 4 + 4 > fatsz * SECTOR:
+            raise ValueError("%s exceeds the FAT entry table" % name)
+        patch.update(range(first_cl, last_cl + 1))
     if not patch:
         return 0
 
     with open(tmp_img, "r+b") as f:
+        # Validate every copy before modifying any entry, including the root directory.
+        for i in range(numfats):
+            fat_base = (rsvd + i * fatsz) * SECTOR
+            for cl in patch:
+                f.seek(fat_base + cl * 4)
+                value = struct.unpack("<I", f.read(4))[0] & 0x0fffffff
+                if value not in (0, 0x0ffffff7):
+                    raise ValueError("Raw region overlaps allocated FAT cluster %d" % cl)
         # 对每个 FAT 副本: 起始卷内字节 = (rsvd + i*fatsz) * SECTOR
         for i in range(numfats):
             fat_base = (rsvd + i * fatsz) * SECTOR
@@ -123,7 +215,7 @@ def reserve_persistence_clusters(tmp_img):
                 f.write(struct.pack('<I', 0x0FFFFFF7))
     return len(patch)
 
-def build_fat32(efi_data, kernel_data):
+def build_fat32(efi_data, kernel_data, busybox_data=None, layout=None):
     """用真实 FAT 实现 (pyfatfs) 构造合规的 FAT32 ESP, 让 VMware 的 EDK2
     FAT 驱动能够可靠挂载。早期手搓 FAT32 存在若干 EDK2 不接受的边界问题
     (如根目录簇在 FAT 表中未置 EOC), 故改用标准库生成。
@@ -137,41 +229,51 @@ def build_fat32(efi_data, kernel_data):
         KERNEL.BIN 造成冲突 (内核写持久化 = 破坏磁盘上的内核文件), 构造时
         把对应簇标为坏簇, 分配器跳过它们 (reserve_persistence_clusters)。
     """
-    SECTOR = 512
+    from pyfatfs.PyFat import PyFat
+    from pyfatfs.PyFatFS import PyFatFS
+    layout = layout or _LAYOUT
+    regions = busybox_regions(busybox_data, layout) if busybox_data is not None else []
     esp_size = ESP_SECTORS * SECTOR
+    with tempfile.TemporaryDirectory(prefix="fsos-esp-") as directory:
+        tmp = os.path.join(directory, "esp.img")
+        with open(tmp, "wb") as f:
+            f.truncate(esp_size)
 
-    here = os.path.dirname(os.path.abspath(__file__))
-    tmp = os.path.join(here, "_esp_pyfat.img")
-    with open(tmp, "wb") as f:
-        f.truncate(esp_size)
+        pf = PyFat()
+        try:
+            pf.mkfs(tmp, fat_type=PyFat.FAT_TYPE_FAT32, size=esp_size,
+                    sector_size=SECTOR, number_of_fats=2, label="FSOS UEFI")
+            # Flush the root cluster, then close before patching disk FAT copies.
+            pf.flush_fat()
+        finally:
+            if pf.initialized:
+                pf.close()
+        nres = reserve_persistence_clusters(tmp, layout)
+        print('  persistence LBA %d..%d -> reserved %d clusters as bad (safe for kernel ATA)'
+              % (layout.LBA_USER_SB, layout.LBA_FS_DATA + 2048 - 1, nres))
+        if regions:
+            nres = reserve_raw_clusters(tmp, regions)
+            print('  BusyBox raw regions -> reserved %d FAT clusters as bad' % nres)
 
-    pf = PyFat()
-    pf.mkfs(tmp, fat_type=PyFat.FAT_TYPE_FAT32, size=esp_size,
-            sector_size=SECTOR, number_of_fats=2, label="FSOS UEFI")
-    # pyfatfs 的 mkfs 在分配根目录簇后忘记 flush_fat, 重开时根目录簇在 FAT 中
-    # 仍是空闲标记 -> "FREE_CLUSTER mark found in FAT cluster chain". 手动 flush.
-    pf.flush_fat()
-    # 把内核持久化区对应簇标为坏簇 (直接写 FAT 字节, 两副本), 让分配器跳过。
-    nres = reserve_persistence_clusters(tmp)
-    print('  persistence LBA %d..%d -> reserved %d clusters as bad (safe for kernel ATA)'
-          % (PERSIST_LBA_START, PERSIST_LBA_END, nres))
+        with PyFatFS(tmp, read_only=False, utc=True) as fs:
+            fs.makedir("EFI")
+            fs.makedir("EFI/BOOT")
+            with fs.openbin("EFI/BOOT/BOOTX64.EFI", "wb") as f:
+                f.write(bytes(efi_data))
+            with fs.openbin("KERNEL.BIN", "wb") as f:
+                f.write(bytes(kernel_data))
 
-    fs = PyFatFS(tmp, read_only=False, utc=True)
-    fs.makedir("EFI")
-    fs.makedir("EFI/BOOT")
-    with fs.openbin("EFI/BOOT/BOOTX64.EFI", "wb") as f:
-        f.write(bytes(efi_data))
-    with fs.openbin("KERNEL.BIN", "wb") as f:
-        f.write(bytes(kernel_data))
-    fs.close()
-
-    with open(tmp, "rb") as f:
-        vol = f.read()
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
-    return vol
+        if busybox_data is not None:
+            with open(tmp, "r+b") as f:
+                f.seek((layout.LBA_BIGBIN_HDR - ESP_START) * SECTOR)
+                f.write(struct.pack("<4sI", b"FSBI", len(busybox_data)).ljust(SECTOR, b"\0"))
+                f.seek((layout.LBA_BIGBIN - ESP_START) * SECTOR)
+                f.write(busybox_data)
+                f.write(b"\0" * (-len(busybox_data) % SECTOR))
+            print('  LBA %d: busybox.x86_64 (%d bytes, FSBI header at LBA %d)'
+                  % (layout.LBA_BIGBIN, len(busybox_data), layout.LBA_BIGBIN_HDR))
+        with open(tmp, "rb") as f:
+            return f.read()
 
 # ---------- GPT 构造 ----------
 def build_gpt(disk_sectors, esp_img, fout):
@@ -193,6 +295,9 @@ def build_gpt(disk_sectors, esp_img, fout):
     part_guid = guid_bytes(0x11223344, 0x5566, 0x7788, bytes([0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF]))
 
     entries = bytearray(128 * 128)
+    if len(entries) // 128 < GPT_ENTRY_CAPACITY:
+        raise RuntimeError("GPT entries capacity %d < %d"
+                           % (len(entries) // 128, GPT_ENTRY_CAPACITY))
     e = bytearray(128)
     e[0:16] = guid_bytes(*ESP_TYPE_GUID)
     e[16:32] = part_guid
@@ -242,9 +347,12 @@ def main():
     ap.add_argument('--kernel', required=True, help='kernel_clean.bin')
     ap.add_argument('--efi', required=True, help='BOOTX64.EFI')
     ap.add_argument('--out', required=True, help='output raw disk image')
-    ap.add_argument('--cint', default=None, help='CINT.MOD (optional, embedded at MOD_CINT_LBA)')
-    ap.add_argument('--jvm', default=None, help='JVM.MOD (optional, embedded at MOD_JVM_LBA)')
+    ap.add_argument('--busybox', help='BusyBox ELF override (default: tools/vendor/busybox.x86_64)')
+    ap.add_argument('--cint', default=None, help='removed: embedded interpreter modules are not supported')
+    ap.add_argument('--jvm', default=None, help='removed: embedded interpreter modules are not supported')
     args = ap.parse_args()
+    if args.cint or args.jvm:
+        ap.error("Embedded interpreter modules have been removed from FSOS delivery images")
 
     with open(args.efi, 'rb') as f:
         efi_data = f.read()
@@ -253,10 +361,15 @@ def main():
 
     ksectors = (len(kernel) + SECTOR - 1) // SECTOR
     # 4GB 磁盘: 取 8388608 扇区, 并容纳 PMBR/GPT + ESP + 模块区 (6097152+2097152)
-    DISK_SECTORS = max(ESP_START + ESP_SECTORS + 34, MOD_JVM_LBA + MOD_SECTORS + 34, 8388608)
+    DISK_SECTORS = max(ESP_START + ESP_SECTORS + 34, MOD_JVM_LBA + MOD_SECTORS + 34,
+                       _LAYOUT.DISK_SECTORS)
     assert ksectors * SECTOR <= ESP_SECTORS * SECTOR - 4096*1024, 'kernel too big for ESP'
 
-    esp = build_fat32(efi_data, kernel)
+    try:
+        busybox_data = load_busybox(args.busybox)
+        esp = build_fat32(efi_data, kernel, busybox_data)
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
     disk_size = DISK_SECTORS * SECTOR
     # 以稀疏文件创建 4GB 磁盘 (截断即分配元数据, 内容按需写入)
     with open(args.out, 'wb') as f:
@@ -264,35 +377,10 @@ def main():
     with open(args.out, 'r+b') as f:
         build_gpt(DISK_SECTORS, esp, f)
 
-        # 写入解释器模块 (按需从盘读入预留高地址, 运行完即释放)
-        here = os.path.dirname(os.path.abspath(__file__))
-        if args.cint and args.jvm:
-            # 回填 size / crc32 (若尚未回填)
-            try:
-                subprocess.run([sys.executable, os.path.join(here, 'patch_mod.py'),
-                                args.cint, args.jvm], check=False)
-            except Exception as e:
-                print('  [warn] patch_mod failed: %s' % e)
-            def embed_mod(lba, path):
-                if not os.path.exists(path):
-                    print('  [warn] module not found, skip:', path); return
-                with open(path, 'rb') as mf:
-                    data = mf.read()
-                pad = (512 - len(data) % 512) % 512
-                if pad:
-                    data += bytes(pad)
-                off = lba * SECTOR
-                if off + len(data) > disk_size:
-                    raise RuntimeError('module %s overflows disk' % path)
-                f.seek(off); f.write(data)
-                print('  embedded module at LBA %d: %s (%d bytes)' % (lba, path, len(data)))
-            embed_mod(MOD_CINT_LBA, args.cint)
-            embed_mod(MOD_JVM_LBA, args.jvm)
-
     print('UEFI disk image: %s' % args.out)
     print('  size = %d bytes (%d GB)' % (disk_size, disk_size // (1024*1024*1024)))
     print('  ESP  LBA %d..%d (FAT32, %d sectors)' % (ESP_START, ESP_START+ESP_SECTORS-1, ESP_SECTORS))
-    print('  MOD  LBA %d (cint) / %d (jvm)' % (MOD_CINT_LBA, MOD_JVM_LBA))
+    print('  Embedded interpreter modules: excluded')
     print('  KERNEL.BIN = %d bytes (file in ESP root, loaded by filename)' % len(kernel))
 
 if __name__ == '__main__':

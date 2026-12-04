@@ -9,10 +9,13 @@ class DesignFoundationTests(unittest.TestCase):
         run_c(r'''
 #include <assert.h>
 #include <stdlib.h>
+#define GFX_HOST_TEST 1
 #include "kernel/drivers/gfx.c"
 void* kmalloc(size_t n){return malloc(n);}
 void kfree(void*p){free(p);}
 uint32_t get_ticks(void){return 0;}
+uint64_t kheap_used(void){return 0;}        // 测试桩: 真实内核在 kheap.c 提供
+uint64_t kheap_free_total(void){return 0;}  // 测试桩: 同上 (gfx_setup_backbuffer 诊断用)
 #include "theme_api.h"
 static uint32_t rgb(uint8_t i){uint8_t r,g,b;gfx_idx_rgb(i,&r,&g,&b);return ((uint32_t)r<<16)|((uint32_t)g<<8)|b;}
 int main(void){
@@ -44,6 +47,7 @@ static int height=480,right=-1;
 int gfx_height(void){return height;}
 void gfx_pixel_idx(int x,int y,uint8_t c){if(x>right)right=x;}
 void gfx_fill_idx(int x,int y,int r,int b,uint8_t c){if(r>right)right=r;}
+void gfx_blit_idx(int x,int y,int w,int h,const uint8_t*c){(void)h;(void)c;int r=x+w-1;if(r>right)right=r;}
 int main(void){
     theme_init(1,2);
     for(int i=0;i<2;i++){

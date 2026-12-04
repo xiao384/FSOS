@@ -74,7 +74,7 @@ def _compile_uefi_efi(inject, repo, output_dir, build_dir):
 
 
 def _make_uefi_disk(repo, output_dir, efi_path):
-    """复用 make_uefi_disk.py 生成 GPT+FAT32(ESP) 磁盘，并嵌入模块。"""
+    """Build the GPT/FAT32 image without retired interpreter payloads."""
     kclean = os.path.join(output_dir, "kernel_clean.bin")
     if not os.path.isfile(kclean):
         raise RuntimeError("kernel_clean.bin not found; run fsos.py build first")
@@ -95,15 +95,11 @@ def _make_uefi_disk(repo, output_dir, efi_path):
     disk_img = os.path.join(output_dir, "uefi_disk.img")
     make_disk = os.path.join(os.path.dirname(__file__), "make_uefi_disk.py")
     cmd = [sys.executable, make_disk, "--kernel", kclean, "--efi", efi_path, "--out", disk_img]
-    cint = os.path.join(output_dir, "CINT.MOD")
-    jvm = os.path.join(output_dir, "JVM.MOD")
-    if os.path.isfile(cint):
-        cmd += ["--cint", cint]
-    if os.path.isfile(jvm):
-        cmd += ["--jvm", jvm]
     cp = subprocess.run(cmd, capture_output=True, text=True)
     if cp.returncode != 0:
         raise RuntimeError("make_uefi_disk.py failed: %s" % cp.stderr)
+    if getattr(cp, "stdout", None):
+        print(cp.stdout, end="" if cp.stdout.endswith("\n") else "\n")
     shutil.copyfile(kclean, os.path.join(output_dir, "KERNEL.BIN"))
     print("[UEFI] uefi_disk.img %d bytes" % os.path.getsize(disk_img))
     return disk_img
@@ -128,6 +124,10 @@ ide0:0.mode = "persistent"
 ide0:0.startConnected = "TRUE"
 bios.bootOrder = "ide0:0"
 efi.quickBoot.enabled = "FALSE"
+svga.vramSize = "33554432"
+svga.maxWidth = "1920"
+svga.maxHeight = "1080"
+svga.autodetect = "FALSE"
 ethernet0.present = "TRUE"
 ethernet0.connectionType = "nat"
 ethernet0.virtualDev = "e1000"
@@ -185,6 +185,7 @@ def pack_uefi_main(args):
         if facts.family == "linux":
             print("[UEFI] Linux: skipping VMware (vmdk/VMX) steps")
             print("[UEFI] uefi_disk.img ready for QEMU OVMF boot")
+            print("[UEFI] firmware=efi display=GOP target=1920x1080 highest=1920x1080")
             return 0
 
         out_root = os.path.join(repo, "output", "Auto")
@@ -192,6 +193,7 @@ def pack_uefi_main(args):
         _convert_vmdk(inj, disk_img, out_root)
         _write_vmx(out_root)
         print("[UEFI] done: %s" % out_root)
+        print("[UEFI] firmware=efi display=GOP target=1920x1080 vram=33554432 highest=1920x1080")
         return 0
     except RuntimeError as e:
         print("[UEFI] %s" % e, file=sys.stderr)

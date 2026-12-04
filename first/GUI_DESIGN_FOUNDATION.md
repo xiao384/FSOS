@@ -120,8 +120,8 @@ python -B first/tools/verify_display.py first/output/image.img --output build/de
 |---|---|
 |1 Architecture Analysis|本轮审计完成。|
 |2 Theme / Design Tokens|本轮可运行基础完成；完整 DPI 与全应用细节验收待补。|
-|3 Font / Text|开始：测量一致性、UTF-8 校验、字形度量/回退已补；缓存、基线与可配置缩放待做。|
-|4 Window Manager|修正 Dock 工作区预留；完整状态转换待做。|
+|3 Font / Text|测量一致性/UTF-8/字形度量回退已补；字形缓存已接入并支持 48px，用户可配置缩放 1×~2× 已交付（2026-11-22）。基线字体验收待做。|
+|4 Window Manager|修正 Dock 工作区预留；普通/吸附/最大化/全屏统一状态机与转换测试已完成（2026-11-22）。|
 |5 Compositor|修复基础重绘缺陷；离屏表面与缓存管线待做。|
 |6 Desktop Shell|沿用原实现；表面透明度已接入，其他新要求待补。|
 |7 Dock / Taskbar|沿用原实现；原创 F 标识与透明度已接入，完整行为验收待补。|
@@ -136,7 +136,19 @@ python -B first/tools/verify_display.py first/output/image.img --output build/de
 |16 Host Compatibility|已有宿主工具与 CI 配置；三平台实际验收未完成。|
 |17 Installer / Updater / Uninstaller|宿主工具已有部分生命周期实现；原生占位后端待补，不能视为阶段完成。|
 
-整体状态：新文档基础阶段已交付，17 阶段尚未全部完成；不以文件数量估算虚假的总完成百分比。下一阶段优先统一窗口普通/吸附/最大化/全屏的恢复状态，并补充状态转换测试；之后继续字体缓存与用户可配置缩放。
+整体状态：新文档基础阶段已交付，17 阶段尚未全部完成；不以文件数量估算虚假的总完成百分比。
+
+**已完成（2026-11-22）**：
+- 统一窗口普通/吸附/最大化/全屏恢复状态：独立 `geom_state` 状态机 + `ox..oh`(snap) / `rx..rh`(max/full) 分离恢复槽，F11 全屏快捷键，9 项状态转换测试（`test_window_geom_state.py`）。
+- 字体缓存与用户可配置缩放：字形缓存上限提升至 48px（支持 2× 缩放仍命中缓存，大尺寸优先用 24px 源字形）；UI 缩放 1×/1.25×/1.5×/2× 经 `sysconf.ui_scale` 持久化，设置→外观第 6 项切换，字体与全部像素 metric 同步缩放，5 项新测试（`test_ui_scale.py`）。
+
+**P0/P1 基础核心（2026-12-02）**：
+- P1 原生 ELF 多段封装已完成：`build_userland.py` 生成 RX(5)+RW(6) 双段 ELF（按 section flags 找首个可写段作 4KB 对齐分界），`elf.c` 两遍加载（先 RW 拷贝，再对只读段收敛为可执行不可写），**W^X 已打开**（`wx_init(1)`，串口 `[sec] wx=on nxe=1 wp=1`）。这是后续打开 W^X 与跑通 OpenSSH 的共同前置。
+- P0 内核地基中 `SYS_NET` 经核实已有完整 uaccess 校验；W^X 依赖的多段前置已消除。
+
+**P2 Linux 程序支持（2026-12-04 进展）**：loader 搜索路径补 `/lib64` + `/usr/lib64`；`R_X86_64_COPY(5)` 已实现；`wait4` 改为真正阻塞。**真实 OpenSSH 资产已落地**：`tools/fetch_openssh.py` 从 Debian bookworm 下载 openssh-client 9.2p1 + 核心依赖（19 个 ELF，9.7MB），SONAME 规范化后写入 `assets/openssh/manifest.json`；`kernel_build.py` 合并 Chrome+OpenSSH 清单到一次 FSCH 注入；`ssh -V` 入口已接 `linux_execve_argv("/usr/bin/ssh")`。**W^X 下 Linux ELF 修复**：两遍映射（先 RW|NX 拷贝，可执行段收敛为 RX），栈/BRK/共享表面补 NX；BusyBox 全命令实测通过。**2026-12-04 定位**：`ssh -V` 的 `rc=-5` 根因不是 loader，而是 `tools/runtime_probe.py:fixture()` 把测试镜像截断为 16MiB（32768 扇区），ssh blob 在 LBA 52932 超出 → `ata_read_sectors` 越界拒绝；已改为动态扩展镜像覆盖全部 FSCH 资产。内核链接与 PT_INTERP 解释器改为互斥（避免二次重定位）。`linux_elf_parse` 失败分支加串口诊断（`[elf] reject:` / `[execve] elf parse rc=-N`）。**仍未完成**：内核 ld 对 glibc `GLIBC_2.36` 完整符号版本语义、BusyBox ash 的 PATH 执行路径、`setpgid`/信号 stop-cont；`ssh -V` 入口保持明确失败提示，不伪装成功。
+
+**下一阶段**：P2 剩余（内核 ld 符号版本 + ssh 动态链接闭环）；P3 终端 PTY/交互输入；P4 SSH。GUI 侧剩余：窗口离屏缓存与背景快照、高级模糊（阶段 5）；完整 DPI 验收（阶段 2）；三平台 CI 与 UEFI 实测（阶段 16）。
 
 ## 后续修复：窗口按钮缺少图标
 
