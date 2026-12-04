@@ -48,6 +48,33 @@ static volatile uint8_t g_btn = 0;     // bit0=左, bit1=右, bit2=中
 static volatile uint8_t g_present = 0;
 static volatile int     g_abs = 0;     // 1 = VMware 绝对鼠标已启用(替代相对 PS/2)
 
+/* One producer (PS/2 IRQ, or the absolute-mode poller) and the GUI consumer.
+ * Monotonic indices publish a complete record before making it visible.
+ * A full queue drops new presses, never overwrites a record being consumed. */
+static volatile mouse_press_t g_presses[MOUSE_PRESS_CAPACITY];
+static volatile uint32_t g_press_write, g_press_read;
+static void mouse_buttons(uint8_t buttons) {
+    uint8_t rising=(uint8_t)(buttons&~g_btn);
+    g_btn=buttons;
+    if(!rising)return;
+    uint32_t write=g_press_write;
+    if((uint32_t)(write-g_press_read)>=MOUSE_PRESS_CAPACITY)return;
+    volatile mouse_press_t* p=&g_presses[write%MOUSE_PRESS_CAPACITY];
+    p->x=g_x;p->y=g_y;p->timestamp=get_ticks();p->buttons=rising;
+    __asm__ volatile("" ::: "memory");
+    g_press_write=write+1;
+}
+int mouse_take_press(mouse_press_t* out) {
+    uint32_t read=g_press_read;
+    if(!out||read==g_press_write)return 0;
+    __asm__ volatile("" ::: "memory");
+    volatile mouse_press_t* p=&g_presses[read%MOUSE_PRESS_CAPACITY];
+    out->x=p->x;out->y=p->y;out->timestamp=p->timestamp;out->buttons=p->buttons;
+    __asm__ volatile("" ::: "memory");
+    g_press_read=read+1;return 1;
+}
+void mouse_clear_presses(void) {g_press_read=g_press_write;}
+
 // 亚像素残差(单位 1/256 像素)
 static volatile int g_fx = 0, g_fy = 0;
 
@@ -128,7 +155,7 @@ static void mouse_feed(uint8_t b) {
         int dx = (f & 0x10) ? (int)g_rx - 256 : (int)g_rx;   // 9 位符号扩展
         int dy = (f & 0x20) ? (int)g_ry - 256 : (int)g_ry;
         mouse_apply(dx, dy);
-        g_btn = (uint8_t)(f & 7);
+        mouse_buttons((uint8_t)(f & 7));
 
         // 调试 trace: 每 TRACE_EVERY 个有效包记录一行, 在 mouse_get 中非中断输出
         if (++g_pkt_cnt % TRACE_EVERY == 0) {
@@ -228,9 +255,22 @@ static int vmmouse_enable(void) {
     return 1;
 }
 
-// 排空 VMware 绝对坐标队列, 取最后一帧更新 g_x/g_y/g_btn (绝对模式直接定位).
+static void vmmouse_apply(uint32_t buttons,uint32_t raw_x,uint32_t raw_y,uint32_t raw_z) {
+    int sw=gfx_width(),sh=gfx_height();if(sw<=0||sh<=0)return;
+    int nx=(int)(((long long)(raw_x&0xFFFF)*(sw-1))/ 0xFFFF);
+    int ny=(int)(((long long)(raw_y&0xFFFF)*(sh-1))/ 0xFFFF);
+    if(nx<0)nx=0;else if(nx>=sw)nx=sw-1;
+    if(ny<0)ny=0;else if(ny>=sh)ny=sh-1;
+    g_dx+=nx-g_x;g_dy+=ny-g_y;g_x=nx;g_y=ny;
+    int wz=(int)(raw_z&0xFFFF);if(wz&0x8000)wz-=0x10000;
+    if(wz>-64&&wz<64)g_wheel-=wz;
+    uint8_t state=(uint8_t)(((buttons&VMM_BTN_LEFT)?1:0)
+        |((buttons&VMM_BTN_RIGHT)?2:0)|((buttons&VMM_BTN_MIDDLE)?4:0));
+    mouse_buttons(state);
+}
+
+// Drain every record: latest pointer state plus every intermediate press edge.
 static void vmmouse_poll(void) {
-    int lx = -1, ly = -1, lbtn = 0;
     for (;;) {
         uint32_t status = vmware_call(VMCMD_ABSP_STATUS, 0, 0);
         if (status & VMM_ERROR) break;
@@ -241,36 +281,14 @@ static void vmmouse_poll(void) {
         uint32_t a = VMWARE_MAGIC, b = 4, c = VMCMD_ABSP_DATA, d = VMWARE_BDOOR;
         __asm__ volatile ("inl %%dx, %%eax\n"
                           : "+a"(a), "+b"(b), "+c"(c), "+d"(d));
-        uint32_t st = a;
-        lx = (int)(b & 0xFFFF);
-        ly = (int)(c & 0xFFFF);
-        // VMMouse z 为垂直滚轮增量；按有符号低 16 位解释。
-        // 注意: VMware 实际在"物理上滚"时给出负 Z，而 mouse.h 约定为"正=上滚"，
-        // 这里取负使 g_wheel 符号与硬件手势一致 (上滚为正)。
-        int wz = (int)(d & 0xFFFF);
-        if (wz & 0x8000) wz -= 0x10000;
-        if (wz > -64 && wz < 64) g_wheel -= wz;
-        lbtn = (uint8_t)(((st & VMM_BTN_LEFT)   ? 1 : 0)
-                       | (((st & VMM_BTN_RIGHT)  ? 1 : 0) << 1)
-                       | (((st & VMM_BTN_MIDDLE) ? 1 : 0) << 2));
-    }
-    if (lx >= 0) {
-        int sw = gfx_width(), sh = gfx_height();
-        if (sw <= 0 || sh <= 0) return;
-        int nx = (int)(((long long)lx * (sw - 1)) / 0xFFFF);
-        int ny = (int)(((long long)ly * (sh - 1)) / 0xFFFF);
-        if (nx < 0) nx = 0; else if (nx >= sw) nx = sw - 1;
-        if (ny < 0) ny = 0; else if (ny >= sh) ny = sh - 1;
-        g_dx += nx - g_x;                          // 供需要相对位移的消费者
-        g_dy += ny - g_y;
-        g_x = nx; g_y = ny;
-        g_btn = (uint8_t)lbtn;
+        vmmouse_apply(a,b,c,d);
     }
 }
 
 void mouse_init(void) {
     g_x = gfx_width() / 2; g_y = gfx_height() / 2;
     g_dx = 0; g_dy = 0; g_wheel = 0;
+    g_btn=0;g_abs=0;g_press_read=g_press_write=0;
     g_fx = 0; g_fy = 0;
     g_st = 0; g_pkt_cnt = 0; g_trace_pending = 0;
     // 读配置字节, 使能鼠标 IRQ12

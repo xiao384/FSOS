@@ -44,6 +44,8 @@
 void idt_init(void);
 void pic_init(void);
 void pit_init(uint32_t hz);
+// tick 语义 (g_ticks++ / GOP 呈现 / sched_request), 供 LAPIC 等替代定时源复用
+void pit_handler(void);
 
 // 中断使能/屏蔽
 void irq_enable(uint8_t irq);
@@ -51,6 +53,8 @@ void irq_disable(uint8_t irq);
 
 // 注册中断处理函数
 void irq_register(uint8_t irq, void (*handler)(void));
+// 安装任意 IDT 向量 (LAPIC 等不经 PIC 的设备)
+void idt_install_vector(uint8_t vector, void (*handler)(void));
 
 // 发送 EOI
 void pic_send_eoi(uint8_t irq);

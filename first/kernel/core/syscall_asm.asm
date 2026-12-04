@@ -25,6 +25,13 @@ syscall_entry:
     push qword [rel syscall_user_rsp]
     push r11
     push rcx
+    ; fork/clone must preserve the caller's callee-saved register state.
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
     push r9
     push r8
     push r10
@@ -34,7 +41,7 @@ syscall_entry:
     cld
 %ifdef MINGW64
     ; Seven C arguments: four registers, three stack slots, 32-byte shadow.
-    ; Nine saved words leave RSP%16=8, so reserve 56 bytes before CALL.
+    ; Fifteen saved words leave RSP%16=8, so reserve 56 bytes before CALL.
     mov rcx, rax
     mov rdx, [rsp]
     mov r8, [rsp+8]
@@ -67,6 +74,12 @@ syscall_entry:
     pop r10
     pop r8
     pop r9
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
     pop rcx
     pop r11
     pop rsp

@@ -13,6 +13,11 @@
 #include "uaccess.h"// 用户态指针校验 / 安全拷贝 (所有指针参数)
 #include "linux.h"  // linux_exec / linux_syscall (Linux 兼容层)
 #include "sysgui.h" // Phase 2: ring3 图形服务器 (窗口服务)
+#include "net_service.h"
+#include "linux_console.h"
+#include "diag_perf.h"
+#include "diag_trace.h"
+#include "diag_syscall_stat.h"
 
 // 内核栈顶 (start.asm 导出)
 extern char stack_top[];
@@ -24,10 +29,24 @@ extern char stack_top[];
 #define SYS_SPAWN_NAME  32           // ramfs 文件名缓冲 (＝RAMFS_MAX_NAME)
 #define SYS_LINUX_PATH  64           // SYS_LINUX_EXEC 路径缓冲 (扁平 FS 名字 ≤ FS_NAME_SZ)
 #define SYS_GUI_TITLE   32           // SYS_GUI_CREATE 标题缓冲 (sysgui 内部同样截 31 字节)
-#define SYS_GUI_TEXT    256          // SYS_GUI_TEXT 单次文本缓冲上限
+#define SYS_GUI_TEXT_MAX 256         // SYS_GUI_TEXT 单次文本缓冲上限；不覆盖调用号 22
 #define SYS_GUI_EV_SZ   16           // fsos_gui_event_t 大小 (u32 type + 3×i32)
 #define SYS_GUI_INFO_SZ 40           // fsos_gui_info_t 大小 (含 8 字节对齐填充)
-#define SYS_GUI_EV_MAX  32           // sysgui 事件队列深度 (EVQ_LEN)
+#define SYS_GUI_EV_MAX  32           // 单次 poll 上限；服务端队列可保留多个批次
+
+// GUI output arguments must be writable, including every page of an event
+// batch. Merely checking PG_USER would let a client overwrite its read-only
+// code through INFO/PALETTE/POLL while the kernel has CR0.WP disabled.
+static int gui_writable_buffer(void* p, unsigned long n) {
+    if (!uaccess_ok(p, n)) return 0;
+    uint64_t end = (uint64_t)(uintptr_t)p + n;
+    for (uint64_t va = (uint64_t)(uintptr_t)p & ~4095ULL; va < end; va += 4096) {
+        uint64_t flags = 0;
+        if (paging_query(va, &flags) < 0 ||
+            (flags & (PG_PRESENT | PG_USER | PG_RW)) != (PG_PRESENT | PG_USER | PG_RW)) return 0;
+    }
+    return 1;
+}
 
 // syscall entry (syscall_asm.asm) 使用的内核栈指针
 uint64_t g_syscall_kernel_rsp = 0;
@@ -69,8 +88,12 @@ void syscall_init(void) {
 
     // 2. IA32_STAR:
     //    [47:32] = 内核 CS (0x08)  -> syscall 进入时 CS=0x08, SS=0x10
-    //    [63:48] = 0x10            -> sysret 返回时 CS=0x10+16=0x23(用户代码), SS=0x10+8=0x1B(用户数据)
-    wrmsr(0xC0000081, (0x10ULL << 48) | (0x08ULL << 32));
+    //    [63:48] = 0x13            -> sysret 返回时 CS=0x13+16=0x23(用户代码, RPL3),
+    //                                 SS=0x13+8=0x1B(用户数据, RPL3)。
+    //    ⚠️ 不能填 0x10: 那样 SYSRET 得到 SS=0x10+8=0x18 (RPL=0), 而 iretq 返回 CPL3
+    //       要求 SS.RPL==3, 下一次时钟中断从 ring3 返回时会 #GP(0x18)。
+    //       SYSRET 不会为 SS 补 RPL 位, 故基址必须直接产出带 RPL3 的选择子。
+    wrmsr(0xC0000081, (0x13ULL << 48) | (0x08ULL << 32));
 
     // 3. IA32_LSTAR: syscall 入口地址
     wrmsr(0xC0000082, (uint64_t)(uintptr_t)syscall_entry);
@@ -79,8 +102,10 @@ void syscall_init(void) {
     wrmsr(0xC0000084, 0x200);
 }
 
-uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
-                        uint64_t a4, uint64_t a5, uint64_t a6) {
+static uint64_t handle_syscall_impl(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
+                             uint64_t a4, uint64_t a5, uint64_t a6) {
+    // K0-T4: syscall 单点记账 (Linux 转发前), 同一 pid 不双计。
+    perf_account(sched_current_pid(), PERF_SYSCALLS, 1);
     // Linux 兼容进程: 同一 `syscall` 指令转发到 Linux ABI 翻译层
     if (sched_current_is_linux())
         return linux_syscall(num, a1, a2, a3, a4, a5, a6);
@@ -115,6 +140,7 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             return (uint64_t)-1;
         }
         case SYS_EXIT:
+            linux_console_close(sched_current_pid());
             sched_exit();   // 标记当前线程 DEAD, 不返回
             return 0;
         case SYS_OPEN: {
@@ -136,7 +162,7 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             int len = (int)(int64_t)a3;
             if (len < 0) return (uint64_t)-1;
             if (len > RAMFS_FILE_SIZE) len = RAMFS_FILE_SIZE;
-            if (len > 0 && !uaccess_ok(buf, (unsigned long)len)) return (uint64_t)-1;
+            if (len > 0 && !uaccess_write_ok(buf, (unsigned long)len)) return (uint64_t)-1;
             int n = ramfs_read(fd, buf, len);
             return (uint64_t)(int64_t)n;
         }
@@ -164,7 +190,7 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             int len = (int)(int64_t)a2;
             if (len <= 0) return (uint64_t)-1;
             if (len > SYS_LIST_MAX) len = SYS_LIST_MAX;   // 夹住长度, 限制校验/写入规模
-            if (!uaccess_ok(buf, (unsigned long)len)) return (uint64_t)-1;
+            if (!uaccess_write_ok(buf, (unsigned long)len)) return (uint64_t)-1;
             return (uint64_t)(int64_t)ramfs_list(buf, len);
         }
         case SYS_SPAWN: {
@@ -219,6 +245,32 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             }
             return 0;
         }
+        case SYS_SHELL: {
+            int owner=sched_current_pid();
+            if (a1==0) {
+                char command[LINUX_CONSOLE_COMMAND_MAX+1];
+                const char* input=(const char*)(uintptr_t)a2;
+                long n=strnlen_user(input,sizeof command);
+                if (n<0 || copy_from_user(command,input,(unsigned long)n+1)) return (uint64_t)-14;
+                return (uint64_t)(int64_t)linux_console_command(owner,command);
+            }
+            if (a1==1) {
+                char* output=(char*)(uintptr_t)a2;
+                if (!a3 || a3>LINUX_CONSOLE_READ_MAX) return (uint64_t)-22;
+                if (!gui_writable_buffer(output,(unsigned long)a3)) return (uint64_t)-14;
+                return (uint64_t)(int64_t)linux_console_poll(owner,output,(int)a3);
+            }
+            if (a1==2) return linux_console_status(owner);
+            if (a1==3) { linux_console_cancel(owner); return 0; }
+            if (a1==4) {
+                if (a3>4096) return (uint64_t)-22;
+                const char* input=(const char*)(uintptr_t)a2;
+                if (a3 && !uaccess_ok(input,(unsigned long)a3)) return (uint64_t)-14;
+                return (uint64_t)(int64_t)linux_console_input(owner,input,(int)a3);
+            }
+            if (a1==5) return (uint64_t)(int64_t)linux_console_eof(owner);
+            return (uint64_t)-22;
+        }
         case SYS_LINUX_EXEC: {
             // linux_exec(path): 路径是用户字符串, 先拷进内核缓冲再交给 FS 层。
             const char* upath = (const char*)(uintptr_t)a1;
@@ -242,13 +294,20 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             uint64_t old_page = (cur + 0xFFF) & ~0xFFFULL;
             uint64_t new_page = (req + 0xFFF) & ~0xFFFULL;
             if (new_page >= old_page) {
-                for (uint64_t v = old_page; v < new_page; v += 0x1000) {
+                uint64_t v = old_page;
+                for (; v < new_page; v += 0x1000) {
                     uint64_t pa = pmm_alloc_frame();
-                    if (!pa) return (uint64_t)-1;
-                    if (paging_map_4k(v, pa, PG_USER | PG_RW | PG_OWNED)) {
+                    if (!pa) break;
+                    if (paging_map_4k(v, pa, PG_USER | PG_RW | PG_OWNED | PG_NX)) {
                         pmm_free_frame(pa);
-                        return (uint64_t)-1;
+                        break;
                     }
+                }
+                if (v < new_page) {
+                    // Roll back only pages acquired by this request. A failed
+                    // extension must leave both the break and PMM usage intact.
+                    while (v > old_page) { v -= 0x1000; paging_unmap_4k(v); }
+                    return (uint64_t)-1;
                 }
             } else {
                 // 收缩: 与增长同一取整口径, 保留含 req 的那一页
@@ -282,13 +341,13 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             void* evbuf = (void*)(uintptr_t)a2;
             uint32_t maxev = (uint32_t)a3;
             if (maxev > SYS_GUI_EV_MAX) maxev = SYS_GUI_EV_MAX;
-            if (maxev > 0 && !uaccess_ok(evbuf, (unsigned long)maxev * SYS_GUI_EV_SZ))
+            if (maxev > 0 && !gui_writable_buffer(evbuf, (unsigned long)maxev * SYS_GUI_EV_SZ))
                 return (uint64_t)-1;
             return (uint64_t)(int64_t)sysgui_poll((int32_t)a1, evbuf, maxev);
         }
         case SYS_GUI_INFO:
             // 输出结构 fsos_gui_info_t 固定 40 字节 (userland/fsos_gui.h)
-            if (!uaccess_ok((void*)(uintptr_t)a2, SYS_GUI_INFO_SZ)) return (uint64_t)-1;
+            if (!gui_writable_buffer((void*)(uintptr_t)a2, SYS_GUI_INFO_SZ)) return (uint64_t)-1;
             return (uint64_t)(int64_t)sysgui_info((int32_t)a1, (void*)(uintptr_t)a2);
         case SYS_GUI_DESTROY:
             return (uint64_t)(int64_t)sysgui_destroy((int32_t)a1);
@@ -296,14 +355,14 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             void* rgb = (void*)(uintptr_t)a1;
             uint32_t cnt = (uint32_t)a2;
             if (cnt > 256) cnt = 256;                    // sysgui_palette 内部上限
-            if (cnt > 0 && !uaccess_ok(rgb, (unsigned long)cnt * 3u)) return (uint64_t)-1;
+            if (cnt > 0 && !gui_writable_buffer(rgb, (unsigned long)cnt * 3u)) return (uint64_t)-1;
             return (uint64_t)(int64_t)sysgui_palette(rgb, cnt);
         }
         case SYS_GUI_TEXT: {
             // 文本是用户字符串, 先拷进内核缓冲 (sysgui_text 逐字节读到 NUL)
             const char* us = (const char*)(uintptr_t)a5;
-            char text[SYS_GUI_TEXT];
-            long tl = strnlen_user(us, (unsigned long)(SYS_GUI_TEXT - 1));
+            char text[SYS_GUI_TEXT_MAX];
+            long tl = strnlen_user(us, sizeof text);
             if (tl < 0) return (uint64_t)-1;
             if (copy_from_user(text, us, (unsigned long)tl + 1) != 0) return (uint64_t)-1;
             return (uint64_t)(int64_t)sysgui_text((int32_t)a1, (int32_t)a2, (int32_t)a3,
@@ -312,6 +371,11 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_GUI_INJECT:
             return (uint64_t)(int64_t)sysgui_inject((int32_t)a1, (int32_t)a2,
                                                     (int32_t)a3, (int32_t)a4, (int32_t)a5);
+        case SYS_GUI_RESIZE:
+            return (uint64_t)(int64_t)sysgui_resize((int32_t)a1, (int32_t)a2, (int32_t)a3);
+        case SYS_NET:
+            return (uint64_t)net_service_call(a1, (const char*)(uintptr_t)a2,
+                                             (void*)(uintptr_t)a3, a4);
         case SYS_NANOSLEEP: {
             // 阻塞睡眠 (ms = ns/1e6 向上取整), 降低 ring3 忙等 CPU 占用
             uint64_t ns = (uint64_t)a1;
@@ -323,4 +387,13 @@ uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         default:
             return (uint64_t)-1;
     }
+}
+
+// K0-T6: 分发层唯一出口记账 (汇编仍引用 handle_syscall).
+uint64_t handle_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
+                        uint64_t a4, uint64_t a5, uint64_t a6) {
+    trace_point(TRACE_SYSCALL, sched_current_pid(), num, 0);
+    uint64_t ret = handle_syscall_impl(num, a1, a2, a3, a4, a5, a6);
+    syscall_stat_note((uint32_t)num, (int64_t)ret);
+    return ret;
 }

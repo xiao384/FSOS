@@ -11,7 +11,8 @@
 //   * 标准 Linux 目录树在 vfs_init() 创建: /bin /etc /home/root /tmp /var /usr
 //     /proc /dev /sys。/dev/null /dev/zero 作为字符设备 sink 节点。
 //
-// 限制(阶段1): 文本文件为主 (复用 fs_write_in 的字符串语义); 二进制走 fs_*_bin。
+// 文件写入使用精确长度格式，保留 NUL 和 seek 空洞；兼容读取旧文本格式。
+// 当前磁盘单文件写入上限为 FS_MAX_SIZE - 4（长度前缀占 4 字节）。
 #ifndef VFS_H
 #define VFS_H
 
@@ -67,6 +68,7 @@ typedef int64_t ssize_t;
 #define VFS_ENOENT  -2
 #define VFS_EACCES  -13
 #define VFS_EEXIST  -17
+#define VFS_EXDEV   -18
 #define VFS_ENOTDIR -20
 #define VFS_EISDIR  -21
 #define VFS_EBADF   -9
@@ -74,6 +76,7 @@ typedef int64_t ssize_t;
 #define VFS_ENOSPC  -28
 #define VFS_EMFILE  -24
 #define VFS_EIO     -5
+#define VFS_EFBIG   -27
 #define VFS_ENOTEMPTY -39
 #define VFS_ENAMETOOLONG -36
 
@@ -123,6 +126,7 @@ int      vfs_chmod(const char* cwd, const char* path, int mode);
 int      vfs_access(const char* cwd, const char* path, int mode);
 int      vfs_unlink(const char* cwd, const char* path);
 int      vfs_rmdir(const char* cwd, const char* path);
+// Cross-directory rename currently returns VFS_EXDEV without changing either directory.
 int      vfs_rename(const char* cwd, const char* oldp, const char* newp);
 // 改变当前目录: 成功把新绝对路径写入 newcwd(容量 cwdcap), 返回 0
 int      vfs_chdir(const char* cwd, char* newcwd, size_t cwdcap, const char* path);

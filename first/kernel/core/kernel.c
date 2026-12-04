@@ -17,20 +17,42 @@
 #include "syscall.h"
 #include "paging.h"
 #include "pmm.h"        // 物理页帧分配器 (Linuxulator 等用户内存分配)
+#include "mm_watermark.h"   // K1-T2: 内存水位与 OOM
+#include "arch_timer.h"     // K2-T3: 定时源探测
+#include "sec_wx.h"         // K3-T2: W^X 策略
 #include "sched.h"
 #include "elf.h"
 #include "linux.h"
 #include "vfs.h"
+#include "vfs_mount.h"      // K4-T4 全局挂载表
+#include "vfs_quota.h"      // K4-T5 配额阈值
+#include "diag_dump_read.h" // K4-T1 转储读回
+#include "blkdev.h"         // M0-T4 块设备抽象
+#include "part.h"           // M0-T5 分区表解析
 #include "hello_elf.h"
 #include "hello_c_elf.h"   // 由 tools/build_userland.py 生成的用户态程序 (Phase 1)
 #include "gui_demo_elf.h"  // Phase 2: ring3 GUI 客户端
 #include "terminal_elf.h"  // Phase 2 收尾: ring3 终端 (迁移后的内置 App)
 #include "sysgui.h"        // Phase 2: 内核图形服务器
+#include "linux_blob.h"    // T6.5: Chrome 资产清单来源
+#include "linux_ld.h"      // T6.5: 动态装载上下文
+#include "x11_server.h"    // T6.5: 内置 X11 服务器
+#include "x11_channel.h"   // T6.5: X11 显示通道泵
+#include "port.h"          // P0.7: 端口命名空间
 #include "ramfs.h"
-#include "syslog.h"     // 内核日志/审计
+#include "syslog.h"
+#include "init_stage.h"     // 内核日志/审计
 #include "config.h"     // 系统配置
 #include "watchdog.h"   // 看门狗/故障监测
 #include "crypto.h"     // 数据加密 (供应用层使用)
+
+// P0.7: port.c 的弱钩子在此被强符号覆盖, 使 [PORT] 事件行进入日志与串口
+static void serial_puts(const char* s);
+void port_platform_log(int level, const char* msg) {
+    syslog(level, "%s", msg);
+    serial_puts((char*)msg);
+    serial_puts("\r\n");
+}
 
 // 串口输出 (便于 -nographic 无窗口验证)
 // 初始化 COM1: 9600 8N1, 使能 FIFO, 关闭 IRQ。
@@ -120,15 +142,35 @@ __attribute__((noreturn))
 void kernel_main(void* multiboot_info) {
     (void)multiboot_info;
 
+    int selftest_failed = 0;
+
     serial_init();
     serial_puts("kernel_main: init kernel heap\r\n");
+    init_stage_begin(INIT_STAGE_HEAP);
     kheap_init();            // 先初始化堆: gfx_init (vga 驱动) 需 kmalloc 分配后台缓冲
+    init_stage_end(INIT_STAGE_HEAP);
     serial_puts("kernel_main: init GDT/TSS (user segments)\r\n");
+    init_stage_begin(INIT_STAGE_GDT_SYSCALL);
     gdt_init();              // 用户态 GDT 段 + TSS (ring3/syscall 地基)
     serial_puts("kernel_main: init syscall mechanism\r\n");
     syscall_init();          // syscall/sysret + MSR 配置
+    init_stage_end(INIT_STAGE_GDT_SYSCALL);
     serial_puts("kernel_main: init paging\r\n");
+    init_stage_begin(INIT_STAGE_PAGING);
     paging_init();           // 页表抽象层 (阶段 1)
+    init_stage_end(INIT_STAGE_PAGING);
+    // K3-T2: 注册 W^X 策略（NXE/WP 由 K3-T1 在引导期置位）
+    paging_set_wx_policy(wx_check);
+    // W^X 启用: 用户 ELF 现为 RX(5)+RW(6) 双段, elf_load 两遍加载收敛权限,
+    // 代码页可执行不可写, 数据页可写不可执行 (NX)。
+    if (wx_init(1) != 0) serial_puts("[degrade] feature=wx reason=unsupported\r\n");
+    {
+        char wxb[64];
+        wx_status(wxb, sizeof wxb);
+        serial_puts("[sec] ");
+        serial_puts(wxb);
+    }
+    init_stage_begin(INIT_STAGE_PMM);
     pmm_init();              // 物理页帧分配器 (用户进程物理内存)
 
     // 读取引导器 e820 检测到的真实物理内存总量 (存于低内存 0x6420/0x6424, 4GB 恒等映射)。
@@ -146,9 +188,23 @@ void kernel_main(void* multiboot_info) {
         if (total < 64ULL * 1024 * 1024) total = 256ULL * 1024 * 1024;  // 检测失败: 回退默认值
         pmm_set_phys_total(total);
     }
+    init_stage_end(INIT_STAGE_PMM);
+    mm_watermark_init(pmm_total_frames());
 
     serial_puts("kernel_main: init drivers\r\n");
+    init_stage_begin(INIT_STAGE_DRIVERS);
     drv_init_all();          // 注册并自动初始化全部内置驱动 (vga/kb/mouse/ata/serial/idt/pic/pit)
+    init_stage_end(INIT_STAGE_DRIVERS);
+    blkdev_init();           // M0-T4: ATA 块设备抽象（不加缓存）
+    blkdev_selftest();       // 真实读 LBA0，只读不改镜像
+    part_selftest();         // M0-T5: 分区表探测（raw/mbr/gpt）
+    timer_init();            // K2-T3: HPET/LAPIC 探测; 默认 PIT 驱动调度
+#if defined(FSOS_TIMER_LAPIC) && FSOS_TIMER_LAPIC
+    // 可选: 编译期启用 LAPIC 周期定时器 (需 BIOS/UEFI 提供可用 LAPIC)。
+    // 失败时保持 PIT, 不会双源 tick。
+    if (timer_use_lapic() != 0)
+        serial_puts("[degrade] feature=lapic-timer reason=init-failed; using PIT\r\n");
+#endif
 
     // ---- 安装路由: 目标盘无 "PSB1" 标记则进入图形安装器, 装完重启 (不返回) ----
     {
@@ -175,7 +231,16 @@ void kernel_main(void* multiboot_info) {
     { static const char demo_txt[] = "hello from FSOS ramfs!\n";
       ramfs_load("hello.txt", demo_txt, (int)(sizeof(demo_txt) - 1)); }
     serial_puts("kernel_main: init scheduler (stage 2)\r\n");
+    init_stage_begin(INIT_STAGE_SCHED);
     sched_init();            // 抢占式内核线程调度器
+    init_stage_end(INIT_STAGE_SCHED);
+    // T6.5: Chrome 资产清单 / 动态装载 / X11 通道 (清单缺失仅告警, 不阻断启动)
+    serial_puts("kernel_main: init chrome assets + x11 channel\r\n");
+    if (linux_blob_manifest_load() != 0)
+        syslog(SYSLOG_WARN, "[kernel] Chrome 资产清单缺失/损坏, 运行时降级");
+    linux_ld_reset();
+    x11_server_init();
+    x11_channel_init();
     serial_puts("kernel_main: init language runtimes\r\n");
     lang_init();          // 注册 Python/C/C++/Java 运行时 (惰性, 不启动)
 #ifdef FSOS_SCHED_SELFTEST
@@ -191,15 +256,28 @@ void kernel_main(void* multiboot_info) {
 
     // Linux 风格 VFS (阶段1): 在扁平磁盘 FS 之上建立 /bin /etc /home/root 等标准树
     serial_puts("kernel_main: init VFS (Linux-style)\r\n");
+    init_stage_begin(INIT_STAGE_VFS);
     vfs_init();
+    init_stage_end(INIT_STAGE_VFS);
+    // K4-T1/T4/T5: 转储自检 / 空挂载表 / 配额阈值（依赖未冻结时明确降级）
+    vfs_mount_init();
+    vfs_quota_init();
+    dump_scan();
 
     // ---- 三大支柱核心子系统初始化 (安全/稳定/自由度) ----
     serial_puts("kernel_main: init config/syslog/watchdog\r\n");
+    init_stage_begin(INIT_STAGE_CONFIG_SYSLOG);
     config_init();              // 自由度: 加载 /etc/fsos.conf
+    mm_watermark_reload();      // K1-T2: 水位来源 /etc/fsos.conf
     syslog_init();              // 稳定/安全: 环形日志
     watchdog_init();            // 稳定: 故障监测
+    init_stage_end(INIT_STAGE_CONFIG_SYSLOG);
     sysgui_init();              // Phase 2: ring3 图形服务器
+    port_init();                // P0.7: 端口命名空间 (101..65535 网络 / 1..100 控制 / 1 终端)
     syslog(SYSLOG_INFO, "FSOS: kernel boot complete, config=%d keys", config_count());
+    // K3-T6: 可选能力未实施（D-Q7），只登记状态, 不伪造熵/CR3 证据。
+    serial_puts("[sec] kaslr=off reason=non-pic\r\n");
+    serial_puts("[sec] kpti=off\r\n");
 
     // 网络: 绑定已注册的网卡 (drv_init_all 里枚举 PCI 得到 e1000) 并起协议栈
     {
@@ -233,15 +311,10 @@ void kernel_main(void* multiboot_info) {
         serial_puts(pass ? "vfs: SELFTEST PASS\r\n" : "vfs: SELFTEST FAIL\r\n");
     }
 
-    // Linux 兼容 shell 自检 (管道/重定向/环境变量/原生命令) -> 串口
-    {
-        extern void term_shell_selftest(void);
-        extern char g_selftest_log[];
-        term_shell_selftest();
-        serial_puts("---- shell selftest ----\r\n");
-        serial_puts(g_selftest_log);
-        serial_puts("------------------------\r\n");
-    }
+    // 旧 mini-shell 自检同步捕获输出，不能测试现在的异步 BusyBox 接口。
+    // 此处尚未开中断：启动进程后立即读输出会误报失败，后续命令还会
+    // 污染第一个进程的 stdin。BusyBox 功能应在调度运行后单独验收。
+    serial_puts("[shell-selftest] status=skip reason=legacy-sync-shell-retired\r\n");
     // Linuxulator 自检保持关闭: 它依赖 ring3 用户页表的正确性 (页帧/共享页),
     // 原先因 ring3 用户页表缺陷导致 #GP/#PF 停机而暂停。本轮内存/页表修复
     // (pmm 真实位图帧取代内核堆伪帧 + clone 逐页复制用户页 + elf 共享页去重)
@@ -251,10 +324,11 @@ void kernel_main(void* multiboot_info) {
 
     // 阶段 3 / Phase 2: 启动 ring3 用户进程 (各自独立地址空间 + 独立内核栈)。
     // 用户态异常由 idt_dispatch 做故障隔离 (只杀进程, 不拖垮内核)。
+    // 注: 开机只跑"非可视"的 CLI 自测 (跑完即退出), 不自动弹出任何窗口。
+    //   gui_demo / terminal 这类会创建可见窗口的 ring3 程序改为由桌面图标/菜单
+    //   按需启动, 避免开机就出现多个无关窗口、并减少后台每帧 commit 带来的卡顿。
     serial_puts("kernel_main: launch ring3 userland programs\r\n");
-    launch_ring3("userland", hello_c_elf, hello_c_elf_size);   // CLI: 堆/文件/spawn/wait
-    launch_ring3("gui_demo", gui_demo_elf, gui_demo_elf_size); // Phase 2: ring3 GUI 客户端
-    kernel_spawn_userland("terminal");                         // Phase 2 收尾: ring3 终端 (与桌面"终端"图标同一路径)
+    launch_ring3("userland", hello_c_elf, hello_c_elf_size);   // CLI: 堆/文件/spawn/wait (非可视, 跑完退出)
 
 
     serial_puts("kernel_main: enter GUI\r\n");
@@ -268,11 +342,19 @@ void kernel_main(void* multiboot_info) {
         volatile uint32_t* p = (volatile uint32_t*)(uintptr_t)0x7A00;
         *p = 0x424F4F54;   // 'BOOT'
     }
-    // 权威启动哨兵: bootcheck.py 抓 COM1 即可判定内核已到达 GUI, 比 RAM 魔数可靠。
-    serial_puts("FSOS_BOOT_OK\r\n");
-
-    // 开中断
+    // 保持原来的安全开中断边界：驱动、调度、服务与用户进程均已初始化。
     __asm__ volatile("sti");
+
+    // K0-T3: 在安全 STI 之后检测真实 PIT IRQ tick, 保留哨兵前的阻塞门禁。
+    // 自检内部不自行开中断；移到这里避免把尚未启用的 IRQ0 误判为超时。
+    {
+        extern int selftest_run(void);
+        selftest_failed = (selftest_run() != 0);
+        if (selftest_failed) serial_puts("kernel_main: SELFTEST BLOCKED\r\n");
+    }
+
+    // 权威启动哨兵: bootcheck.py 抓 COM1 即可判定内核已到达 GUI, 比 RAM 魔数可靠。
+    if (!selftest_failed) serial_puts("FSOS_BOOT_OK\r\n");
 
     // 图形化登录 + 用户管理
     app_run();

@@ -37,7 +37,9 @@ global _start
 extern KERNEL_MAIN               ; C 入口
 
 _start:
-    ; 此时由自定义引导扇区进入 64 位长模式
+    ; Firmware may return with IF/DF set. No usable IDT exists yet.
+    cli
+    cld
     mov rsp, stack_top
 
     ; 清零 BSS 段 —— 用 stosq 按 8 字节清零
@@ -62,7 +64,7 @@ _start:
     ;   CR4.OSFXSR = bit 9, CR4.OSXMMEXCPT = bit 10
     ;   CR0.MP = bit 1, CR0.EM = bit 2 (清 0)
     mov rax, cr0
-    and rax, 0xFFFFFFFFFFFFFFF9  ; EM=0, MP=0
+    and rax, ~0xC               ; EM=0, TS=0 before the first FPU/SSE instruction
     or  rax, 0x2                 ; MP=1
     mov cr0, rax
     mov rax, cr4

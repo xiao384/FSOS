@@ -9,7 +9,9 @@ extern idt_dispatch
 extern g_exc_cr2
 extern g_exc_frame
 extern g_exc_gpr
+extern g_iret_dbg
 extern sched_tick_isr          ; 阶段 2: 调度钩子
+extern lapic_timer_handler     ; LAPIC 周期定时器 C 入口
 
 ; 宏: 无错误码的异常/IRQ (64 位异常栈: [RIP, CS, RFLAGS, RSP, SS])
 ; 入栈后: [vector, dummy, RIP, CS, RFLAGS, RSP, SS]
@@ -89,6 +91,43 @@ IRQ 12
 IRQ 13
 IRQ 14
 IRQ 15
+
+; LAPIC 定时器向量 0xF0: 不经过 PIC, 直接调 C handler 后 iretq。
+; 保存/恢复全部通用寄存器, 与 isr_common 的 ABI 一致。
+global lapic_timer_isr
+lapic_timer_isr:
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    call lapic_timer_handler
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
 
 isr_common:
     ; 保存全部通用寄存器 (15 个)
@@ -196,4 +235,22 @@ isr_common:
     pop rax
 
     add rsp, 16      ; 清理 vector + dummy/error code
+    ; 捕获 iretq 目标帧 (供异常诊断): [rsp+0]=RIP [rsp+8]=CS [rsp+16]=RFLAGS [rsp+24]=RSP [rsp+32]=SS
+    ; 注意 1: NASM 中分号是注释起始, 每条语句必须单独成行。
+    ; 注意 2: 此处 15 个通用寄存器已全部弹回, 它们都属于被中断的上下文, 一个都不能破坏!
+    ;         因此必须先把 rax 压栈保护, 用它做临时寄存器时按 +8 修正偏移, 最后 pop 还原。
+    ;         否则每次中断返回都会覆盖被中断代码的 RAX —— 典型后果: 目标地址寄存器
+    ;         被反复打回小值, 清零/拷贝循环耗时从毫秒级膨胀到分钟级 (表现为"卡死")。
+    push rax
+    mov rax, [rsp + 8]      ; 原 [rsp+0] = RIP
+    mov [rel g_iret_dbg + 0], rax
+    mov rax, [rsp + 16]     ; 原 [rsp+8] = CS
+    mov [rel g_iret_dbg + 8], rax
+    mov rax, [rsp + 24]     ; 原 [rsp+16] = RFLAGS
+    mov [rel g_iret_dbg + 16], rax
+    mov rax, [rsp + 32]     ; 原 [rsp+24] = RSP
+    mov [rel g_iret_dbg + 24], rax
+    mov rax, [rsp + 40]     ; 原 [rsp+32] = SS
+    mov [rel g_iret_dbg + 32], rax
+    pop rax
     iretq

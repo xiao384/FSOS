@@ -35,7 +35,14 @@ typedef struct {
     uint8_t  ui_mode;      // 0=dark, 1=light
     uint8_t  ui_accent;    // 0..3
     uint8_t  ui_effects;   // bit0=animation, bit1=reduced motion, bit2=transparency
-    uint8_t  pad[473];     // 包含尾部对齐后恰好一个 512 字节扇区
+    uint8_t  dock_version; // 0xD1 = valid ordered pinned application IDs
+    uint8_t  dock_count;
+    uint8_t  dock_apps[16];
+    // pad[0..1] = UI 缩放千分比 (1000/1250/1500/2000; 0=未设置按 1000)。
+    // 用两个 uint8_t 存储避免对齐填充, 保持 sysconf_t 512B ABI 与所有字段偏移不变。
+    uint8_t  ui_scale_lo;
+    uint8_t  ui_scale_hi;
+    uint8_t  pad[453];     // 包含尾部对齐后恰好一个 512 字节扇区
 } sysconf_t;
 
 // 开发软件选择
@@ -51,6 +58,11 @@ int      sysconf_save(void);
 // 显示偏好保存失败时恢复内存中的原值，不影响其他设置。
 int      sysconf_save_disp(uint16_t w, uint16_t h, uint8_t bpp);
 int      sysconf_save_ui(uint8_t mode, uint8_t accent, uint8_t effects);
+// UI 缩放千分比: 0=未设置(按1000), 1000/1250/1500/2000。写失败回滚。
+int      sysconf_ui_scale(void);
+int      sysconf_save_ui_scale(int permille);
+// Ordered app IDs 0..15, unique; failed writes restore the previous preference.
+int      sysconf_save_dock(const uint8_t* apps, int count);
 // 开发软件选择读写
 int      sysconf_dev_app(void);
 void     sysconf_set_dev_app(int v);

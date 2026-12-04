@@ -13,6 +13,7 @@
 // UEFI 无 int10h 时 0xB0000 (VGA/MMIO 窗口) 读回的字形不可靠, 改用内核内置字体
 // (boot/uefi/font8x8.h 的 g_font8x8[96][8], 按 ch-0x20 索引), BIOS/UEFI 路径一致。
 #include "boot/uefi/font8x8.h"
+#include "idt.h"         // get_ticks() (ms): [perf] 首帧/翻页采样
 
 // VBE 信息结构 (boot.asm 写入物理 0x6400)
 #define VBE_INFO 0x6400UL
@@ -117,10 +118,13 @@ const uint32_t gfx_palette_ext[GFX_COLORS_EXT] = {
 };
 static uint32_t g_ui_colors[GFX_COLORS_EXT];
 static int g_ui_color_count;
+static uint32_t g_idx_lut[256];      // 索引->后台缓冲像素值 LUT (gfx_blit_idx 快速路径)
+static int      g_idx_lut_ok = 0;
 void gfx_set_ui_palette(const uint32_t* colors, int count) {
     if(!colors || count<0 || count>GFX_COLORS_EXT)return;
     for(int i=0;i<count;i++)g_ui_colors[i]=colors[i]&0xffffffu;
     g_ui_color_count=count;
+    g_idx_lut_ok = 0;   // 索引->像素 LUT 失效 (见 gfx_blit_idx)
 }
 // UI indices resolve through the active theme without a driver-to-GUI dependency.
 static inline uint32_t palette_color(uint8_t idx) {
@@ -134,6 +138,7 @@ static int      g_lfb = 0;
 static int      g_w = 0, g_h = 0, g_pitch = 0, g_bpp = 0, g_bpp_bytes = 0;
 static uint8_t  g_rshift = 16, g_gshift = 8, g_bshift = 0, g_rsize = 8;
 static uint8_t* g_back = 0;        // 后台缓冲 (内核堆)
+static size_t   g_back_need = 0;   // 后台缓冲字节数 (同尺寸重入时复用)
 static void*    g_front = 0;       // 前台物理帧缓冲
 static int      g_font_scale = 1;  // 字体缩放 (VBE LFB 按屏高 2/3/4; mode13h 与 GOP 原生=1)
 
@@ -145,6 +150,7 @@ static int g_buf_w = 0, g_buf_h = 0, g_buf_pitch = 0;
 static int g_scale = 1;            // 逻辑像素 -> 原生像素倍数 (所有路径恒为 1)
 static int g_off_x = 0, g_off_y = 0; // 逻辑坐标系在原生缓冲中的居中偏移 (恒为 0)
 static int g_native = 0;           // 1 = UEFI GOP 原生 32bpp 路径 (present 不再镜像放大)
+static int g_gop_path = 0;         // 1 = 本次启动走 UEFI GOP (g_native 在 LFB 路径也为 1)
 
 // ---- 脏区局部重绘: 绘制裁剪框 ----
 // 逻辑坐标裁剪框(闭区间); 同时推导原生(后台缓冲)坐标裁剪框。
@@ -296,17 +302,38 @@ static void mode13_init(void) {
     }
 }
 
+// 串口调试输出原语前置声明 (定义见文件下方; gfx_setup_backbuffer 诊断需要)
+void gfx_ser_str(const char* s);
+static void gfx_ser_hex(uint32_t v);
+
 // 分配后台缓冲 (可安全地重复调用)
 static void gfx_setup_backbuffer(void) {
     size_t need = (size_t)g_buf_h * g_buf_pitch;
-    // 二次调用 (如切换显示路径/分辨率) 时先释放旧缓冲: 既避免泄漏, 也避免
-    // g_back 指向已失效的内存。旧的缓冲一旦释放, g_back 必须立刻置 0,
-    // 这样分配失败时调用方靠 g_back==NULL 就能识别出来。
-    if (g_back) { kfree(g_back); g_back = 0; }
+    // 同尺寸重入 (例如桌面启动时再次设定显示模式, 分辨率未变):
+    // 直接复用现有缓冲、原地清屏, 不再 kfree+kmalloc。
+    // 历史故障 (实机现象: 先没有界面, 随后 VMware 直接关闭虚拟 CPU):
+    // 每次重入都释放 16MB 再重新分配, 第二次分配没能复用刚释放的旧块
+    // (堆元数据已被踩), 清零新块时把相邻的内核栈一起清掉, 于是调度器切回
+    // 那些线程时 iret 到全零栈帧 -> 整机 #GP。
+    if (g_back && need == g_back_need) {
+        for (size_t i = 0; i < need; i++) g_back[i] = 0;
+        return;
+    }
+    // 几何变化 (切换显示路径/分辨率) 时才真的重建: 先释放旧缓冲, 既避免泄漏,
+    // 也避免 g_back 指向已失效的内存。释放后 g_back 立刻置 0, 这样分配失败时
+    // 调用方靠 g_back==NULL 就能识别出来。
+    if (g_back) { kfree(g_back); g_back = 0; g_back_need = 0; }
     if (need == 0) return;               // 几何非法, 调用方检测 g_back==NULL
+    gfx_ser_str("[gfx] bb need="); gfx_ser_hex((uint32_t)need);
+    gfx_ser_str(" kheap_used="); gfx_ser_hex((uint32_t)kheap_used());
+    gfx_ser_str(" kheap_free="); gfx_ser_hex((uint32_t)kheap_free_total());
+    gfx_ser_str("\r\n");
     g_back = (uint8_t*)kmalloc(need);
+    gfx_ser_str("[gfx] bb ptr="); gfx_ser_hex((uint32_t)(uintptr_t)g_back); gfx_ser_str("\r\n");
     if (!g_back) return;                 // 分配失败, 调用方检测 g_back==NULL
+    g_back_need = need;
     for (size_t i = 0; i < need; i++) g_back[i] = 0;
+    gfx_ser_str("[gfx] bb zeroed\r\n");
 }
 
 // 后台缓冲是全部绘制路径的前提 (put_px / put_px_real / alpha_blend_native /
@@ -400,6 +427,14 @@ static void gfx_ser_hex(uint32_t v) {
     gfx_ser_putc('0'); gfx_ser_putc('x');
     for (int i = 28; i >= 0; i -= 4) gfx_ser_putc("0123456789ABCDEF"[(v >> i) & 0xF]);
 }
+// 十进制输出 (display status 行要求 req/act/cand 为十进制)。
+static void gfx_ser_dec(uint32_t v) {
+    char buf[10];
+    int i = 0;
+    if (v == 0) { gfx_ser_putc('0'); return; }
+    while (v && i < (int)sizeof(buf)) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i > 0) gfx_ser_putc(buf[--i]);
+}
 
 // 无任何可用显示路径时的最后兜底 (见上方前置声明): 串口留证后停机。
 static void gfx_fatal_no_backbuffer(void) {
@@ -410,6 +445,20 @@ static void gfx_fatal_no_backbuffer(void) {
 
 static gfx_mode_t g_mode_table[GFX_MODE_MAX];
 static int g_mode_count = 0;
+
+// 升序去重排序: 保证设置页导航顺序在重启/兜底追加后仍稳定 (P1.2)。
+static void gfx_mode_sort(void) {
+    for (int i = 1; i < g_mode_count; i++) {
+        gfx_mode_t m = g_mode_table[i];
+        int j = i;
+        while (j > 0 && (g_mode_table[j-1].width > m.width ||
+              (g_mode_table[j-1].width == m.width && g_mode_table[j-1].height > m.height))) {
+            g_mode_table[j] = g_mode_table[j-1];
+            j--;
+        }
+        g_mode_table[j] = m;
+    }
+}
 
 static void gfx_mode_table_init(void) {
     g_mode_count = 0;
@@ -427,18 +476,30 @@ static void gfx_mode_table_init(void) {
         if(!duplicate) g_mode_table[g_mode_count++]=m;
     }
     // Stable ascending dimensions keep Settings navigation predictable after reboot.
-    for(int i=1;i<g_mode_count;i++) {
-        gfx_mode_t m=g_mode_table[i]; int j=i;
-        while(j>0 && (g_mode_table[j-1].width>m.width ||
-              (g_mode_table[j-1].width==m.width && g_mode_table[j-1].height>m.height))) {
-            g_mode_table[j]=g_mode_table[j-1];j--;
-        }
-        g_mode_table[j]=m;
+    gfx_mode_sort();
+}
+
+// GOP 路径候选为空时用当前原生模式兜底 (只写内核 BSS, 不回写 0x6500)。
+int gfx_mode_add_current(void) {
+    if (g_mode_count >= GFX_MODE_MAX) return -1;
+    for (int i = 0; i < g_mode_count; i++) {
+        if (g_mode_table[i].width == (uint16_t)g_w &&
+            g_mode_table[i].height == (uint16_t)g_h)
+            return i;
     }
+    g_mode_table[g_mode_count].mode_id = 0xFFFF;
+    g_mode_table[g_mode_count].width = (uint16_t)g_w;
+    g_mode_table[g_mode_count].height = (uint16_t)g_h;
+    g_mode_table[g_mode_count].bpp = (uint8_t)g_bpp;
+    g_mode_table[g_mode_count].reserved = 0;
+    g_mode_count++;
+    gfx_mode_sort();
+    return gfx_mode_current();
 }
 
 void gfx_init(void) {
     g_mode_count = 0;
+    g_gop_path = 0;
     // 探测 VBE LFB 信息 (loader.asm vbe_setup 写入 0x6400, magic 'VBE2')。
     // 严格校验 magic + 几何, 避免未初始化垃圾值误入 LFB 路径。
     const vbe_info_t* vi = (const vbe_info_t*)(uintptr_t)VBE_INFO;
@@ -462,6 +523,7 @@ void gfx_init(void) {
             gfx_ser_str(" front="); gfx_ser_hex((uint32_t)(uintptr_t)g_front);
             gfx_ser_str("\r\n");
             gfx_mode_table_init();
+            gfx_display_report();
             return;
         }
         gfx_ser_str("[gfx] LFB init failed, trying next path\r\n");
@@ -483,9 +545,10 @@ void gfx_init(void) {
             // 旧的 "font_scale=0x2" 日志是假的。GOP 原生路径下逻辑坐标 == 物理坐标,
             // 文本放大由 theme/CJK 层按最近邻块拷贝完成。
             gfx_ser_str("[gfx] activating GOP native path ");
-            gfx_ser_hex((uint32_t)logical_w); gfx_ser_putc('x'); gfx_ser_hex((uint32_t)logical_h);
+            gfx_ser_dec((uint32_t)logical_w); gfx_ser_putc('x'); gfx_ser_dec((uint32_t)logical_h);
             gfx_ser_str("\r\n");
             g_native = 1;
+            g_gop_path = 1;
             g_lfb = 1;
             g_w = logical_w; g_h = logical_h;
             g_buf_w = (int)gi->width;
@@ -501,14 +564,23 @@ void gfx_init(void) {
             g_off_x = 0;
             g_off_y = 0;
             gfx_setup_backbuffer();
+            gfx_mode_table_init();
+            if (g_mode_count == 0) gfx_mode_add_current();
+            gfx_ser_str("[gfx] mode candidates=");
+            gfx_ser_dec((uint32_t)g_mode_count);
+            gfx_ser_str("\r\n");
+            gfx_ser_str("[gfx] gop path done\r\n");
             if (!g_back) {
                 // 大屏后台缓冲很大 (2560x1600x4 ≈ 16MB), kmalloc 完全可能失败。
                 // 绝不能带着 g_back==NULL 继续: 首次绘制即 NULL 解引用 -> 内核 #PF。
                 gfx_ser_str("[gfx] GOP backbuffer alloc failed, falling back to mode13h\r\n");
                 gfx_init_mode13();   // 内部再失败会打印 FATAL 并停机
+                gfx_display_report();
                 return;
             }
             // GOP does not publish the BIOS VBE table at 0x6500.
+            gfx_display_report();
+            gfx_ser_str("[disp] safe mode: unsupported on UEFI path\r\n");
             return;
         }
     }
@@ -516,6 +588,7 @@ void gfx_init(void) {
     gfx_ser_str("[gfx] falling back to mode13h\r\n");
     // 回退 mode13h 320x200x256 (QEMU/VMware 均安全)
     gfx_init_mode13();
+    gfx_display_report();
 }
 
 int gfx_mode_count(void) { return g_mode_count; }
@@ -536,7 +609,145 @@ int gfx_mode_current(void) {
     return -1;
 }
 
+// 精确匹配宽高, 用于保存前确认"该模式仍在当前会话可用列表内"。
+int gfx_mode_find(uint16_t w, uint16_t h) {
+    for (int i = 0; i < g_mode_count; i++) {
+        if (g_mode_table[i].width == w && g_mode_table[i].height == h)
+            return i;
+    }
+    return -1;
+}
+
+// 最小可用模式: 先比面积, 再比宽、高, 不依赖列表顺序 (确定性)。
+int gfx_mode_pick_smallest(void) {
+    if (g_mode_count == 0) return -1;
+    int best = 0;
+    for (int i = 1; i < g_mode_count; i++) {
+        int area = (int)g_mode_table[i].width * (int)g_mode_table[i].height;
+        int best_area = (int)g_mode_table[best].width * (int)g_mode_table[best].height;
+        if (area < best_area ||
+            (area == best_area && g_mode_table[i].width < g_mode_table[best].width) ||
+            (area == best_area && g_mode_table[i].width == g_mode_table[best].width &&
+             g_mode_table[i].height < g_mode_table[best].height))
+            best = i;
+    }
+    return best;
+}
+
+// 推荐模式 (Q9): 1920x1080 优先; 否则 <=1920x1080 中面积最大, 同面积优先 16:9;
+// 没有 <=1920x1080 候选时退回最小可用; 空集合 -> -1。
+int gfx_mode_recommend(void) {
+    if (g_mode_count == 0) return -1;
+    for (int i = 0; i < g_mode_count; i++) {
+        if (g_mode_table[i].width == GFX_TARGET_W &&
+            g_mode_table[i].height == GFX_TARGET_H) return i;
+    }
+    int largest = -1, largest_area = -1, largest_169 = 0;
+    for (int i = 0; i < g_mode_count; i++) {
+        int w = (int)g_mode_table[i].width, h = (int)g_mode_table[i].height;
+        if (w > GFX_TARGET_W || h > GFX_TARGET_H) continue;
+        int area = w * h;
+        int is169 = (w * 9 >= h * 16 - 8 && w * 9 <= h * 16 + 8);
+        if (area > largest_area) {
+            largest_area = area; largest = i; largest_169 = is169;
+        } else if (area == largest_area && is169 && !largest_169) {
+            largest = i; largest_169 = 1;
+        }
+    }
+    return largest >= 0 ? largest : gfx_mode_pick_smallest();
+}
+
+// 目标模式是否缺失 (设置页 NOT_PROVIDED 条目使用, 避免业务层复制 1920/1080 规则)。
+int gfx_mode_target_missing(gfx_mode_t* out) {
+    if (gfx_mode_find((uint16_t)GFX_TARGET_W, (uint16_t)GFX_TARGET_H) >= 0) return 0;
+    if (out) {
+        out->mode_id = 0;
+        out->width = (uint16_t)GFX_TARGET_W;
+        out->height = (uint16_t)GFX_TARGET_H;
+        out->bpp = 32;
+        out->reserved = 0;
+    }
+    return 1;
+}
+
 int gfx_mode_runtime_switchable(void) { return 0; }
+
+static const char* disp_path_name(uint8_t path) {
+    switch (path) {
+    case GFX_PATH_GOP: return "GOP";
+    case GFX_PATH_VBE: return "VBE";
+    default:           return "MODE13H";
+    }
+}
+
+static const char* disp_src_name(uint8_t src) {
+    switch (src) {
+    case GFX_SRC_SAVED: return "saved";
+    case GFX_SRC_SHIFT: return "safe";
+    default:            return "default";
+    }
+}
+
+static const char* disp_reason_name(uint8_t reason) {
+    switch (reason) {
+    case GFX_REASON_NOT_PROVIDED:       return "not_provided";
+    case GFX_REASON_NO_CANDIDATES:      return "no_candidates";
+    case GFX_REASON_NO_CANDIDATES_BIOS: return "no_candidates_bios";
+    case GFX_REASON_SAVED_INVALID:      return "saved_invalid";
+    case GFX_REASON_SAFE:               return "safe";
+    default:                            return "ok";
+    }
+}
+
+void gfx_display_status(gfx_display_status_t* out) {
+    if (!out) return;
+    const disp_boot_t* db = (const disp_boot_t*)(uintptr_t)DISP_BOOT_ADDR;
+    out->path = (uint8_t)(g_gop_path ? GFX_PATH_GOP
+                                   : (g_lfb ? GFX_PATH_VBE : GFX_PATH_MODE13H));
+    out->act_w = (uint16_t)g_w;
+    out->act_h = (uint16_t)g_h;
+    out->cand_count = (uint16_t)g_mode_count;
+    out->reserved = 0;
+    if (db->magic == DISP_BOOT_MAGIC) {
+        out->req_w = db->req_w;
+        out->req_h = db->req_h;
+        out->src = db->src;
+        out->reason = db->reason;
+    } else {
+        out->req_w = out->act_w;
+        out->req_h = out->act_h;
+        out->src = GFX_SRC_DEFAULT;
+        out->reason = GFX_REASON_OK;
+    }
+    // P2.7 固定优先级: safe > no_candidates > saved_invalid > not_provided > ok
+    if (out->src == GFX_SRC_SHIFT) {
+        out->reason = GFX_REASON_SAFE;
+    } else if (g_mode_count == 0 || gfx_mode_current() < 0) {
+        out->reason = GFX_REASON_NO_CANDIDATES;
+    } else if (out->req_w &&
+               (out->req_w != out->act_w || out->req_h != out->act_h)) {
+        if (out->reason == GFX_REASON_OK)
+            out->reason = GFX_REASON_NOT_PROVIDED;
+    }
+    out->safe_mode = (out->src == GFX_SRC_SHIFT) ? 1 : 0;
+}
+
+void gfx_display_report(void) {
+    gfx_display_status_t s;
+    gfx_display_status(&s);
+    gfx_ser_str("[disp] path="); gfx_ser_str(disp_path_name(s.path));
+    gfx_ser_str(" req=");        gfx_ser_dec(s.req_w);
+    gfx_ser_putc('x');           gfx_ser_dec(s.req_h);
+    gfx_ser_str(" act=");        gfx_ser_dec(s.act_w);
+    gfx_ser_putc('x');           gfx_ser_dec(s.act_h);
+    gfx_ser_str(" src=");        gfx_ser_str(disp_src_name(s.src));
+    gfx_ser_str(" reason=");     gfx_ser_str(disp_reason_name(s.reason));
+    gfx_ser_str(" cand=");       gfx_ser_dec(s.cand_count);
+    gfx_ser_str(" safe=");       gfx_ser_dec(s.safe_mode);
+    gfx_ser_str("\r\n");
+    if (s.src == GFX_SRC_SHIFT)
+        gfx_ser_str("[disp] safe mode: saved preference ignored\r\n");
+}
 
 int gfx_width(void)  { return g_w; }
 int gfx_height(void) { return g_h; }
@@ -544,6 +755,7 @@ int gfx_is_lfb(void) { return g_lfb; }
 
 // ---- 真彩接口 ----
 void gfx_clear_rgb(uint8_t r, uint8_t g, uint8_t b) {
+    if (g_clip_on) { gfx_fill_rgb(0, 0, g_w - 1, g_h - 1, r, g, b); return; }
     uint32_t px = pack_rgb(r, g, b);
     size_t n = (size_t)g_buf_h * g_buf_pitch;
     if (g_bpp_bytes == 4) { uint32_t* p = (uint32_t*)g_back; for (size_t i = 0; i < n/4; i++) p[i] = px; }
@@ -559,7 +771,8 @@ void gfx_fill_rgb(int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t 
     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
     if (x1 >= g_w) x1 = g_w - 1; if (y1 >= g_h) y1 = g_h - 1;
     if (x1 < x0 || y1 < y0) return;
-    if (g_clip_on && g_clip_x1 >= g_clip_x0) {   // 脏区局部重绘: 逻辑矩形与裁剪框求交
+    if (g_clip_on) {
+        if (g_clip_x1 < g_clip_x0) return;   // 脏区局部重绘: 逻辑矩形与裁剪框求交
         if (x0 < g_clip_x0) x0 = g_clip_x0;
         if (y0 < g_clip_y0) y0 = g_clip_y0;
         if (x1 > g_clip_x1) x1 = g_clip_x1;
@@ -844,6 +1057,7 @@ static inline void idx_to_rgb(uint8_t idx, uint8_t* r, uint8_t* g, uint8_t* b) {
     *b = (b6 * 255u + 31u) / 63u;
 }
 void gfx_clear_idx(uint8_t idx) {
+    if (g_clip_on) { gfx_fill_idx(0, 0, g_w - 1, g_h - 1, idx); return; }
     if (g_lfb) { uint8_t r, g, b; idx_to_rgb(idx, &r, &g, &b); gfx_clear_rgb(r, g, b); return; }
     size_t n = (size_t)g_h * g_pitch;
     for (size_t i = 0; i < n; i++) g_back[i] = idx;
@@ -866,7 +1080,8 @@ void gfx_fill_idx(int x0, int y0, int x1, int y1, uint8_t idx) {
     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
     if (x1 >= g_w) x1 = g_w - 1; if (y1 >= g_h) y1 = g_h - 1;
     if (x1 < x0 || y1 < y0) return;
-    if (g_clip_on && g_clip_x1 >= g_clip_x0) {   // 脏区局部重绘 (mode13h 路径)
+    if (g_clip_on) {
+        if (g_clip_x1 < g_clip_x0) return;   // 脏区局部重绘 (mode13h 路径)
         if (x0 < g_clip_x0) x0 = g_clip_x0;
         if (y0 < g_clip_y0) y0 = g_clip_y0;
         if (x1 > g_clip_x1) x1 = g_clip_x1;
@@ -882,6 +1097,56 @@ void gfx_rect_idx(int x0, int y0, int x1, int y1, uint8_t idx) {
     gfx_fill_idx(x0, y1, x1, y1, idx);
     gfx_fill_idx(x0, y0, x0, y1, idx);
     gfx_fill_idx(x1, y0, x1, y1, idx);
+}
+
+// ---- 索引位图整块 blit (字形缓存专用快速路径) ----
+// 调色板转换每索引只做一次 (256 项 LUT, UI 调色板更新时失效), 行内直接写后台缓冲,
+// 替代"每像素 idx_to_rgb + pack_rgb + put_px"的调用链 —— 文本密集界面 (终端/编辑器/
+// 菜单) 的重绘开销由此下降一个数量级。像素写语义与 put_px 一致 (裁剪/边界/位深)。
+void gfx_blit_idx(int x, int y, int w, int h, const uint8_t* idx) {
+    if (!g_back || !idx || w <= 0 || h <= 0) return;
+    if (g_scale != 1) {                    // 逻辑->原生缩放 (当前路径恒为 1): 退化为逐像素
+        for (int dy = 0; dy < h; dy++)
+            for (int dx = 0; dx < w; dx++)
+                gfx_pixel_idx(x + dx, y + dy, idx[dy * w + dx]);
+        return;
+    }
+    if (g_bpp_bytes != 1 && !g_idx_lut_ok) {   // LFB: 预展开调色板 (与 idx_to_rgb+pack_rgb 等价)
+        for (int i = 0; i < 256; i++) {
+            uint8_t r, g, b;
+            idx_to_rgb((uint8_t)i, &r, &g, &b);
+            g_idx_lut[i] = pack_rgb(r, g, b);
+        }
+        g_idx_lut_ok = 1;
+    }
+    for (int dy = 0; dy < h; dy++) {
+        int yy = y + dy;
+        if (yy < 0 || yy >= g_buf_h) continue;
+        if (g_clip_on) {                                // 原生 scale=1: 逻辑框==原生框, Y 也裁剪
+            if (g_clip_y1 < g_clip_y0) return;          // 空裁剪框: 整块跳过
+            if (yy < g_clip_y0 || yy > g_clip_y1) continue;
+        }
+        int sx = x, ex = x + w - 1;
+        if (sx < 0) sx = 0;
+        if (ex >= g_buf_w) ex = g_buf_w - 1;
+        if (g_clip_on) {
+            if (g_clip_x1 < g_clip_x0) return;          // 空裁剪框: 整块跳过
+            if (sx < g_clip_x0) sx = g_clip_x0;
+            if (ex > g_clip_x1) ex = g_clip_x1;
+        }
+        if (ex < sx) continue;
+        const uint8_t* src = idx + (size_t)dy * w + (sx - x);
+        uint8_t* dst = g_back + (size_t)yy * g_buf_pitch + (size_t)sx * g_bpp_bytes;
+        if (g_bpp_bytes == 4) {
+            uint32_t* d = (uint32_t*)(void*)dst;
+            for (int xx = sx; xx <= ex; xx++) *d++ = g_idx_lut[*src++];
+        } else if (g_bpp_bytes == 2) {
+            uint16_t* d = (uint16_t*)(void*)dst;
+            for (int xx = sx; xx <= ex; xx++) *d++ = (uint16_t)g_idx_lut[*src++];
+        } else {
+            for (int xx = sx; xx <= ex; xx++) *dst++ = *src++;
+        }
+    }
 }
 
 // ---- 圆角矩形原语 (ui_polish) ----
@@ -1020,6 +1285,80 @@ static uint8_t rgb_to_idx(uint8_t r, uint8_t g, uint8_t b) {
     return (uint8_t)best;
 }
 
+// desktop_perf_fix T4: 后台缓冲单行填充 (供 scroll 空出行回填)
+static void scroll_fill_row(int y, int x0, int x1, uint32_t px) {
+    if (y < 0 || y >= g_buf_h) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 >= g_buf_w) x1 = g_buf_w - 1;
+    if (x0 > x1) return;
+    uint8_t* row = g_back + (size_t)y * g_buf_pitch;
+    int n = x1 - x0 + 1;
+    if (g_bpp_bytes == 4) {
+        uint32_t* p = (uint32_t*)(row + (size_t)x0 * 4);
+        for (int i = 0; i < n; i++) p[i] = (uint32_t)px;
+    } else if (g_bpp_bytes == 2) {
+        uint16_t* p = (uint16_t*)(row + (size_t)x0 * 2);
+        for (int i = 0; i < n; i++) p[i] = (uint16_t)px;
+    } else {
+        uint8_t* p = row + (size_t)x0;
+        for (int i = 0; i < n; i++) p[i] = (uint8_t)px;
+    }
+}
+
+// desktop_perf_fix T4: 后台缓冲单行拷贝 (源/目标为不同行, 不重叠; 供 scroll 平移)
+static void scroll_copy_row(int dr, int sy, int x0, int n) {
+    uint8_t* dst = g_back + (size_t)dr * g_buf_pitch + (size_t)x0 * g_bpp_bytes;
+    const uint8_t* src = g_back + (size_t)sy * g_buf_pitch + (size_t)x0 * g_bpp_bytes;
+    if (g_bpp_bytes == 4) {
+        uint32_t* d = (uint32_t*)dst; const uint32_t* s = (const uint32_t*)src;
+        for (int i = 0; i < n; i++) d[i] = s[i];
+    } else if (g_bpp_bytes == 2) {
+        uint16_t* d = (uint16_t*)dst; const uint16_t* s = (const uint16_t*)src;
+        for (int i = 0; i < n; i++) d[i] = s[i];
+    } else {
+        for (int i = 0; i < n; i++) dst[i] = src[i];
+    }
+}
+
+// desktop_perf_fix T4: 后台缓冲原地行平移核心 (idx/rgb 共用)
+// dy>0 内容下移 dy 行 (顶部空出), dy<0 内容上移 |dy| 行 (底部空出)
+static void gfx_scroll_core(int x, int y, int w, int h, int dy, uint32_t px) {
+    if (g_scale != 1) return;
+    if (w <= 0 || h <= 0 || dy == 0) return;
+    if (dy >= h || dy <= -h) {                          // 全部移出 -> 整块填充
+        for (int ry = y; ry < y + h; ry++) scroll_fill_row(ry, x, x + w - 1, px);
+        return;
+    }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_buf_w) w = g_buf_w - x;
+    if (y + h > g_buf_h) h = g_buf_h - y;
+    if (w <= 0 || h <= 0) return;
+    int x0 = x, x1 = x + w - 1;
+    if (dy > 0) {
+        for (int sy = y + h - 1 - dy, dr = y + h - 1; sy >= y; sy--, dr--)
+            scroll_copy_row(dr, sy, x0, w);
+        for (int ry = y; ry < y + dy; ry++) scroll_fill_row(ry, x0, x1, px);
+    } else {
+        int ady = -dy;
+        for (int sy = y + ady, dr = y; sy < y + h; sy++, dr++)
+            scroll_copy_row(dr, sy, x0, w);
+        for (int ry = y + h - ady; ry < y + h; ry++) scroll_fill_row(ry, x0, x1, px);
+    }
+}
+
+void gfx_scroll_idx(int x, int y, int w, int h, int dy, uint8_t bg) {
+    uint32_t c = gfx_palette[bg % GFX_COLORS];
+    uint8_t r = (uint8_t)(((c >> 16) & 0x3F) * 255 / 63);
+    uint8_t g = (uint8_t)(((c >> 8) & 0x3F) * 255 / 63);
+    uint8_t b = (uint8_t)((c & 0x3F) * 255 / 63);
+    gfx_scroll_core(x, y, w, h, dy, pack_rgb(r, g, b));
+}
+
+void gfx_scroll_rgb(int x, int y, int w, int h, int dy, uint8_t r, uint8_t g, uint8_t b) {
+    gfx_scroll_core(x, y, w, h, dy, pack_rgb(r, g, b));
+}
+
 // 原生像素覆盖混合: 读后台缓冲当前像素, 按 cov (0..256) 混合前景色写回
 static inline void alpha_blend_native(int rx, int ry, uint8_t r, uint8_t g, uint8_t b, int cov) {
     if (rx < 0 || ry < 0 || rx >= g_buf_w || ry >= g_buf_h) return;
@@ -1065,7 +1404,8 @@ void gfx_fill_rgb_alpha(int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, ui
     if (!g_lfb) { if (a >= 128) gfx_fill_idx(x0, y0, x1, y1, rgb_to_idx(r, g, b)); return; }
     if (a <= 0) return;
     if (a > 256) a = 256;
-    if (g_clip_on && g_clip_x1 >= g_clip_x0) {   // 脏区局部重绘: 逻辑矩形与裁剪框求交
+    if (g_clip_on) {
+        if (g_clip_x1 < g_clip_x0) return;   // 脏区局部重绘: 逻辑矩形与裁剪框求交
         if (x0 < g_clip_x0) x0 = g_clip_x0;
         if (y0 < g_clip_y0) y0 = g_clip_y0;
         if (x1 > g_clip_x1) x1 = g_clip_x1;
@@ -1085,7 +1425,9 @@ void gfx_fill_round_rgb_alpha(int x0, int y0, int x1, int y1, int rad,
     if (!g_lfb) { if (a >= 128) gfx_fill_round_idx(x0, y0, x1, y1, rad, rgb_to_idx(r, g, b)); return; }
     if (a <= 0) return;
     if (a > 256) a = 256;
-    if (g_clip_on && g_clip_x1 >= g_clip_x0) {   // 脏区局部重绘: 逻辑矩形与裁剪框求交
+    int shape_x0=x0, shape_y0=y0, shape_x1=x1, shape_y1=y1;
+    if (g_clip_on) {
+        if (g_clip_x1 < g_clip_x0) return;   // 脏区局部重绘: 逻辑矩形与裁剪框求交
         if (x0 < g_clip_x0) x0 = g_clip_x0;
         if (y0 < g_clip_y0) y0 = g_clip_y0;
         if (x1 > g_clip_x1) x1 = g_clip_x1;
@@ -1093,11 +1435,11 @@ void gfx_fill_round_rgb_alpha(int x0, int y0, int x1, int y1, int rad,
         if (x1 < x0 || y1 < y0) return;
     }
     if (rad <= 0) { gfx_fill_rgb_alpha(x0, y0, x1, y1, r, g, b, a); return; }
-    int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    int w = shape_x1 - shape_x0 + 1, h = shape_y1 - shape_y0 + 1;
     int m = w < h ? w : h;
     if (rad > m / 2) rad = m / 2;
     int r2 = rad * rad;
-    int cxl = x0 + rad, cxr = x1 - rad, cyt = y0 + rad, cyb = y1 - rad;
+    int cxl = shape_x0 + rad, cxr = shape_x1 - rad, cyt = shape_y0 + rad, cyb = shape_y1 - rad;
     for (int y = y0; y <= y1; y++) {
         int inTop = y < cyt, inBot = y > cyb;
         for (int x = x0; x <= x1; x++) {
@@ -1115,6 +1457,7 @@ void gfx_fill_round_rgb_alpha(int x0, int y0, int x1, int y1, int rad,
 // 8bpp 路径下为空实现 (调用方走降级分支)。使用可分离两遍盒式模糊 (水平+垂直)。
 void gfx_blur_rgb(int x0, int y0, int x1, int y1, int radius) {
     if (!g_lfb || g_bpp_bytes != 4) return;  // 仅 LFB 32bpp
+    if (g_clip_on && !gfx_clip_intersects(x0,y0,x1,y1)) return;
     if (radius <= 0) return;
     if (radius > 8) radius = 8;
     if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
@@ -1178,7 +1521,9 @@ void gfx_blur_rgb(int x0, int y0, int x1, int y1, int radius) {
         }
         for (int y = 0; y < h; y++) {
             uint32_t* px = (uint32_t*)(g_back + (size_t)(y + y0) * g_buf_pitch);
-            px[x0 + x] = pack_rgb((uint8_t)(sumR / cnt), (uint8_t)(sumG / cnt), (uint8_t)(sumB / cnt));
+            if (!g_clip_on || (x0+x>=g_clip_x0 && x0+x<=g_clip_x1 &&
+                               y0+y>=g_clip_y0 && y0+y<=g_clip_y1))
+                px[x0 + x] = pack_rgb((uint8_t)(sumR / cnt), (uint8_t)(sumG / cnt), (uint8_t)(sumB / cnt));
             int yOut = y - radius;
             int yIn  = y + radius + 1;
             if (yOut >= 0) {
@@ -1260,7 +1605,8 @@ void gfx_disc_aa(int cx, int cy, int rr, uint8_t r, uint8_t g, uint8_t b) {
         uint8_t idx = rgb_to_idx(r, g, b);
         int r2 = rr * rr;
         int y0 = -rr, y1 = rr, x0 = -rr, x1 = rr;
-        if (g_clip_on && g_clip_x1 >= g_clip_x0) {   // 循环级裁剪 (mode13h)
+        if (g_clip_on) {
+        if (g_clip_x1 < g_clip_x0) return;   // 循环级裁剪 (mode13h)
             int cy0 = g_clip_y0 - cy, cy1 = g_clip_y1 - cy;
             int cx0 = g_clip_x0 - cx, cx1 = g_clip_x1 - cx;
             if (y0 < cy0) y0 = cy0; if (y1 > cy1) y1 = cy1;
@@ -1275,7 +1621,8 @@ void gfx_disc_aa(int cx, int cy, int rr, uint8_t r, uint8_t g, uint8_t b) {
     int r2 = rr * rr;
     int r2o = (rr + 1) * (rr + 1);
     int y0 = -rr - 1, y1 = rr + 1, x0 = -rr - 1, x1 = rr + 1;
-    if (g_clip_on && g_clip_x1 >= g_clip_x0) {   // 循环级裁剪: 仅遍历与裁剪框相交区域
+    if (g_clip_on) {
+        if (g_clip_x1 < g_clip_x0) return;   // 循环级裁剪: 仅遍历与裁剪框相交区域
         int cy0 = g_clip_y0 - cy, cy1 = g_clip_y1 - cy;
         int cx0 = g_clip_x0 - cx, cx1 = g_clip_x1 - cx;
         if (y0 < cy0) y0 = cy0; if (y1 > cy1) y1 = cy1;
@@ -1496,6 +1843,11 @@ static int gfx_wall_cache_build(const uint16_t* src, int sw, int sh, int dw, int
                                 int top_h, int bot_h, int top_a, int bot_a,
                                 uint8_t mr, uint8_t mg, uint8_t mb) {
     g_wall_cache = (uint32_t*)kmalloc((size_t)dw * (size_t)dh * 4u);
+    gfx_ser_str("[wall] build dw="); gfx_ser_hex((uint32_t)dw);
+    gfx_ser_str(" dh="); gfx_ser_hex((uint32_t)dh);
+    gfx_ser_str(" bytes="); gfx_ser_hex((uint32_t)((size_t)dw * (size_t)dh * 4u));
+    gfx_ser_str(" ptr="); gfx_ser_hex((uint32_t)(uintptr_t)g_wall_cache);
+    gfx_ser_str("\r\n");
     if (!g_wall_cache) return 0;
     g_wall_cw = dw; g_wall_ch = dh; g_wall_src = src; g_wall_sw = sw; g_wall_sh = sh;
 
@@ -1560,12 +1912,20 @@ int gfx_desktop_wallpaper_present(const uint16_t* src, int sw, int sh,
     }
     // 脏区局部重绘: 仅拷贝裁剪框覆盖的行/列 (其余区域保留上一帧正确内容)
     int y0 = 0, y1 = dh - 1, x0 = 0, x1 = dw - 1;
-    if (g_clip_on && g_nclip_x1 >= g_nclip_x0) {
+    if (g_clip_on) {
+        if (g_nclip_x1 < g_nclip_x0) return 1;
         if (g_nclip_y0 > y0) y0 = g_nclip_y0;
         if (g_nclip_y1 < y1) y1 = g_nclip_y1;
         if (g_nclip_x0 > x0) x0 = g_nclip_x0;
         if (g_nclip_x1 < x1) x1 = g_nclip_x1;
         if (y1 < y0 || x1 < x0) return 1;
+    }
+    // 防御: 裁剪框与缓存尺寸必须自洽, 否则跳过本帧拷贝。
+    // 若 g_wall_cache 被堆踩坏 (指针仍在但指向已释放/邻近内核栈的内存), 这里
+    // 用缓存尺寸做一次自洽校验, 避免把野指针喂给下面的逐行拷贝 (内核 #PF)。
+    if (y0 < 0 || y1 >= dh || x0 < 0 || x1 >= dw ||
+        g_wall_cw != dw || g_wall_ch != dh || !g_wall_cache || !g_back) {
+        return 1;
     }
     for (int y = y0; y <= y1; y++) {
         uint32_t* d = (uint32_t*)(g_back + (size_t)y * g_buf_pitch);
@@ -1607,39 +1967,62 @@ void gfx_blit_rgb565_cover(const uint16_t* src, int sw, int sh, int dw, int dh) 
     }
 }
 
-void gfx_flip(void) {
-    // 后台 -> 前台, 行级脏拷贝: 逐行比较, 只有相对前台变化了的行才拷贝.
-    // (静止桌面与前台完全一致 -> 全程零写屏, 消除闪烁与撕裂;
-    //  鼠标指针移动/窗口动画只改写其影响的行 -> 写放大从整屏降到几 KB,
-    //  VM/TCG 下每帧开销大减, wm 循环更快, 指针移动更稳更跟手.)
+// Present completed damage without reading the slow device framebuffer.
+// g_back is authoritative. Copying only the changed rectangle also keeps
+// unrelated pixels stable when a cursor or one text row changes.
+static void flip_native_rect(int x0, int y0, int x1, int y1) {
     if (!g_back || !g_front || g_buf_w <= 0 || g_buf_h <= 0) return;
-    const size_t rb = (size_t)g_buf_pitch;   // 每行字节数 (实际缓冲跨度)
-    uint8_t* f = (uint8_t*)g_front;
-    const uint8_t* b = (const uint8_t*)g_back;
-    if (rb & 3u) {   // 非 4 字节对齐: 退回逐字节 (罕见)
-        for (int y = 0; y < g_buf_h; y++) {
-            uint8_t* r0 = f + (size_t)y * rb;
-            const uint8_t* r1 = b + (size_t)y * rb;
-            int same = 1;
-            for (size_t i = 0; i < rb; i++)
-                if (r0[i] != r1[i]) { same = 0; break; }
-            if (same) continue;
-            for (size_t i = 0; i < rb; i++) r0[i] = r1[i];
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 >= g_buf_w) x1 = g_buf_w - 1;
+    if (y1 >= g_buf_h) y1 = g_buf_h - 1;
+    if (x0 > x1 || y0 > y1) return;
+    size_t offset = (size_t)x0 * g_bpp_bytes;
+    size_t bytes = (size_t)(x1 - x0 + 1) * g_bpp_bytes;
+    for (int y = y0; y <= y1; y++) {
+        volatile uint8_t* dst = (volatile uint8_t*)g_front + (size_t)y * g_buf_pitch + offset;
+        const uint8_t* src = g_back + (size_t)y * g_buf_pitch + offset;
+        if ((((uintptr_t)dst | (uintptr_t)src | bytes) & 3u) == 0) {
+            volatile uint32_t* d = (volatile uint32_t*)dst;
+            const uint32_t* s = (const uint32_t*)src;
+            for (size_t i = 0; i < bytes / 4; i++) d[i] = s[i];
+        } else {
+            for (size_t i = 0; i < bytes; i++) dst[i] = src[i];
         }
-        return;
-    }
-    // 以 32 位字比较/拷贝: 比较循环迭代次数降为 1/4 (TCG 下整帧开销显著下降)
-    const size_t words = rb >> 2;
-    for (int y = 0; y < g_buf_h; y++) {
-        uint32_t* r0 = (uint32_t*)(f + (size_t)y * rb);
-        const uint32_t* r1 = (const uint32_t*)(b + (size_t)y * rb);
-        int same = 1;
-        for (size_t i = 0; i < words; i++)
-            if (r0[i] != r1[i]) { same = 0; break; }
-        if (same) continue;
-        for (size_t i = 0; i < words; i++) r0[i] = r1[i];
     }
 }
+void gfx_flip_rect(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0 || g_scale <= 0) return;
+    int64_t right = (int64_t)x + w, bottom = (int64_t)y + h;
+    if (right <= 0 || bottom <= 0 || x >= g_w || y >= g_h) return;
+    if (x < 0) x = 0; if (y < 0) y = 0;
+    if (right > g_w) right = g_w; if (bottom > g_h) bottom = g_h;
+    flip_native_rect(x * g_scale + g_off_x, y * g_scale + g_off_y,
+                     (int)right * g_scale - 1 + g_off_x,
+                     (int)bottom * g_scale - 1 + g_off_y);
+}
+void gfx_flip(void) {
+#ifdef GFX_HOST_TEST
+    flip_native_rect(0, 0, g_buf_w - 1, g_buf_h - 1);
+#else
+    // P2.6: 首帧输出一次, 之后每 64 次翻页输出一次 (节流, 避免拖慢渲染)。
+    uint32_t t0 = get_ticks();
+    flip_native_rect(0, 0, g_buf_w - 1, g_buf_h - 1);
+    uint32_t dt = get_ticks() - t0;
+    static int s_first_frame = 0;
+    static uint32_t s_flip_count = 0;
+    if (!s_first_frame) {
+        s_first_frame = 1;
+        gfx_ser_str("[perf] first_frame_ms=");
+        gfx_ser_dec(dt);
+        gfx_ser_str("\r\n");
+    } else if ((++s_flip_count & 63u) == 0u) {
+        gfx_ser_str("[perf] flip_ms=");
+        gfx_ser_dec(dt);
+        gfx_ser_str("\r\n");
+    }
+#endif
+}
+void gfx_flip_rows(int y0, int y1) { flip_native_rect(0, y0, g_buf_w - 1, y1); }
 
 // ================= UEFI (GOP) 帧缓冲呈现 =================
 // UEFI 固件把虚拟显卡置于 GOP 线性帧缓冲模式, legacy VGA (0xA0000/0xB8000)

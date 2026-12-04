@@ -33,6 +33,9 @@
 #define SYS_GUI_TEXT   22  // gui_text(win,x,y,color,str) -> 0 (用内核字体在表面上渲染透明文本)
 #define SYS_GUI_INJECT 23  // gui_inject(win,type,a,b,c) -> 0 (测试: 经服务器向客户端入队事件)
 #define SYS_NANOSLEEP  24  // nanosleep(ns)             -> 0 (阻塞睡眠, 降低忙等 CPU)
+#define SYS_NET        25  // net(op,input,output,cap)  -> bytes or negative error
+#define SYS_GUI_RESIZE 26  // gui_resize(win,w,h)        -> 0 (重分配客户区表面)
+#define SYS_SHELL      27  // own terminal: command/read/status/cancel
 
 // 初始化: 启用 IA32_EFER.SCE, 配置 IA32_STAR/IA32_LSTAR/IA32_SFMASK
 void syscall_init(void);

@@ -37,6 +37,8 @@ typedef struct {
 #define ET_EXEC   2
 #define EM_X86_64 0x3E
 #define PT_LOAD   1
+#define PT_INTERP 3    // P1: 动态链接器路径 (ld-linux)
+#define PT_DYNAMIC 2   // P1: 动态段
 
 int elf_validate(const void* elf_data, size_t size) {
     if (!elf_data || size < sizeof(elf64_ehdr_t)) return -1;
@@ -96,6 +98,12 @@ uint64_t elf_load(const void* elf_data, size_t size) {
     // 避免写向未映射地址 (内核 #PF)。
     uint64_t prev_lo = 0, prev_hi = 0;
 
+    // W^X 两遍加载: 第一遍全部按 RW 映射以便内核在 CR0.WP=1 下写入用户页;
+    // 第二遍把只读段 (无 PF_W) 重映射为 不可写+可执行 (清 PG_RW, 保持无 PG_NX)。
+    // 记录只读段的页范围 (最多 8 段, 与典型 ELF 一致; 超限时放弃加固保持 RW)。
+    uint64_t ro_pages[16][2];
+    int ro_count = 0;
+
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
         const elf64_phdr_t* seg = &ph[i];
         if (seg->p_type != PT_LOAD) continue;
@@ -117,10 +125,14 @@ uint64_t elf_load(const void* elf_data, size_t size) {
         for (uint64_t v = page_start; v < end; v += 0x1000) {
             uint64_t pa = pmm_alloc_frame();
             if (!pa) return 0;
-            if (paging_map_4k(v, pa, PG_USER | PG_RW | PG_OWNED)) {
+            // 第一遍统一按 RW 映射 (内核需在 WP=1 下拷贝); 权限在第二遍收敛。
+            // 历史单段 p_flags=7 全程 RW (兼容), 交付镜像用 RX(5)+RW(6) 双段。
+            if (paging_map_4k(v, pa, PG_USER | PG_RW | PG_NX | PG_OWNED)) {
                 pmm_free_frame(pa);
                 return 0;
             }
+            if (!(seg->p_flags & 2) && ro_count < 16)
+                ro_pages[ro_count][0] = v, ro_pages[ro_count][1] = pa, ro_count++;
         }
         // 记录本段涉及且已映射的页区间 (复用来的页 + 新映射的页)。
         // 循环没有执行时 end <= page_start, 区间退化为复用页的终点。
@@ -143,6 +155,13 @@ uint64_t elf_load(const void* elf_data, size_t size) {
             uint8_t* zd = (uint8_t*)(uintptr_t)zfrom;
             for (uint64_t j = 0; j < end - zfrom; j++) zd[j] = 0;
         }
+
+    }
+
+    // 第二遍: 只读段收敛为 RX (清 PG_RW 防写, 清 PG_NX 允许执行)。
+    // paging_map_4k 同 pa 重映射不会释放帧 (paging.c:201), 安全。
+    for (int i = 0; i < ro_count; i++) {
+        paging_map_4k(ro_pages[i][0], ro_pages[i][1], PG_USER | PG_OWNED);
     }
 
     return eh->e_entry;

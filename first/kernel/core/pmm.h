@@ -27,3 +27,8 @@ uint64_t phys_mem_used_bytes(void);    // 内核镜像 + 堆 + 已分配物理�
 uint64_t pmm_allocated_bytes(void);    // 已分配给用户进程的物理帧字节数
 
 #endif // PMM_H
+
+uint64_t pmm_total_frames(void);   /* K0-T10: 可分配帧总数 (ceiling) */
+uint64_t pmm_free_frames(void);    /* K0-T10: 当前空闲帧数 (ref==0 且非保留窗口) */
+uint64_t pmm_pagetable_frames(void);        /* K1-T6: 页表节点占用的帧数 */
+uint64_t pmm_alloc_frames_since_boot(void); /* K1-T6: 启动以来交出的帧数 */

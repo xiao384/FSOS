@@ -31,6 +31,7 @@ int  pci_find(uint16_t vendor, uint16_t device, pci_dev_t* out);
 uint64_t pci_bar(const pci_dev_t* dev, int index, int* is_io, uint32_t* size);
 
 // 使能 Memory Space + IO Space + Bus Master (DMA)
-void pci_enable_device(const pci_dev_t* dev);
+// 返回 0 成功; -EBUSY = BAR/IRQ 与已登记设备冲突; -ENOSPC = 资源表满。
+int pci_enable_device(const pci_dev_t* dev);
 
 #endif // PCI_H

@@ -4,6 +4,7 @@
 #include "vga.h"
 #include "io.h"
 #include "gfx.h"       // gfx_font_scale() / gfx_scale()
+#include "serial.h"    // 调试打印
 
 #include <stddef.h>
 // UEFI 无 int10h 时 0xB0000 (VGA/MMIO 窗口) 读回的字形不可靠, 改用内核内置字体
@@ -22,8 +23,11 @@ static void check_font(void) {
 
 void vga_init(void) {
     gfx_init();            // 统一显示初始化: VBE LFB (640x480x32) 或回退 mode13h
+    serial_debug_puts("[vga] gfx_init returned\r\n");
     check_font();
+    serial_debug_puts("[vga] font checked\r\n");
     vga_clear(COL_BLUE);
+    serial_debug_puts("[vga] cleared\r\n");
 }
 
 void vga_clear(uint8_t color) {

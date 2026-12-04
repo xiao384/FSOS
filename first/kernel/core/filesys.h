@@ -62,6 +62,10 @@ int  fs_stats(int* used_entries, int* used_sectors);
 int  fs_list_in(uint32_t dir_lba, char names[][FS_NAME_SZ], uint8_t types[], int max);
 int  fs_read_in(uint32_t dir_lba, const char* name, char* buf, int cap);
 int  fs_write_in(uint32_t dir_lba, const char* name, const char* data);
+// 精确复制已有文件的磁盘表示（保留二进制长度前缀及所有有效扇区）。
+// 目标必须不存在；返回 0 表示数据和目录项均写入并读回校验成功。
+// -1 源不存在/不是文件/名称非法，-2 I/O 或目录损坏，-3 目标存在/目录满，-4 数据区满。
+int  fs_copy_in(uint32_t src_dir, const char* src_name, uint32_t dst_dir, const char* dst_name);
 int  fs_remove_in(uint32_t dir_lba, const char* name);
 int  fs_rename_in(uint32_t dir_lba, const char* old, const char* new);
 int  fs_size_in(uint32_t dir_lba, const char* name);

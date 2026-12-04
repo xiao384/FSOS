@@ -12,6 +12,16 @@ typedef struct {
     uint8_t present;     // 初始化是否成功 (1=已启用)
 } mouse_state_t;
 
+/* Presses survive repeated state reads and a release in the same GUI frame. */
+typedef struct {
+    int x, y;
+    uint32_t timestamp;
+    uint8_t buttons;        // Newly pressed bits: 1=left, 2=right, 4=middle.
+} mouse_press_t;
+#define MOUSE_PRESS_CAPACITY 64
+int mouse_take_press(mouse_press_t* out);
+void mouse_clear_presses(void);
+
 // 初始化 i8042 + 鼠标, 注册 IRQ12 并使能
 void mouse_init(void);
 // 读取当前状态, 并清零累计位移 dx/dy

@@ -53,7 +53,9 @@ static int alt_pressed = 0;
 static int gui_pressed = 0;
 
 // ---- 按键环形缓冲 (中断写入, 用户读取) ----
-#define KB_BUF_SIZE 64
+// 256: 突发输入 (VNC/连发) 下两帧间隔内可积压的按键全部可缓冲, 配合事件泵
+// 一次排空, 避免驱动层静默丢键 (旧值 64 在满速连发时会溢出)。
+#define KB_BUF_SIZE 256
 static volatile int  g_kb_buf[KB_BUF_SIZE];
 static volatile int g_kb_modbuf[KB_BUF_SIZE];
 static int g_key_mods;
@@ -177,6 +179,9 @@ static void kb_irq_handler(void) {
 }
 
 int kb_mods(void) { return g_key_mods; }
+void kb_set_event_mods(int mods) {
+    g_key_mods=mods&(KB_MOD_SHIFT|KB_MOD_CTRL|KB_MOD_ALT|KB_MOD_GUI);
+}
 
 void kb_init(void) {
     shift_pressed = 0;

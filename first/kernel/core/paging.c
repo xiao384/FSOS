@@ -19,24 +19,37 @@ typedef uint64_t pte_t;
 static uint64_t s_cr3 = 0;
 #define PAGE_ADDR_MASK 0x000FFFFFFFFFF000ULL
 
+static uint64_t s_table_bytes = 0;
+static wx_policy_fn s_wx_policy;
+
+void paging_set_wx_policy(wx_policy_fn fn) { s_wx_policy = fn; }
+
 static uint64_t* alloc_table(void) {
     uintptr_t raw = (uintptr_t)kmalloc(8192);
     if (!raw) return 0;
     uint64_t* p = (uint64_t*)((raw + sizeof(uintptr_t) + 0xFFF) & ~0xFFFULL);
     ((uintptr_t*)p)[-1] = raw;
     for (int i = 0; i < 512; i++) p[i] = 0;
+    s_table_bytes += 4096;
     return p;
 }
+
+static uint64_t s_owned_released = 0;
+static uint64_t s_table_released = 0;
 
 static void free_table(uint64_t* table, int level) {
     for (int i = 0; i < 512; i++) {
         uint64_t e = table[i];
         if ((e & PG_PRESENT) && level < 3 && !(e & PG_PS))
             free_table((uint64_t*)(uintptr_t)(e & PAGE_ADDR_MASK), level + 1);
-        else if ((e & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) && level == 3)
+        else if ((e & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) && level == 3) {
             pmm_free_frame(e & PAGE_ADDR_MASK);
+            s_owned_released++;
+        }
     }
     kfree((void*)((uintptr_t*)table)[-1]);
+    s_table_released++;
+    if (s_table_bytes >= 4096) s_table_bytes -= 4096;
 }
 
 /* Page-table nodes must be private: replacing a mapping in a child must not
@@ -162,9 +175,10 @@ static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
             table[idx] = (uint64_t)(uintptr_t)child | PG_PRESENT | PG_RW | PG_USER;
             entry = table[idx];
         }
-        /* UEFI starts with supervisor-only upper levels. Permissions of
-         * neighbouring kernel leaves remain supervisor-only. */
-        table[idx] |= PG_RW | PG_USER;
+        /* UEFI starts with supervisor-only upper levels. A new mapping may
+         * need USER/RW ancestors, but unmapping must preserve restrictions
+         * that still protect other leaves in the same subtree. */
+        if (create) table[idx] |= PG_RW | PG_USER;
         table = (uint64_t*)(uintptr_t)(entry & PAGE_ADDR_MASK);
     }
     int idx = (int)((vaddr >> shifts[(int)target_level]) & 0x1FF);
@@ -174,6 +188,10 @@ static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
 int paging_map_4k(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     if (vaddr & 0xFFF) return -1;  // 必须 4KB 对齐
     if (paddr & 0xFFF) return -1;
+    if (s_wx_policy) {
+        int wx = s_wx_policy(vaddr, flags);
+        if (wx) return wx;
+    }
     uint64_t irq = irq_save();
     pte_t* entry = walk_pt(vaddr, PT_L1, 1);
     if (!entry) { irq_restore(irq); return -1; }
@@ -181,7 +199,7 @@ int paging_map_4k(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     *entry = (paddr & ~0xFFFULL) | flags | PG_PRESENT;
     paging_switch(s_cr3);  // Also invalidate any former large-page translation.
     if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) &&
-        (old & PAGE_ADDR_MASK) != paddr) pmm_free_frame(old & PAGE_ADDR_MASK);
+        (old & PAGE_ADDR_MASK) != paddr) { pmm_free_frame(old & PAGE_ADDR_MASK); s_owned_released++; }
     irq_restore(irq);
     return 0;
 }
@@ -194,8 +212,10 @@ int paging_unmap_4k(uint64_t vaddr) {
     uint64_t old = *entry;
     *entry = 0;
     paging_switch(s_cr3);
-    if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED))
+    if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED)) {
         pmm_free_frame(old & PAGE_ADDR_MASK);
+        s_owned_released++;
+    }
     irq_restore(irq);
     return 0;
 }
@@ -203,11 +223,20 @@ int paging_unmap_4k(uint64_t vaddr) {
 int paging_map_2m(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     if (vaddr & 0x1FFFFF) return -1;  // 必须 2MB 对齐
     if (paddr & 0x1FFFFF) return -1;
+    if (s_wx_policy) {
+        int wx = s_wx_policy(vaddr, flags);
+        if (wx) return wx;
+    }
     uint64_t irq = irq_save();        // 与 paging_map_4k 一致: 改页表期间关中断
     pte_t* entry = walk_pt(vaddr, PT_L2, 1);
     if (!entry) { irq_restore(irq); return -1; }
+    uint64_t old = *entry;
     *entry = (paddr & ~0xFFFULL) | flags | PG_PRESENT | PG_PS;
     paging_switch(s_cr3);
+    /* A split large page may already own a PT and private 4KB leaves.
+     * Remove the active translation before releasing that displaced tree. */
+    if ((old & PG_PRESENT) && !(old & PG_PS))
+        free_table((uint64_t*)(uintptr_t)(old & PAGE_ADDR_MASK), 3);
     irq_restore(irq);
     return 0;
 }
@@ -216,14 +245,20 @@ int64_t paging_query(uint64_t vaddr, uint64_t* flags) {
     uint64_t* table = (uint64_t*)(uintptr_t)(paging_get_cr3() & PAGE_ADDR_MASK);
     int shifts[] = {39, 30, 21, 12};
 
-    for (int lvl = 0; lvl < 3; lvl++) {
+    uint64_t access = PG_RW | PG_USER;
+    uint64_t nx = 0;
+    for (int lvl = 0; lvl < 4; lvl++) {
         int idx = (int)((vaddr >> shifts[lvl]) & 0x1FF);
         pte_t entry = table[idx];
         if (!(entry & PG_PRESENT)) return -1;
-        if (entry & PG_PS) {
-            // 大页: 命中层级不同页大小不同 (lvl=1 -> 1GB, lvl=2 -> 2MB)
-            // 必须用对应层级的页内偏移掩码, 否则 1GB 页会算错物理地址。
-            if (flags) *flags = entry & 0xFFF;
+        /* USER and RW must be allowed at every level; NX at any level
+         * forbids execution. Returning only leaf bits overstates access. */
+        access &= entry;
+        nx |= entry & PG_NX;
+        if (lvl == 0 && (entry & PG_PS)) return -1; // No PML4 large pages.
+        if (lvl == 3 || (entry & PG_PS)) {
+            // 叶子所在层级决定页大小: 1GB / 2MB / 4KB。
+            if (flags) *flags = (entry & 0xFFF & ~(PG_RW | PG_USER)) | access | nx;
             uint64_t off = (1ULL << shifts[lvl]) - 1;  // 该级页大小 - 1
             uint64_t paddr = (entry & PAGE_ADDR_MASK) & ~off;
             paddr += vaddr & off;
@@ -231,13 +266,7 @@ int64_t paging_query(uint64_t vaddr, uint64_t* flags) {
         }
         table = (uint64_t*)(uintptr_t)(entry & PAGE_ADDR_MASK);
     }
-    int idx = (int)((vaddr >> shifts[3]) & 0x1FF);
-    pte_t entry = table[idx];
-    if (!(entry & PG_PRESENT)) return -1;
-    if (flags) *flags = entry & 0xFFF;
-    uint64_t paddr = entry & PAGE_ADDR_MASK;
-    paddr += vaddr & 0xFFF;
-    return (int64_t)paddr;
+    return -1;
 }
 
 // ============================================================
@@ -253,4 +282,71 @@ uint64_t paging_clone_full(void) {
     uint64_t dst = paging_clone_kernel();
     if (!dst) return 0;
     return dst;
+}
+
+
+void paging_release_reset_stats(void) {
+    s_owned_released = 0;
+    s_table_released = 0;
+}
+
+void paging_release_stats(uint64_t* owned_pages, uint64_t* tables) {
+    if (owned_pages) *owned_pages = s_owned_released;
+    if (tables) *tables = s_table_released;
+}
+
+uint64_t paging_table_bytes(void) { return s_table_bytes; }
+uint64_t paging_user_bytes(uint64_t pml4_phys) {
+    uint64_t total = 0;
+    if (!pml4_phys) return 0;
+    const uint64_t* pml4 = (const uint64_t*)(uintptr_t)pml4_phys;
+    for (int i4 = 0; i4 < 512; i4++) {
+        uint64_t e4 = pml4[i4];
+        if (!(e4 & PG_PRESENT)) continue;
+        const uint64_t* pdpt = (const uint64_t*)(uintptr_t)(e4 & PAGE_ADDR_MASK);
+        for (int i3 = 0; i3 < 512; i3++) {
+            uint64_t e3 = pdpt[i3];
+            if (!(e3 & PG_PRESENT)) continue;
+            if (e3 & PG_PS) {
+                if (e3 & PG_USER) total += 1ULL << 30;
+                continue;
+            }
+            const uint64_t* pd = (const uint64_t*)(uintptr_t)(e3 & PAGE_ADDR_MASK);
+            for (int i2 = 0; i2 < 512; i2++) {
+                uint64_t e2 = pd[i2];
+                if (!(e2 & PG_PRESENT)) continue;
+                if (e2 & PG_PS) {
+                    if (e2 & PG_USER) total += 1ULL << 21;
+                    continue;
+                }
+                const uint64_t* pt = (const uint64_t*)(uintptr_t)(e2 & PAGE_ADDR_MASK);
+                for (int i1 = 0; i1 < 512; i1++) {
+                    uint64_t e1 = pt[i1];
+                    if ((e1 & (PG_PRESENT | PG_USER)) == (PG_PRESENT | PG_USER))
+                        total += 4096;
+                }
+            }
+        }
+    }
+    return total;
+}
+int paging_set_4k_flags(uint64_t vaddr, uint64_t flags) {
+    if (vaddr & 0xFFFULL) return -1;
+    uint64_t irq = irq_save();
+    pte_t* entry = walk_pt(vaddr, PT_L1, 1);   /* 必要时拆分 2MB 大页 */
+    if (!entry) {
+        irq_restore(irq);
+        return -1;
+    }
+    uint64_t old = *entry;
+    uint64_t addr = old & PAGE_ADDR_MASK;
+    if (!addr) {   /* 从未映射: 不伪造零地址映射 */
+        irq_restore(irq);
+        return -1;
+    }
+    *entry = addr | (old & PG_OWNED) |
+             (flags & (PG_PRESENT | PG_RW | PG_USER | PG_NX));
+    paging_switch(s_cr3);
+    irq_restore(irq);
+    return 0;
 }

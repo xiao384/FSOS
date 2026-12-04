@@ -14,6 +14,7 @@
 #define PG_USER     0x004
 #define PG_PS       0x080   // 大页 (2MB, PD 级)
 #define PG_OWNED    0x200   // Software bit: 4KB leaf owns a PMM reference.
+#define PG_NX      (1ULL << 63)
 
 // 内存区域划分 (与三条引导路径 loader.asm / iso_boot.asm / uefi/main.c 的页表一致):
 //   0x00000000 - 0x1FFFFFFF (0-512MB)    : supervisor, 0x83 (内核代码/堆/栈)
@@ -70,7 +71,8 @@ int paging_map_4k(uint64_t vaddr, uint64_t paddr, uint64_t flags);
 // 映射一个 2MB 大页: vaddr -> paddr, flags 为 PG_* 组合
 int paging_map_2m(uint64_t vaddr, uint64_t paddr, uint64_t flags);
 
-// 查询虚拟地址的映射: 返回物理地址, *flags 存页表项标志, 未映射返回 -1
+// 查询虚拟地址的映射: 返回物理地址, 未映射返回 -1。
+// *flags 保留叶子低 12 位, USER/RW 为逐级权限交集, NX 为逐级权限并集。
 int64_t paging_query(uint64_t vaddr, uint64_t* flags);
 
 // 判断地址是否在用户空间
@@ -84,3 +86,14 @@ static inline int paging_is_kernel(uint64_t vaddr) {
 }
 
 #endif // PAGING_H
+
+/* K0-T8 (KRN-MEM-01): 只读释放计数, 不改变映射语义。 */
+void paging_release_reset_stats(void);
+void paging_release_stats(uint64_t* owned_pages, uint64_t* tables);
+
+uint64_t paging_table_bytes(void);   /* K0-T10: 当前存活页表节点字节数 */
+uint64_t paging_user_bytes(uint64_t pml4_phys);  /* K1-T2: 用户页 RSS 近似 */
+int paging_set_4k_flags(uint64_t vaddr, uint64_t flags);  /* K1-T3: 改已有 4KB 页属性 */
+/* K3-T2: W^X 策略注入点。paging 不反向 include sec_wx; NULL = 直接放行。 */
+typedef int (*wx_policy_fn)(uint64_t vaddr, uint64_t flags);
+void paging_set_wx_policy(wx_policy_fn fn);

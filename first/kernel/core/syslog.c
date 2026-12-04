@@ -2,16 +2,24 @@
 #include "syslog.h"
 #include "kutil.h"
 #include "vfs.h"
+#include "diag_dump.h"
 #include <stdarg.h>
+#include <string.h>
 
-#define SYSLOG_MAX  256
-#define SYSLOG_LINE 100
-typedef struct { int level; char msg[SYSLOG_LINE]; } slog_t;
+extern uint32_t get_ticks(void);
+extern int sched_current_pid(void);
 
-static slog_t g_log[SYSLOG_MAX];
-static int    g_head = 0;     // 下一个写入槽
-static int    g_count = 0;    // 已记录条数 (<=SYSLOG_MAX)
-static int    g_dirty = 0;    // 自上次 flush 以来是否有新增
+typedef syslog_entry_t slog_t;
+
+static syslog_entry_t g_ring[SYSLOG_RING_CAPACITY];
+static syslog_entry_t g_sec[SYSLOG_SEC_CAPACITY];
+static int    g_head = 0;
+static int    g_count = 0;
+static int    g_sec_head = 0;
+static int    g_sec_count = 0;
+static uint32_t g_seq = 0;
+static int    g_dirty = 0;
+static char   g_mod[SYSLOG_MOD_LEN] = "krnl";
 
 // ---- 极小变参格式化 (仅覆盖所需转换符) ----
 static int kvsnprintf(char* out, int sz, const char* fmt, va_list ap){
@@ -50,29 +58,94 @@ static int kvsnprintf(char* out, int sz, const char* fmt, va_list ap){
     out[p] = 0; return p;
 }
 
+static void ring_write(syslog_entry_t* ring, int cap, int* head, int* count,
+                       const syslog_entry_t* entry) {
+    ring[*head] = *entry;
+    *head = (*head + 1) % cap;
+    if (*count < cap) (*count)++;
+}
+
+static void ring_at(const syslog_entry_t* ring, int cap, int head, int count,
+                    int idx, syslog_entry_t* out) {
+    int slot = (head - count + idx + cap * 2) % cap;
+    *out = ring[slot];
+}
+
 void syslog_init(void){
-    g_head = 0; g_count = 0; g_dirty = 0;
+    g_head = 0; g_count = 0;
+    g_sec_head = 0; g_sec_count = 0;
+    g_seq = 0; g_dirty = 0;
+    g_mod[0] = 'k'; g_mod[1] = 'r'; g_mod[2] = 'n'; g_mod[3] = 'l'; g_mod[4] = 0;
+}
+
+void syslog_mod_set(const char* mod) {
+    if (!mod) return;
+    int i = 0;
+    for (; mod[i] && i < SYSLOG_MOD_LEN - 1; i++) g_mod[i] = mod[i];
+    g_mod[i] = 0;
 }
 
 void syslog(int level, const char* fmt, ...){
+    syslog_entry_t e;
     va_list ap; va_start(ap, fmt);
-    slog_t* e = &g_log[g_head];
-    e->level = level;
-    kvsnprintf(e->msg, sizeof(e->msg), fmt, ap);
+    e.ts_us = (uint64_t)get_ticks() * 1000u;
+    e.seq = ++g_seq;
+    e.level = (uint16_t)level;
+    e.cpu = 0;
+    e.pid = sched_current_pid();
+    int i = 0;
+    for (; g_mod[i] && i < SYSLOG_MOD_LEN - 1; i++) e.mod[i] = g_mod[i];
+    e.mod[i] = 0;
+    kvsnprintf(e.msg, sizeof(e.msg), fmt, ap);
     va_end(ap);
-    g_head = (g_head + 1) % SYSLOG_MAX;
-    if(g_count < SYSLOG_MAX) g_count++;
+    ring_write(g_ring, SYSLOG_RING_CAPACITY, &g_head, &g_count, &e);
+    if (level == SYSLOG_SECURITY)
+        ring_write(g_sec, SYSLOG_SEC_CAPACITY, &g_sec_head, &g_sec_count, &e);
     g_dirty = 1;
 }
 
 int syslog_count(void){ return g_count; }
 
+int syslog_security_count(void){ return g_sec_count; }
+
+size_t syslog_bss_bytes(void) {
+    return sizeof(g_ring) + sizeof(g_sec);
+}
+
 int syslog_read(int idx, int* level, char* buf, int bufsz){
     if(idx < 0 || idx >= g_count) return -1;
-    int slot = (g_head - g_count + idx + SYSLOG_MAX*2) % SYSLOG_MAX;
-    if(level) *level = g_log[slot].level;
-    k_strncpy(buf, g_log[slot].msg, bufsz);
+    syslog_entry_t e;
+    ring_at(g_ring, SYSLOG_RING_CAPACITY, g_head, g_count, idx, &e);
+    if(level) *level = e.level;
+    k_strncpy(buf, e.msg, bufsz);
     return k_strlen(buf);
+}
+
+int syslog_read_ex(int idx, unsigned level_mask, const char* mod, syslog_entry_t* out) {
+    if (!out || idx < 0) return 0;
+    // SEC 保留环: level_mask 只含 SECURITY 且未指定模块时读取独立副本。
+    if (level_mask == (1u << SYSLOG_SECURITY) && (!mod || !*mod)) {
+        if (idx >= g_sec_count) return 0;
+        ring_at(g_sec, SYSLOG_SEC_CAPACITY, g_sec_head, g_sec_count, idx, out);
+        return 1;
+    }
+    int seen = 0;
+    for (int i = 0; i < g_count; i++) {
+        syslog_entry_t e;
+        ring_at(g_ring, SYSLOG_RING_CAPACITY, g_head, g_count, i, &e);
+        if (level_mask && !((1u << e.level) & level_mask)) continue;
+        if (mod && *mod) {
+            int match = 1;
+            for (int k = 0; k < SYSLOG_MOD_LEN; k++) {
+                if (e.mod[k] != mod[k]) { match = 0; break; }
+                if (e.mod[k] == 0) break;
+            }
+            if (!match) continue;
+        }
+        if (seen == idx) { *out = e; return 1; }
+        seen++;
+    }
+    return 0;
 }
 
 void syslog_flush(void){
@@ -82,22 +155,17 @@ void syslog_flush(void){
     int fd = vfs_open("/", "/var/log/messages", VFS_O_WRONLY|VFS_O_CREAT|VFS_O_TRUNC, 0644);
     if(fd < 0) return;
     static const char* lv[5] = {"INFO","WARN","ERRO","SECU","DBG"};
-    // 整批写入: 过去每行调用一次 vfs_write, 而 vfs_write 每次都要读回并重写整个文件,
-    // 256 行即 O(n^2) 次全文件重写 —— 而本函数由看门狗每秒调用一次。
-    // 改为累积到分块缓冲后批量提交, 调用次数从数百降到个位数。
     static char buf[4096];
     int p = 0;
     for(int i=0;i<g_count;i++){
-        int slot = (g_head - g_count + i + SYSLOG_MAX*2) % SYSLOG_MAX;
-        // level 存在日志条目里, 属于可被外部写入的数据; 索引 5 元素表前必须校验,
-        // 否则越界读到相邻内存当作字符串指针 -> 内核崩溃。
-        int lvl = g_log[slot].level;
-        if(lvl < 0 || lvl > 4) lvl = SYSLOG_INFO;
+        syslog_entry_t e;
+        ring_at(g_ring, SYSLOG_RING_CAPACITY, g_head, g_count, i, &e);
+        int lvl = e.level;
+        if(lvl < 0 || lvl >= SYSLOG_LEVELS) lvl = SYSLOG_INFO;
         const char* tag = lv[lvl];
-        // 单行最长 1+4+1+1+(SYSLOG_LINE-1)+1 = 107 字节, 预留 170 保证一整行装得下。
-        if(p > (int)sizeof(buf) - 170){ vfs_write(fd, buf, p); p = 0; }
+        if(p > (int)sizeof(buf) - 120){ vfs_write(fd, buf, p); p = 0; }
         buf[p++]='['; while(*tag && p < (int)sizeof(buf)-1){ buf[p++]=*tag++; } buf[p++]=']'; buf[p++]=' ';
-        const char* m = g_log[slot].msg;
+        const char* m = e.msg;
         while(*m && p < (int)sizeof(buf)-2) buf[p++] = *m++;
         buf[p++]='\n';
     }
@@ -108,10 +176,6 @@ void syslog_flush(void){
 
 void kpanic(const char* msg){
     syslog(SYSLOG_ERROR, "KPANIC: %s", msg);
-    // 刻意不在此调用 syslog_flush(): 致命错误可能正来自 VFS/堆, 在 panic 路径上
-    // 再进入这些子系统会以二次故障取代停机, 反而更难定位。串口与屏幕的寄存器/异常
-    // 现场由 idt.c 负责输出, 那才是 panic 的诊断通道。
-    // 单次 `hlt` 会被 NMI/SMI 唤醒, 随后执行原本末尾的 for(;;) 空转 (发热且不再停机)。
-    // 必须循环重新关中断并停机, 使任何唤醒都立即再次休眠。
+    dump_panic(msg, 0, 0, 0, 0, 0);
     for(;;) __asm__ volatile("cli; hlt");
 }

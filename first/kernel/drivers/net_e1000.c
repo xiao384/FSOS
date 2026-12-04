@@ -14,6 +14,7 @@
 // ---- 寄存器 (相对 BAR0) ----
 #define R_CTRL      0x0000
 #define R_STATUS    0x0008
+#define R_EERD      0x0014
 #define R_IMC       0x00D8
 #define R_RCTL      0x0100
 #define R_TCTL      0x0400
@@ -65,6 +66,52 @@ static netdev_t g_dev;
 static inline uint32_t mm_r(uint32_t off) { return g_mmio[off / 4]; }
 static inline void     mm_w(uint32_t off, uint32_t v) { g_mmio[off / 4] = v; }
 
+// 初始化发生在开中断之前，不能 sleep_ms。使用 PIT 通道 2 的硬件计时，
+// 不再假设固定次数的 CPU 空循环等于网卡需要的复位时间。
+static int e1000_delay_ms(unsigned ms) {
+    if (!ms || ms > 50) return -1;
+    uint16_t count=(uint16_t)((1193182u*ms+999u)/1000u);
+    uint8_t saved=inb(0x61);
+    outb(0x61,(uint8_t)(saved & ~3u));
+    outb(0x43,0xB0); // channel 2, lo/hi, one-shot, binary
+    outb(0x42,(uint8_t)count); outb(0x42,(uint8_t)(count>>8));
+    outb(0x61,(uint8_t)((saved & ~2u)|1u));
+    int done=0;
+    for (unsigned i=0;i<10000000u;i++) {
+        if (inb(0x61)&0x20) { done=1; break; }
+        __asm__ volatile("pause");
+    }
+    outb(0x61,saved); // 保持扬声器开关，不启动声音
+    return done ? 0 : -1;
+}
+
+static int e1000_mac_valid(const uint8_t mac[6]) {
+    if (mac[0]&1) return 0;
+    unsigned any=0; for (int i=0;i<6;i++) any|=mac[i];
+    return any != 0;
+}
+
+static int e1000_read_mac(uint16_t device) {
+    uint32_t ral=mm_r(R_RAL), rah=mm_r(R_RAH);
+    for (int i=0;i<4;i++) g_dev.mac[i]=(uint8_t)(ral>>(8*i));
+    g_dev.mac[4]=(uint8_t)rah; g_dev.mac[5]=(uint8_t)(rah>>8);
+    if (e1000_mac_valid(g_dev.mac)) return 0;
+    // 某些固件未把永久地址留在 RAL/RAH；读取 EEPROM 的前三个字。
+    unsigned shift=device==0x10D3 ? 2u : 8u;
+    uint32_t done=device==0x10D3 ? 2u : 0x10u;
+    for (unsigned word=0;word<3;word++) {
+        mm_w(R_EERD,1u|(word<<shift));
+        uint32_t value=0;
+        for (int attempt=0;attempt<20;attempt++) {
+            value=mm_r(R_EERD); if (value&done) break;
+            if (e1000_delay_ms(1)) return -1;
+        }
+        if (!(value&done)) return -1;
+        g_dev.mac[word*2]=(uint8_t)(value>>16); g_dev.mac[word*2+1]=(uint8_t)(value>>24);
+    }
+    return e1000_mac_valid(g_dev.mac) ? 0 : -1;
+}
+
 static int e1000_send(const void* frame, int len) {
     if (!g_mmio || !frame || len <= 0 || len > TXBUF_SZ || !(mm_r(R_STATUS) & 0x02u)) return -1;
     int i = g_tx_cur;
@@ -110,37 +157,43 @@ static int e1000_poll(void) {
 static const uint16_t k_e1000_ids[] = { 0x100E, 0x100F, 0x10D3, 0x1010, 0x1004 };
 
 int net_e1000_init(void) {
+    if (g_dev.present) return 0; // 不能在 DMA 运行时重新分配并泄漏描述符
     pci_dev_t dev; int found = -1;
     for (unsigned k = 0; k < sizeof(k_e1000_ids) / sizeof(k_e1000_ids[0]); k++) {
         if (pci_find(0x8086, k_e1000_ids[k], &dev) == 0) { found = (int)k; break; }
     }
     if (found < 0) { serial_debug_putc('N'); return -1; }
 
-    pci_enable_device(&dev);
+    // 探测 BAR 大小时暂停地址译码和总线主控，避免探测值被当成真实映射。
+    uint16_t command=pci_read16(dev.bus,dev.slot,dev.func,0x04);
+    pci_write32(dev.bus,dev.slot,dev.func,0x04,command & ~7u);
     int is_io = 0; uint32_t bar_sz = 0;
     uint64_t bar = pci_bar(&dev, 0, &is_io, &bar_sz);
-    if (bar == 0 || is_io || bar > 0xFFFF0000ULL) return -2; // 当前恒等映射到 4 GB
+    pci_write32(dev.bus,dev.slot,dev.func,0x04,command);
+    if (bar == 0 || is_io || bar > 0xFFFF0000ULL || (bar_sz && bar_sz<0x6000u)) return -2;
     // MMIO 必须不可缓存。覆盖寄存器所在的大页；不依赖固件 MTRR 恰好配置正确。
     uint64_t mm_base=bar & ~0x1FFFFFULL;
     if (paging_map_2m(mm_base,mm_base,PG_PRESENT | PG_RW | 0x18u) != 0) return -2;
     uint64_t mm_last=(bar+0xFFFFu) & ~0x1FFFFFULL;
     if (mm_last!=mm_base && paging_map_2m(mm_last,mm_last,PG_PRESENT | PG_RW | 0x18u) != 0) return -2;
     g_mmio = (volatile uint32_t*)(uintptr_t)(bar & ~0xFu);
+    (void)pci_enable_device(&dev);
+    if ((pci_read16(dev.bus,dev.slot,dev.func,0x04)&6u)!=6u) { g_mmio=0; return -2; }
 
     mm_w(R_IMC, 0xFFFFFFFFu);                 // 屏蔽全部中断 (纯轮询)
+    mm_w(R_RCTL,0); mm_w(R_TCTL,0); (void)mm_r(R_STATUS);
+    if (e1000_delay_ms(10)) { g_mmio=0; return -2; }
     mm_w(R_CTRL, mm_r(R_CTRL) | CTRL_RST);
-    for (volatile int i = 0; i < 200000; i++) { }   // 等待复位完成
-    if (mm_r(R_CTRL) & CTRL_RST) return -2;
+    (void)mm_r(R_STATUS); // flush posted MMIO writes
+    if (e1000_delay_ms(10) || (mm_r(R_CTRL) & CTRL_RST)) { g_mmio=0; return -2; }
 
     mm_w(R_IMC, 0xFFFFFFFFu);
     mm_w(R_CTRL, (mm_r(R_CTRL) & ~(0x00001800u | 0x80000000u)) | CTRL_SLU | CTRL_ASDE);
     for (int i = 0; i < 128; i++) mm_w(R_MTA + i * 4, 0);
 
-    // MAC: 复位后 e1000 已把 EEPROM 中的 MAC 装入 RAL/RAH
-    uint32_t ral = mm_r(R_RAL), rah = mm_r(R_RAH);
-    g_dev.mac[0] = (uint8_t)ral;         g_dev.mac[1] = (uint8_t)(ral >> 8);
-    g_dev.mac[2] = (uint8_t)(ral >> 16); g_dev.mac[3] = (uint8_t)(ral >> 24);
-    g_dev.mac[4] = (uint8_t)rah;         g_dev.mac[5] = (uint8_t)(rah >> 8);
+    if (e1000_read_mac(dev.device)) { g_mmio=0; return -4; }
+    uint32_t ral=(uint32_t)g_dev.mac[0]|((uint32_t)g_dev.mac[1]<<8)|((uint32_t)g_dev.mac[2]<<16)|((uint32_t)g_dev.mac[3]<<24);
+    uint32_t rah=(uint32_t)g_dev.mac[4]|((uint32_t)g_dev.mac[5]<<8);
     mm_w(R_RAL, ral); mm_w(R_RAH, (rah & 0xFFFFu) | 0x80000000u);   // AV=1
 
     g_tx = (e1000_txd_t*)kmalloc(sizeof(e1000_txd_t) * NTX);
@@ -149,7 +202,7 @@ int net_e1000_init(void) {
     g_rxbuf = (uint8_t*)kmalloc(RXBUF_SZ * NRX);
     if (!g_tx || !g_rx || !g_txbuf || !g_rxbuf || ((uintptr_t)g_tx & 15) || ((uintptr_t)g_rx & 15)) {
         kfree((void*)g_tx); kfree((void*)g_rx); kfree(g_txbuf); kfree(g_rxbuf);
-        g_tx=0;g_rx=0;g_txbuf=0;g_rxbuf=0; return -3;
+        g_tx=0;g_rx=0;g_txbuf=0;g_rxbuf=0;g_mmio=0; return -3;
     }
     for (int i = 0; i < NTX; i++) { g_tx[i].addr = 0; g_tx[i].len=0; g_tx[i].cso=0; g_tx[i].css=0; g_tx[i].special=0; g_tx[i].status = DD; g_tx[i].cmd = 0; }
     for (int i = 0; i < NRX; i++) {
@@ -173,6 +226,7 @@ int net_e1000_init(void) {
 
     { const char* nm = "e1000"; int i = 0; for (; nm[i] && i < (int)sizeof(g_dev.name) - 1; i++) g_dev.name[i] = nm[i]; g_dev.name[i] = 0; }
     g_dev.present = 1;
+    g_dev.wireless = 0;                            // 明确标记为有线网卡
     g_dev.link_up = (mm_r(R_STATUS) & 0x02u) ? 1 : 0;
     g_dev.send = e1000_send;
     g_dev.poll = e1000_poll;

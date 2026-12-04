@@ -49,6 +49,8 @@
 
 // 返回最近一次 kb_poll/kb_wait 取出按键时的修饰键快照；释放按键不会丢失组合键。
 int kb_mods(void);
+// Restore a queued GUI key's modifier snapshot before its callbacks run.
+void kb_set_event_mods(int mods);
 
 void kb_init(void);
 // 处理一个键盘扫描码(由 ps2_drain_all 分派调用)

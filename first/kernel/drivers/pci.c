@@ -98,8 +98,31 @@ uint64_t pci_bar(const pci_dev_t* dev, int index, int* is_io, uint32_t* size) {
     return base;
 }
 
-void pci_enable_device(const pci_dev_t* dev) {
+#include "drv_pci_resource.h"
+
+int pci_enable_device(const pci_dev_t* dev) {
+    for (int i = 0; i < 6; i++) {
+        int is_io = 0;
+        uint32_t size = 0;
+        uint64_t base = pci_bar(dev, i, &is_io, &size);
+        if (!base || !size) continue;
+        if (pci_res_reserve(base, size, 0, dev->bus, dev->slot, dev->func,
+                            is_io ? PCI_RES_IO : PCI_RES_MMIO) != 0) {
+            serial_debug_puts("\r\n[pci] resource conflict\r\n");
+            return -16;   /* -EBUSY */
+        }
+    }
+    uint32_t irq_reg = pci_read32(dev->bus, dev->slot, dev->func, 0x3C);
+    uint8_t irq = (uint8_t)(irq_reg & 0xFF);
+    if (irq && irq != 0xFF) {
+        if (pci_res_reserve(irq, 1, irq, dev->bus, dev->slot, dev->func,
+                            PCI_RES_IRQ) != 0) {
+            serial_debug_puts("\r\n[pci] irq conflict\r\n");
+            return -16;
+        }
+    }
     uint16_t cmd = pci_read16(dev->bus, dev->slot, dev->func, 0x04);
     cmd |= 0x0001 | 0x0002 | 0x0004;      // IO Space | Memory Space | Bus Master
     pci_write16(dev->bus, dev->slot, dev->func, 0x04, cmd);
+    return 0;
 }

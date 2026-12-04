@@ -5,12 +5,12 @@
 //
 // 校验规则 (区间 [ptr, ptr+len)):
 //   1) 必须完全落在 [USER_SPACE_START, USER_SPACE_END) 内, 且 ptr+len 不回绕;
-//   2) 区间覆盖的每一页在当前页表中 present 且带 PG_USER。
+//   2) 区间覆盖的每一页在当前页表中 present 且带 PG_USER;
+//   3) 写入用户空间还要求每页带 PG_RW (包括 copy_to_user)。
 //
 // 局限 (诚实说明, 不要当成完整沙箱):
-//   * paging_query 只回吐页表项低 12 位 (present/rw/user/ps), 不含 NX; 本模块
-//     只判"可访问", 不区分读/写方向, 也不要求 PG_RW —— CR0.WP 未置位 (start.asm),
-//     内核写只读用户页不会触发页故障。
+//   * 本模块检查数据读写权限，不验证指令执行权限 (NX)。CR0.WP 未置位时
+//     也必须在写入前执行 uaccess_write_ok，不能只依赖硬件页故障。
 //   * 校验与随后的访问之间存在理论 TOCTOU 窗口; 本内核为单核, syscall 期间
 //     中断被 SFMASK 关闭, 用户态无法并发改页表, 故当前不构成实际问题。
 //   * MinGW(LLP64) 下 unsigned long 是 32 位, 长度上限 4GB-1; 内核内所有调用方
@@ -22,6 +22,9 @@
 
 // 校验用户区间 [ptr, ptr+len) 可访问: 1=可访问, 0=非法 (越界/回绕/未映射/非用户页)
 int uaccess_ok(const void* ptr, unsigned long len);
+
+// 校验输出区间可写: 所有页均须具备有效 PG_PRESENT | PG_USER | PG_RW。
+int uaccess_write_ok(const void* ptr, unsigned long len);
 
 // 从用户态拷入内核 (dst 为内核地址): 0=成功, -1=指针非法 (此时一个字节都不写)
 int copy_from_user(void* dst, const void* user_src, unsigned long len);

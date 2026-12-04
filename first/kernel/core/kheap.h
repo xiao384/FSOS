@@ -18,11 +18,34 @@
 void  kheap_init(void);
 void  kheap_set_limit(uint64_t limit);
 void* kmalloc(size_t size);
+void* kmalloc_tag(size_t size, uint8_t tag);
 void  kfree(void* ptr);
 void* krealloc(void* ptr, size_t size);
 
 // 诊断
 size_t kheap_used(void);
 size_t kheap_free_total(void);
+
+// K1-T1: 16 项分配标签。标签越界一律归 KTAG_OTHER。
+typedef enum {
+    KTAG_NONE = 0, KTAG_KERNEL, KTAG_GUI, KTAG_PROC, KTAG_VFS,
+    KTAG_NET, KTAG_DRV, KTAG_LINUX, KTAG_MODULE, KTAG_GFX,
+    KTAG_FONT, KTAG_SANDBOX, KTAG_TEMP, KTAG_DIAG, KTAG_TEST,
+    KTAG_OTHER
+} ktag_t;
+#define KTAG_COUNT 16
+
+typedef struct {
+    size_t   live_bytes[KTAG_COUNT];
+    size_t   peak_bytes[KTAG_COUNT];
+    size_t   largest_free;      // 最大空闲块 (含 header+footer, 字节)
+    uint32_t frag_permille;     // 1 - largest_free/free_total, 千分比
+} kheap_report_t;
+
+// 输出各标签 live/peak、最大空闲块与碎片率; out==NULL 无操作。
+void kheap_report(kheap_report_t* out);
+
+// 返回首个 live_bytes >= threshold 的标签; 无则 -1, bytes 回填该标签字节数。
+int  kheap_leak_tag(size_t threshold, size_t* bytes);
 
 #endif // KHEAP_H
