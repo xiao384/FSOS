@@ -15,6 +15,11 @@ int  terminal_on_mouse(int x, int y, int ldown);
 int  terminal_on_tick(void);
 void terminal_close(void);
 
+// desktop_perf_fix T6: 帧内合并滚轮手势 (delta 正=上滚, 负=下滚; 返回 1=已消费)
+int  terminal_wheel(int delta);
+// desktop_perf_fix T6: 取用并清除终端累积最小脏区 (返回 1=有脏区)
+int  terminal_take_dirty(int* x, int* y, int* w, int* h);
+
 // 执行一条命令 (供 krn.run() 等复用), 等价于终端输入该行
 void run_command(const char* line);
 

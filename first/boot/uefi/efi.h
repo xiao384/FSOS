@@ -285,6 +285,41 @@ typedef struct { EFI_GUID VendorGuid; void* VendorTable; } EFI_CONFIGURATION_TAB
 //    而 UEFI 固件通常把 ACPI 表放在高内存, 那里扫不到 -> 关机失效。
 #define ACPI_RSDP_COPY_ADDR 0x6800UL
 
+// ---- 引导显示状态块 (与内核 gfx.h 的 disp_boot_t 逐字段一致) ----
+// 0x66C0..0x66CF: 位于 VBE 模式表结束 (0x6601) 之后、ACPI RSDP (0x6800) 之前。
+#define DISP_BOOT_ADDR  0x66C0UL
+#define DISP_BOOT_MAGIC 0x42505344UL
+typedef struct {
+    uint32_t magic;
+    uint16_t req_w;
+    uint16_t req_h;
+    uint8_t  src;
+    uint8_t  reason;
+    uint8_t  reserved[6];
+} disp_boot_t;
+_Static_assert(sizeof(disp_boot_t) == 16, "disp_boot_t ABI: 16 bytes");
+_Static_assert(offsetof(disp_boot_t, req_w) == 4, "disp_boot_t.req_w offset");
+_Static_assert(offsetof(disp_boot_t, src) == 8, "disp_boot_t.src offset");
+_Static_assert(offsetof(disp_boot_t, reason) == 9, "disp_boot_t.reason offset");
+
+// ---- GOP 模式候选表 (与内核 gfx.h 的 gfx_mode_t / 地址完全一致) ----
+// 0x6500..0x65FF: 32 项 × 8B; 0x6600: uint16 计数。UEFI 路径在枚举时发布,
+// 内核 gfx_init() 直接读取, 因此 UEFI 下设置页也能列出候选 (P1.1)。
+#define GFX_MODE_TABLE_ADDR 0x6500UL
+#define GFX_MODE_COUNT_ADDR 0x6600UL
+#define GFX_MODE_MAX        32
+typedef struct {
+    uint16_t mode_id;
+    uint16_t width;
+    uint16_t height;
+    uint8_t  bpp;
+    uint8_t  reserved;
+} gfx_mode_t;
+_Static_assert(sizeof(gfx_mode_t) == 8, "gfx_mode_t ABI: 8 bytes");
+_Static_assert(offsetof(gfx_mode_t, width) == 2, "gfx_mode_t.width offset");
+_Static_assert(offsetof(gfx_mode_t, height) == 4, "gfx_mode_t.height offset");
+_Static_assert(offsetof(gfx_mode_t, bpp) == 6, "gfx_mode_t.bpp offset");
+
 // 交给内核的显示信息块: 引导器写在物理 GOP_INFO_ADDR, 内核 gfx.c 读取。
 // (复用内核原本留给 VBE 信息的 0x6400; BIOS 路径无人写它, 内核会走 mode13h 回退)
 //

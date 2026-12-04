@@ -132,7 +132,16 @@ static theme_mode_t g_theme_mode = THEME_MODE_DARK;
 static int          g_is_lfb     = 0;
 static int          g_scale      = 1;
 static int          g_sf         = 1;   // 主题令牌均为逻辑像素；原生放大由 gfx_scale 负责
+// 用户可配置 UI 缩放 (千分比): 1000/1250/1500/2000。默认 1x 保持既有布局不变。
+static int          g_ui_scale   = 1000;
 static blur_level_t g_blur_level = BLUR_LEVEL_0;
+
+// 按千分比缩放, 四舍五入到整数像素 (最小值 1)。
+static int scale_px(int px) {
+    if (px <= 0) return px;
+    int v = px * g_ui_scale / 1000;
+    return v < 1 ? 1 : v;
+}
 
 static int g_accent_choice;
 static uint32_t g_revision;
@@ -197,14 +206,31 @@ uint32_t theme_get_accent(void) {
 
 int theme_get_font_w(font_token_t id) {
     if (id < 0 || id >= FONT_TOKEN_COUNT) return 8;
-    return id == FONT_TOKEN_CJK ? theme_get_font_h(FONT_TOKEN_BODY) : (gfx_height() >= 900 ? 12 : 8);
+    return id == FONT_TOKEN_CJK ? theme_get_font_h(FONT_TOKEN_BODY)
+                                : scale_px(gfx_height() >= 900 ? 12 : 8);
 }
 
 int theme_get_scale_factor(void) { return g_sf; }
 
+void theme_set_ui_scale(int permille) {
+    if (permille < 1000) permille = 1000;
+    if (permille > 2000) permille = 2000;
+    // 仅接受离散档位, 避免非标准值造成度量漂移。
+    static const int steps[] = {1000, 1250, 1500, 2000};
+    int best = steps[0], dist = permille > steps[0] ? permille - steps[0] : steps[0] - permille;
+    for (int i = 1; i < 4; i++) {
+        int d = permille > steps[i] ? permille - steps[i] : steps[i] - permille;
+        if (d < dist) { best = steps[i]; dist = d; }
+    }
+    if (g_ui_scale == best) return;
+    g_ui_scale = best;
+    g_revision++;  // compositor_has_dirty() 检测 revision 变化 -> 清 surface cache + 全屏失效
+}
+int theme_get_ui_scale(void) { return g_ui_scale; }
+
 int theme_get_font_h(font_token_t id) {
     if (id < 0 || id >= FONT_TOKEN_COUNT) return 8;
-    return gfx_height() >= 900 ? 24 : 16;
+    return scale_px(gfx_height() >= 900 ? 24 : 16);
 }
 
 int theme_get_radius(radius_token_t id) {
@@ -290,24 +316,27 @@ theme_mode_t theme_get_mode(void) {
 }
 int theme_get_metric(metric_token_t id) {
     int large = gfx_height() >= 900;
+    // 组合项由已缩放的子项相加, 不再二次缩放, 避免重复放大。
     switch(id) {
-    case METRIC_TITLE_HEIGHT: return large ? 44 : 32;
-    case METRIC_TASKBAR_HEIGHT: return theme_get_metric(METRIC_DOCK_HEIGHT)+theme_get_metric(METRIC_DOCK_MARGIN_BOTTOM)+4;
-    case METRIC_ROW_HEIGHT: return large ? 36 : 28;
-    case METRIC_ICON_SIZE: return large ? 48 : 32;
-    case METRIC_BORDER_WIDTH: return 1;
-    case METRIC_MARGIN: return large ? 12 : 8;
-    case METRIC_DOCK_HEIGHT: return large ? 64 : 56;
-    case METRIC_DOCK_MARGIN_BOTTOM: return large ? 8 : 6;
-    case METRIC_DOCK_ICON_SPACING: return large ? 14 : 12;
-    case METRIC_DOCK_ICON_SIZE: return large ? 48 : 40;
-    case METRIC_DOCK_MAGNIFY_FACTOR: return 150;
-    case METRIC_TOPBAR_HEIGHT: return large ? 28 : 24;
-    case METRIC_TOPBAR_PADDING_X: return large ? 14 : 12;
-    case METRIC_TOPBAR_ITEM_SPACING: return large ? 24 : 20;
-    case METRIC_WIN_CONTROL_RADIUS: return large ? 7 : 6;
-    case METRIC_WIN_CONTROL_SPACING: return large ? 10 : 8;
-    case METRIC_WIN_CONTROL_MARGIN_LEFT: return large ? 14 : 12;
+    case METRIC_TASKBAR_HEIGHT:
+        return theme_get_metric(METRIC_DOCK_HEIGHT)
+             + theme_get_metric(METRIC_DOCK_MARGIN_BOTTOM) + scale_px(4);
+    case METRIC_BORDER_WIDTH: return scale_px(1);
+    case METRIC_TITLE_HEIGHT: return scale_px(large ? 44 : 32);
+    case METRIC_ROW_HEIGHT: return scale_px(large ? 36 : 28);
+    case METRIC_ICON_SIZE: return scale_px(large ? 48 : 32);
+    case METRIC_MARGIN: return scale_px(large ? 12 : 8);
+    case METRIC_DOCK_HEIGHT: return scale_px(large ? 64 : 56);
+    case METRIC_DOCK_MARGIN_BOTTOM: return scale_px(large ? 8 : 6);
+    case METRIC_DOCK_ICON_SPACING: return scale_px(large ? 14 : 12);
+    case METRIC_DOCK_ICON_SIZE: return scale_px(large ? 48 : 40);
+    case METRIC_DOCK_MAGNIFY_FACTOR: return 150;  // 百分比, 非像素
+    case METRIC_TOPBAR_HEIGHT: return scale_px(large ? 28 : 24);
+    case METRIC_TOPBAR_PADDING_X: return scale_px(large ? 14 : 12);
+    case METRIC_TOPBAR_ITEM_SPACING: return scale_px(large ? 24 : 20);
+    case METRIC_WIN_CONTROL_RADIUS: return scale_px(large ? 7 : 6);
+    case METRIC_WIN_CONTROL_SPACING: return scale_px(large ? 10 : 8);
+    case METRIC_WIN_CONTROL_MARGIN_LEFT: return scale_px(large ? 14 : 12);
     default: return 0;
     }
 }

@@ -22,6 +22,8 @@
 
 static int g_open = 0;
 static int g_category = 0;  // 0-6 原有 7=安全
+static int g_category_top = 0, g_category_rows = 0;
+static int g_net_view = CONN_VIEW_WIRED;  // 网络分类内的有线/无线子视图
 
 static int g_px = 0, g_py = 0, g_pw = 0, g_ph = 0;
 
@@ -31,6 +33,23 @@ static int g_restart_confirm = 0;
 static const char* g_disp_msg = 0;
 static const char* g_appearance_msg = 0;
 static int g_appearance_sel;
+
+// ---- 显示页条目模型 (P1.5 三态) ----
+#define DISP_ENTRY_MAX 34
+enum { DISP_CURRENT = 1, DISP_RECOMMENDED = 2, DISP_UNAVAILABLE = 4 };
+typedef struct {
+    gfx_mode_t mode;
+    uint8_t state;          // DISP_CURRENT | DISP_RECOMMENDED | DISP_UNAVAILABLE
+    gfx_reason_t reason;    // 仅 UNAVAILABLE 有意义
+} display_entry_t;
+static display_entry_t g_disp_entries[DISP_ENTRY_MAX];
+static int g_disp_entry_count = 0;
+
+// P1.7: 仅内存态 (不写 512B 扇区), 撤销快照来自 settings_open 的真实 sysconf 值。
+static int g_disp_pending = 0;
+static uint16_t g_disp_saved_w = 0, g_disp_saved_h = 0;
+static uint8_t g_disp_saved_bpp = 0;
+static char g_disp_msg_buf[64];
 
 static int g_pw_step = 0;
 static char g_pw_old[16]; static int g_pw_old_len = 0;
@@ -73,6 +92,9 @@ static int settings_row(void) {
 }
 void settings_apply_preferences(void) {
     sysconf_t* cfg=sysconf();
+    // UI 缩放独立于外观版本: 即使旧磁盘无 ui_version 也要应用 (默认 1x)。
+    int scale = sysconf_ui_scale();
+    theme_set_ui_scale(scale ? scale : 1000);
     if(cfg->ui_version!=0xA1 || cfg->ui_mode>1 || cfg->ui_accent>3 || (cfg->ui_effects&~7u))return;
     theme_set_mode((theme_mode_t)cfg->ui_mode);
     theme_set_accent_choice(cfg->ui_accent);
@@ -86,10 +108,18 @@ static void appearance_change(int row) {
     else if(row==2)anim_set_enabled(!anim_get_enabled());
     else if(row==3)anim_set_reduced(!anim_get_reduced());
     else if(row==4)theme_set_blur_level(theme_get_blur_level()==BLUR_LEVEL_0&&gfx_is_lfb()?BLUR_LEVEL_1:BLUR_LEVEL_0);
+    else if(row==5){
+        // 1x → 1.25x → 1.5x → 2x → 1x 循环
+        static const int steps[]={1000,1250,1500,2000};
+        int cur=theme_get_ui_scale(),next=1000;
+        for(int i=0;i<4;i++)if(cur==steps[i]){next=steps[(i+1)%4];break;}
+        theme_set_ui_scale(next);
+    }
     else return;
     uint8_t effects=(anim_get_enabled()?1:0)|(anim_get_reduced()?2:0)|(theme_get_blur_level()!=BLUR_LEVEL_0?4:0);
-    g_appearance_msg=sysconf_save_ui(theme_get_mode(),theme_get_accent_choice(),effects)==0?
-        "已应用并保存":"已应用，保存失败";
+    int saved = sysconf_save_ui(theme_get_mode(),theme_get_accent_choice(),effects);
+    if (row == 5 && sysconf_save_ui_scale(theme_get_ui_scale()) != 0) saved = -1;
+    g_appearance_msg=saved==0?"已应用并保存":"已应用，保存失败";
     compositor_invalidate_all();
 }
 static int settings_sidebar(void) {
@@ -97,38 +127,135 @@ static int settings_sidebar(void) {
     if(sw>160)sw=160;
     return sw;
 }
+static int sidebar_rows(void) {
+    int row=settings_row();
+    if(g_ph>=8+N_CATEGORY*row)return N_CATEGORY;
+    int rows=(g_ph-8-row)/row; /* Leave one row for the paging controls. */
+    return rows>0?rows:1;
+}
+static void sidebar_clamp(void) {
+    int last=N_CATEGORY-sidebar_rows();
+    if(g_category_top>last)g_category_top=last;
+    if(g_category_top<0)g_category_top=0;
+}
+static void sidebar_reveal(void) {
+    int rows=sidebar_rows();
+    if(g_category<g_category_top)g_category_top=g_category;
+    if(g_category>=g_category_top+rows)g_category_top=g_category-rows+1;
+    sidebar_clamp();
+}
+static void sidebar_page(int direction) {
+    g_category_top+=direction*sidebar_rows();
+    sidebar_clamp();
+}
 static int display_rows(void) {
     int n=g_ph/settings_row()-6;
     return n>0?n:0;
 }
+static int display_entry_has(uint16_t w, uint16_t h) {
+    for (int i = 0; i < g_disp_entry_count; i++)
+        if (g_disp_entries[i].mode.width == w && g_disp_entries[i].mode.height == h)
+            return 1;
+    return 0;
+}
+
+// 候选优先 (升序); 追加: 当前模式不在候选 / 已保存值不可用 / 目标分辨率未提供。
+static void display_entries_build(void) {
+    g_disp_entry_count = 0;
+    int cur = gfx_mode_current(), rec = gfx_mode_recommend();
+    for (int i = 0; i < gfx_mode_count() && g_disp_entry_count < DISP_ENTRY_MAX; i++) {
+        gfx_mode_t m;
+        if (gfx_mode_get(i, &m) != 0) continue;
+        display_entry_t e;
+        e.mode = m; e.reason = GFX_REASON_OK; e.state = 0;
+        if (i == cur) e.state |= DISP_CURRENT;
+        if (i == rec) e.state |= DISP_RECOMMENDED;
+        g_disp_entries[g_disp_entry_count++] = e;
+    }
+    if (cur < 0 && !display_entry_has((uint16_t)gfx_width(), (uint16_t)gfx_height())
+            && g_disp_entry_count < DISP_ENTRY_MAX) {
+        gfx_mode_t m = {0, (uint16_t)gfx_width(), (uint16_t)gfx_height(),
+                        (uint8_t)(gfx_is_lfb() ? 32 : 8), 0};
+        display_entry_t e = {m, DISP_CURRENT | DISP_UNAVAILABLE, GFX_REASON_NO_CANDIDATES};
+        g_disp_entries[g_disp_entry_count++] = e;
+    }
+    uint16_t sw = (uint16_t)sysconf_disp_w(), sh = (uint16_t)sysconf_disp_h();
+    if (sw && sh && !display_entry_has(sw, sh) && g_disp_entry_count < DISP_ENTRY_MAX) {
+        gfx_mode_t m = {0, sw, sh, (uint8_t)sysconf_disp_bpp(), 0};
+        display_entry_t e = {m, DISP_UNAVAILABLE, GFX_REASON_SAVED_INVALID};
+        g_disp_entries[g_disp_entry_count++] = e;
+    }
+    gfx_mode_t target_mode;
+    if (gfx_mode_target_missing(&target_mode)
+            && !display_entry_has(target_mode.width, target_mode.height)
+            && g_disp_entry_count < DISP_ENTRY_MAX) {
+        display_entry_t e = {target_mode, DISP_UNAVAILABLE, GFX_REASON_NOT_PROVIDED};
+        g_disp_entries[g_disp_entry_count++] = e;
+    }
+}
+
 static void display_visible(void) {
-    int n=display_rows(),cnt=gfx_mode_count();
+    display_entries_build();
+    int n=display_rows(),cnt=g_disp_entry_count;
     if(g_disp_sel>=cnt)g_disp_sel=cnt?cnt-1:0;
     if(g_disp_sel<0)g_disp_sel=0;
     if(g_disp_top>g_disp_sel)g_disp_top=g_disp_sel;
     if(n>0 && g_disp_sel>=g_disp_top+n)g_disp_top=g_disp_sel-n+1;
 }
+static void display_set_pending_msg(uint16_t w,uint16_t h,uint8_t bpp){
+    char mode[32];int n=0;
+    settings_fmt_mode(w,h,bpp,mode);
+    for(int i=0;mode[i]&&n<40;i++)g_disp_msg_buf[n++]=mode[i];
+    const char* tail="，重启后生效";
+    for(int i=0;tail[i]&&n<62;i++)g_disp_msg_buf[n++]=tail[i];
+    g_disp_msg_buf[n]='\0';
+    g_disp_msg=g_disp_msg_buf;
+}
 static void display_save(void) {
-    gfx_mode_t m;
-    if(gfx_mode_get(g_disp_sel,&m)!=0)return;
-    if(sysconf_save_disp(m.width,m.height,m.bpp)!=0)
+    display_entries_build();
+    if(g_disp_sel<0 || g_disp_sel>=g_disp_entry_count)return;
+    display_entry_t* e=&g_disp_entries[g_disp_sel];
+    if(e->state&DISP_UNAVAILABLE){g_disp_msg="该模式不可用，无法保存";return;}
+    if(gfx_mode_find(e->mode.width,e->mode.height)<0){
+        g_disp_msg="该模式不在当前可用列表";
+        return;
+    }
+    if(sysconf_save_disp(e->mode.width,e->mode.height,e->mode.bpp)!=0){
         g_disp_msg="保存失败，请重试";
-    else if(g_disp_sel==gfx_mode_current())g_disp_msg="已保存当前分辨率";
-    else g_disp_msg="已保存，重启后生效";
+        return;
+    }
+    if(e->mode.width==(uint16_t)gfx_width() && e->mode.height==(uint16_t)gfx_height()){
+        g_disp_msg="已保存当前分辨率";
+        g_disp_pending=0;
+    }else{
+        display_set_pending_msg(e->mode.width,e->mode.height,e->mode.bpp);
+        g_disp_pending=1;
+    }
 }
 static void display_safe(void) {
-    for(int i=0;i<gfx_mode_count();i++) {
-        gfx_mode_t m;gfx_mode_get(i,&m);
-        if(m.width==640 && m.height==480){g_disp_sel=i;display_visible();display_save();return;}
+    int i=gfx_mode_pick_smallest();
+    if(i<0){g_disp_msg="未获得可切换模式，显示保持不变";return;}
+    g_disp_sel=i;display_visible();display_save();
+}
+static void display_undo(void) {
+    if(g_disp_saved_w==0){g_disp_msg="无可撤销的保存值";return;}
+    if(sysconf_save_disp(g_disp_saved_w,g_disp_saved_h,g_disp_saved_bpp)!=0){
+        g_disp_msg="撤销失败，请重试";
+        return;
     }
-    g_disp_msg="设备未提供 640 x 480";
+    g_disp_pending=0;
+    g_disp_msg="已撤销，未更改分辨率";
 }
 void settings_open(void) {
     connectivity_open();
     sysconf_load();
     g_appearance_msg=0;g_appearance_sel=0;
-    g_open=1;g_category=0;g_disp_top=0;g_disp_msg=0;g_restart_confirm=0;
+    g_open=1;g_category=0;g_category_top=0;g_category_rows=0;g_net_view=CONN_VIEW_WIRED;g_disp_top=0;g_disp_msg=0;g_restart_confirm=0;
     g_pw_step=0;g_pw_old_len=g_pw_new_len=g_pw_confirm_len=0;g_pw_msg=0;
+    g_disp_saved_w=(uint16_t)sysconf_disp_w();
+    g_disp_saved_h=(uint16_t)sysconf_disp_h();
+    g_disp_saved_bpp=(uint8_t)sysconf_disp_bpp();
+    g_disp_pending=(g_disp_saved_w && (g_disp_saved_w!=(uint16_t)gfx_width()||g_disp_saved_h!=(uint16_t)gfx_height()))?1:0;
     g_disp_sel=gfx_mode_current();if(g_disp_sel<0)g_disp_sel=0;
     for(int i=0;i<gfx_mode_count();i++) {
         gfx_mode_t m;gfx_mode_get(i,&m);
@@ -153,13 +280,27 @@ void settings_draw(int x, int y, int w, int h) {
     // Sidebar (左侧 1/3)
     int sw = settings_sidebar();
     int row = settings_row();
+    int cat_rows=sidebar_rows();
+    if(cat_rows!=g_category_rows){g_category_rows=cat_rows;sidebar_reveal();}
+    else sidebar_clamp();
     gfx_fill_idx(x, y, x + sw - 1, y + h - 1, bg);
-    for (int i = 0; i < N_CATEGORY; i++) {
-        int yy = y + 8 + i * row;
+    for (int slot = 0; slot < cat_rows; slot++) {
+        int i=g_category_top+slot;
+        int yy = y + 8 + slot * row;
         if (i == g_category) {
             gfx_fill_round_idx(x + 4, yy, x + sw - 8, yy + row - 4, 4, accent);
         }
-        cjk_ui_text_over(x + 12, yy + 2, categories[i], i == g_category ? on_accent : soft);
+        cjk_ui_text_ellipsis(x + 12, yy + 2, categories[i], sw-20,
+                             i == g_category ? on_accent : soft,i==g_category?accent:bg);
+    }
+    if(cat_rows<N_CATEGORY){
+        int yy=y+h-row,half=sw/2;
+        for(int i=0;i<2;i++){
+            int xx=x+4+i*half,enabled=i?g_category_top+cat_rows<N_CATEGORY:g_category_top>0;
+            uint8_t surface=theme_get_color_idx(COLOR_FIELD);
+            gfx_fill_round_idx(xx,yy,xx+half-8,yy+row-4,4,surface);
+            cjk_ui_text_ellipsis(xx+4,yy+2,i?"下":"上",half-12,enabled?fg:soft,surface);
+        }
     }
 
     // Content (右侧 2/3)
@@ -170,13 +311,18 @@ void settings_draw(int x, int y, int w, int h) {
     // 按 category 显示设置项
     switch (g_category) {
         case 0: {
-            static const char* labels[]={"主题","强调色","桌面动画","降低动画","透明效果"};
+            static const char* labels[]={"主题","强调色","桌面动画","降低动画","透明效果","界面缩放"};
             static const char* colors[]={"蓝色","紫色","青绿","琥珀"};
+            static const char* scale_labels[]={"1 倍","1.25 倍","1.5 倍","2 倍"};
+            int si=0;
+            { int sc=theme_get_ui_scale();
+              if(sc==1250)si=1;else if(sc==1500)si=2;else if(sc==2000)si=3; }
             const char* values[]={theme_get_mode()==THEME_MODE_DARK?"深色":"浅色",
                 colors[theme_get_accent_choice()],anim_get_enabled()?"开启":"关闭",
-                anim_get_reduced()?"开启":"关闭",theme_get_blur_level()==BLUR_LEVEL_0?"关闭":"开启"};
+                anim_get_reduced()?"开启":"关闭",theme_get_blur_level()==BLUR_LEVEL_0?"关闭":"开启",
+                scale_labels[si]};
             int gap=row+8;
-            for(int i=0;i<5;i++) {
+            for(int i=0;i<6;i++) {
                 int yy=y+8+i*gap;
                 uint8_t surface=theme_get_color_idx(i==g_appearance_sel?COLOR_HOVER:COLOR_FIELD);
                 gfx_fill_round_idx(cx+4,yy,cx+cw-4,yy+row-1,theme_get_radius(RADIUS_CTRL_T),surface);
@@ -237,16 +383,28 @@ void settings_draw(int x, int y, int w, int h) {
             settings_fmt_mode((uint16_t)gfx_width(),(uint16_t)gfx_height(),gfx_is_lfb()?32:8,buf);
             cjk_ui_text_over(cx+8,y+4,"当前分辨率",fg);
             cjk_ui_text_over(cx+8,y+row+4,buf,soft);
-            int cnt=gfx_mode_count();
-            cjk_ui_text_ellipsis(cx+8,y+2*row+4,cnt?"选择后保存，重启生效":"当前驱动不支持调整",cw-16,soft,bg);
             display_visible();
+            int cnt=g_disp_entry_count;
+            gfx_display_status_t ds; gfx_display_status(&ds);
+            int safe=(ds.src==GFX_SRC_SHIFT);
+            const char* hint=safe?"安全显示模式：已忽略已保存偏好"
+                                  :(cnt?"选择后保存，重启生效":"当前显示路径未发布候选");
+            cjk_ui_text_ellipsis(cx+8,y+2*row+4,hint,cw-16,soft,bg);
             int rows=display_rows();
             for(int n=0;n<rows && g_disp_top+n<cnt;n++) {
                 int i=g_disp_top+n,yy=y+(3+n)*row;
-                gfx_mode_t m;gfx_mode_get(i,&m);
+                display_entry_t* e=&g_disp_entries[i];
                 if(i==g_disp_sel)gfx_fill_round_idx(cx+4,yy,cx+cw-4,yy+row-4,4,accent);
-                settings_fmt_mode(m.width,m.height,m.bpp,buf);
-                cjk_ui_text_ellipsis(cx+8,yy+2,buf,cw-16,i==g_disp_sel?on_accent:soft,i==g_disp_sel?accent:bg);
+                settings_fmt_mode(e->mode.width,e->mode.height,e->mode.bpp,buf);
+                cjk_ui_text_ellipsis(cx+8,yy+2,buf,cw*2/3-8,i==g_disp_sel?on_accent:soft,i==g_disp_sel?accent:bg);
+                const char* tag=0;
+                if(e->state&DISP_UNAVAILABLE){
+                    if(e->reason==GFX_REASON_NO_CANDIDATES||e->reason==GFX_REASON_NO_CANDIDATES_BIOS)tag="未发布候选";
+                    else if(e->reason==GFX_REASON_SAVED_INVALID)tag="已保存值不可用";
+                    else tag="固件未提供";
+                }else if(e->state&DISP_CURRENT)tag="当前";
+                else if(e->state&DISP_RECOMMENDED)tag="推荐";
+                if(tag)cjk_ui_text_ellipsis(cx+cw*2/3,yy+2,tag,cw/3-16,i==g_disp_sel?on_accent:soft,i==g_disp_sel?accent:bg);
             }
             if(cnt>0 && rows>0) {
                 int yy=y+h-3*row,half=cw/2;
@@ -256,9 +414,13 @@ void settings_draw(int x, int y, int w, int h) {
                 gfx_fill_round_idx(cx+4,yy,cx+half-4,yy+row-4,4,accent);
                 gfx_fill_round_idx(cx+half+4,yy,cx+cw-4,yy+row-4,4,accent);
                 cjk_ui_text_ellipsis(cx+8,yy+2,"保存",half-16,on_accent,accent);
-                cjk_ui_text_ellipsis(cx+half+8,yy+2,"恢复 640",half-16,on_accent,accent);
+                cjk_ui_text_ellipsis(cx+half+8,yy+2,safe?"恢复已保存":"恢复安全",half-16,on_accent,accent);
             }
-            if(g_disp_msg)cjk_ui_text_ellipsis(cx+8,y+h-row+2,g_disp_msg,cw-16,soft,bg);
+            if(g_disp_msg)cjk_ui_text_ellipsis(cx+8,y+h-row+2,g_disp_msg,cw/2-16,soft,bg);
+            if(g_disp_pending){
+                cjk_ui_text_ellipsis(cx+cw/2,y+h-row+2,g_restart_confirm?"确认重启":"立即重启",cw/4-8,accent,soft);
+                cjk_ui_text_ellipsis(cx+3*cw/4,y+h-row+2,"撤销",cw/4-8,accent,soft);
+            }
             break;
         }
         case 6: {
@@ -266,7 +428,7 @@ void settings_draw(int x, int y, int w, int h) {
             cjk_ui_text_ellipsis(cx+12,y+row+12,"重启前请保存文件",cw-24,soft,bg);
             gfx_fill_round_idx(cx+12,y+3*row,cx+cw-12,y+4*row-4,4,accent);
             cjk_ui_text_ellipsis(cx+20,y+3*row+2,g_restart_confirm?"确认重启":"重启系统",cw-40,on_accent,accent);
-            cjk_ui_text_ellipsis(cx+12,y+5*row,"按住 Shift 启动可恢复显示",cw-24,soft,bg);
+            cjk_ui_text_ellipsis(cx+12,y+5*row,"按住 Shift 启动可进入安全显示",cw-24,soft,bg);
             break;
         }
         case 4: {  // 用户
@@ -300,8 +462,18 @@ void settings_draw(int x, int y, int w, int h) {
                 cjk_ui_text_over(cx + 12, y + h - 24, g_pw_msg, soft);
             break;
         }
-        case 3: case 8:
-            connectivity_draw(g_category==8,cx,y,cw,h);
+        case 3: {
+            // 网络分类内的"有线/无线"子标签 (不新增顶层分类)
+            int tab_h = row;
+            cjk_ui_text_over(cx + 10, y + 4, "有线网络", g_net_view==CONN_VIEW_WIRED?fg:soft);
+            cjk_ui_text_over(cx + cw/2 + 4, y + 4, "无线网络", g_net_view==CONN_VIEW_WIRELESS?fg:soft);
+            if(g_net_view==CONN_VIEW_WIRED) gfx_fill_round_idx(cx+6,y+tab_h-3,cx+cw/2-4,y+tab_h-1,2,accent);
+            else gfx_fill_round_idx(cx+cw/2+2,y+tab_h-3,cx+cw-6,y+tab_h-1,2,accent);
+            connectivity_draw(g_net_view,cx,y+tab_h,cw,h-tab_h);
+            break;
+        }
+        case 8:
+            connectivity_draw(CONN_VIEW_BLUETOOTH,cx,y,cw,h);
             break;
         default:
             cjk_ui_text_over(cx + 12, y + 12, categories[g_category], soft);
@@ -361,15 +533,21 @@ int settings_on_key(int key) {
         return 1;
     }
 
-    if(key==KEY_TAB){g_category=(g_category+1)%N_CATEGORY;g_restart_confirm=0;return 1;}
-    if((g_category==3||g_category==8)&&connectivity_key(g_category==8,key))return 1;
+    if(key==KEY_TAB){g_category=(g_category+1)%N_CATEGORY;g_restart_confirm=0;sidebar_reveal();return 1;}
+    if(g_category==3){
+        if(key==KEY_PGUP){g_net_view=CONN_VIEW_WIRED;return 1;}
+        if(key==KEY_PGDN){g_net_view=CONN_VIEW_WIRELESS;return 1;}
+        if(connectivity_key(g_net_view,key))return 1;
+    }
+    if(g_category==8&&connectivity_key(CONN_VIEW_BLUETOOTH,key))return 1;
     if(g_category==0) {
         if(key==KEY_UP){if(g_appearance_sel>0)g_appearance_sel--;return 1;}
-        if(key==KEY_DOWN){if(g_appearance_sel<4)g_appearance_sel++;return 1;}
+        if(key==KEY_DOWN){if(g_appearance_sel<5)g_appearance_sel++;return 1;}
         if(key==KEY_ENTER||key==' '){appearance_change(g_appearance_sel);return 1;}
     }
     if (g_category == 1) {
-        int cnt=gfx_mode_count(),step=display_rows();if(step<1)step=1;
+        display_entries_build();
+        int cnt=g_disp_entry_count,step=display_rows();if(step<1)step=1;
         if(key==KEY_UP || key==KEY_WHEEL_UP)g_disp_sel--;
         else if(key==KEY_DOWN || key==KEY_WHEEL_DOWN)g_disp_sel++;
         else if(key==KEY_PGUP)g_disp_sel-=step;
@@ -382,8 +560,8 @@ int settings_on_key(int key) {
         if(key!=KEY_ESC){g_disp_msg=0;return 1;}
     }
     if (key == KEY_ESC) { settings_close(); return GUI_KEY_CLOSE; }
-    if (key == KEY_UP) { if (g_category > 0) g_category--; return 1; }
-    if (key == KEY_DOWN) { if (g_category < N_CATEGORY - 1) g_category++; return 1; }
+    if (key == KEY_UP) { if (g_category > 0) g_category--; sidebar_reveal(); return 1; }
+    if (key == KEY_DOWN) { if (g_category < N_CATEGORY - 1) g_category++; sidebar_reveal(); return 1; }
     return 0;
 }
 
@@ -396,18 +574,25 @@ int settings_on_mouse(int mx, int my, int ldown) {
     int cw = g_pw - sw - 8;
 
     if (mx >= g_px && mx < g_px + sw) {
-        for (int i = 0; i < N_CATEGORY; i++) {
-            int yy = g_py + 8 + i * row;
+        int rows=sidebar_rows();
+        if(rows<N_CATEGORY&&my>=g_py+g_ph-row){sidebar_page(mx<g_px+sw/2?-1:1);return 1;}
+        for (int slot = 0; slot < rows; slot++) {
+            int i=g_category_top+slot,yy = g_py + 8 + slot * row;
             if (my >= yy && my < yy + row - 4) { g_restart_confirm=0; g_category = i; return 1; }
         }
         return 1;
     }
 
     if (mx >= cx && mx < cx + cw) {
-        if(g_category==3||g_category==8)return connectivity_mouse(g_category==8,mx,my);
+        if(g_category==3){
+            int tab_h=row;
+            if(my<g_py+tab_h){g_net_view=(mx<cx+cw/2)?CONN_VIEW_WIRED:CONN_VIEW_WIRELESS;return 1;}
+            return connectivity_mouse(g_net_view,mx,my);
+        }
+        if(g_category==8)return connectivity_mouse(CONN_VIEW_BLUETOOTH,mx,my);
         if (g_category == 0) {
             int dy=my-g_py-8,gap=row+8;
-            if(dy>=0 && dy/gap<5 && dy%gap<row){g_appearance_sel=dy/gap;appearance_change(g_appearance_sel);}
+            if(dy>=0 && dy/gap<6 && dy%gap<row){g_appearance_sel=dy/gap;appearance_change(g_appearance_sel);}
             return 1;
         }
         if (g_category == 6) {
@@ -417,7 +602,8 @@ int settings_on_mouse(int mx, int my, int ldown) {
             return 1;
         }
         if (g_category == 1) {
-            int cnt=gfx_mode_count(),rows=display_rows();
+            display_entries_build();
+            int cnt=g_disp_entry_count,rows=display_rows();
             if(cnt==0 || rows==0)return 1;
             int dy=my-g_py,footer=g_ph-3*row;
             if(dy>=3*row && dy<3*row+rows*row) {
@@ -428,6 +614,9 @@ int settings_on_mouse(int mx, int my, int ldown) {
                 display_visible();g_disp_msg=0;
             } else if(dy>=footer+row && dy<footer+2*row) {
                 if(mx<cx+cw/2)display_save();else display_safe();
+            } else if(dy>=footer+2*row && dy<footer+3*row && g_disp_pending) {
+                if(mx>=cx+3*cw/4)display_undo();
+                else if(mx>=cx+cw/2){if(g_restart_confirm)desktop_reboot();else g_restart_confirm=1;}
             }
             return 1;
         }

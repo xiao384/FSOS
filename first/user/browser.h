@@ -15,4 +15,8 @@ int  browser_key(int k);
 int  browser_on_mouse(int mx, int my, int ldown);
 int  browser_tick(void);
 
+// 地址协议判定与 HTTPS 不支持提示 (降级路径, spec 5.5.3-3)
+int  browser_url_is_https(const char* url);
+void browser_show_unsupported(const char* url);
+
 #endif // BROWSER_H

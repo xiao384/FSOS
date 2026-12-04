@@ -211,6 +211,10 @@ start:
     mov ds, ax
 
     ; ---- 进入保护模式, 构建页表, 进长模式 ----
+    ; BIOS keyboard/video services can return with IF=1; the real-mode IDT
+    ; cannot handle IRQs after switching modes. Kernel installs its own IDT.
+    cli
+    cld
     lgdt [gdt_ptr]
     DBG '5'
     mov eax, cr0
@@ -319,7 +323,7 @@ pm_start:
 
     mov ecx, 0xC0000080         ; EFER MSR
     rdmsr
-    or eax, 0x100               ; LME (long mode enable)
+    or eax, 0x900               ; LME (bit8) + NXE (bit11)
     xor edx, edx
     wrmsr
 
@@ -330,7 +334,7 @@ pm_start:
     DBGI '7'
 
     mov eax, cr0
-    or eax, 0x80000001          ; PG | PE
+    or eax, 0x80010001          ; PG | PE | WP
     mov cr0, eax
 
     jmp 0x08:pm64_start         ; 远跳进入 64 位长模式
@@ -784,6 +788,12 @@ vbe_setup:
 load_disp_pref:
     pusha
     push es
+    ; disp_boot_t @0x66C0: magic + 默认 (src=default, reason=ok, req=0)
+    mov dword [0x66C0], 0x42505344
+    mov word [0x66C4], 0
+    mov word [0x66C6], 0
+    mov byte [0x66C8], 0
+    mov byte [0x66C9], 0
     ; 按住 Shift 启动时忽略保存值，优先 640x480，便于恢复显示。
     mov ah, 0x02
     int 0x16
@@ -818,15 +828,57 @@ load_disp_pref:
     mov bx, [0x721C]                   ; disp_h
     test bx, bx
     jz .ldp_done                       ; 未设置偏好, 跳过
+    mov byte [0x66C8], 1               ; src = saved
+    mov [0x66C4], ax
+    mov [0x66C6], bx
     jmp .ldp_match
 .ldp_safe:
-    mov ax, 640
-    mov bx, 480
+    ; 安全模式 = 候选集合中的最小可用 (不再写死 640x480)。
+    ; 0x7700..0x7705 为本次比较的临时区 (候选数组自 0x7800 起)。
+    movzx cx, byte [0x77FF]
+    test cx, cx
+    jz .ldp_no_cand
+    mov word [0x7700], 0               ; best index
+    mov ax, [0x7802]
+    mov dx, [0x7804]
+    mul dx
+    mov [0x7702], ax                   ; best area lo
+    mov [0x7704], dx                   ; best area hi
+    mov si, 1
+.ldp_safe_loop:
+    cmp si, cx
+    jae .ldp_safe_done
+    mov di, si
+    shl di, 3
+    mov ax, [0x7802 + di]
+    mov dx, [0x7804 + di]
+    mul dx
+    cmp dx, [0x7704]
+    ja .ldp_safe_next
+    jb .ldp_safe_take
+    cmp ax, [0x7702]
+    jae .ldp_safe_next
+.ldp_safe_take:
+    mov [0x7700], si
+    mov [0x7702], ax
+    mov [0x7704], dx
+.ldp_safe_next:
+    inc si
+    jmp .ldp_safe_loop
+.ldp_safe_done:
+    mov si, [0x7700]
+    mov di, si
+    shl di, 3
+    mov ax, [0x7802 + di]
+    mov bx, [0x7804 + di]
+    mov byte [0x66C8], 2               ; src = safe (shift)
+    mov [0x66C4], ax
+    mov [0x66C6], bx
 .ldp_match:
     ; 5. 在候选列表中查找匹配 (width=ax, height=bx)
     movzx cx, byte [0x77FF]            ; cx = 候选计数
     test cx, cx
-    jz .ldp_done
+    jz .ldp_no_cand
     xor si, si                         ; si = index
 .ldp_search:
     mov di, si
@@ -859,6 +911,13 @@ load_disp_pref:
     inc si
     cmp si, cx
     jb .ldp_search
+.ldp_no_cand:
+    cmp byte [0x66C8], 1
+    jne .ldp_no_cand_plain
+    mov byte [0x66C9], 4               ; saved_invalid (保存值不可用)
+    jmp .ldp_done
+.ldp_no_cand_plain:
+    mov byte [0x66C9], 3               ; reason = no_candidates (BIOS)
 .ldp_done:
     pop es
     popa

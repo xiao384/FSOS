@@ -78,16 +78,19 @@ void win_snap_preview_draw(snap_region_t region) {
 
 void win_snap_commit(app_t* a, snap_region_t region) {
     if (!a || region == SNAP_NONE) return;
+    // 若当前已是任意特殊态, 先还原出普通几何, 再存入 snap 专用槽。
+    // 这样 snap→max→还原、以及重复 snap, 都始终以最初普通几何为基准。
+    if (a->geom_state != WM_GEOM_NORMAL) wm_restore_normal(a);
     a->ox = a->x; a->oy = a->y; a->ow = a->w; a->oh = a->h;
     snap_geom(region, &a->x, &a->y, &a->w, &a->h);
     a->snap_region = region;
-    a->maximized = 0;
+    a->geom_state = WM_GEOM_SNAP;
+    wm_sync_compat_flags(a);
     compositor_invalidate_all();
 }
 
 void win_snap_restore(app_t* a) {
-    if (!a || a->snap_region == SNAP_NONE) return;
-    a->x = a->ox; a->y = a->oy; a->w = a->ow; a->h = a->oh;
-    a->snap_region = SNAP_NONE;
+    if (!a || a->geom_state != WM_GEOM_SNAP) return;
+    wm_restore_normal(a);
     compositor_invalidate_all();
 }

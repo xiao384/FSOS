@@ -260,9 +260,50 @@ void taskmgr_run(void) {
 /* Nonmodal desktop adapter. The existing registry is explicitly presented as
    services; its synthetic CPU estimates are not shown as process telemetry. */
 #include "window.h"
-static int tm_sel,tm_top,tm_confirm,tm_x,tm_y,tm_w,tm_h;
+#include "sysgui.h"
+static int tm_sel,tm_top,tm_confirm,tm_x,tm_y,tm_w,tm_h,tm_page;
 static uint32_t tm_last;static char tm_status[48];
-void taskmgr_open(void){proc_init();tm_sel=tm_top=tm_confirm=0;tm_status[0]=0;tm_last=get_ticks();}
+void taskmgr_open(void){proc_init();tm_sel=tm_top=tm_confirm=tm_page=0;tm_status[0]=0;tm_last=get_ticks();}
+
+// T7: 启动项审查
+int taskmgr_startup_count(void){
+    int n=0; for(int i=0;i<NAPP;i++) if(g_app[i].open) n++;
+    return n;
+}
+int taskmgr_startup_abnormal(int i){
+    if(i<0||i>=NAPP||!g_app[i].open) return 0;
+    if(g_app[i].minimized) return 1;
+    if(g_app[i].w<240||g_app[i].h<160) return 1;
+    { int bn=0; for(int j=0;j<SYSGUI_FIRST_APP;j++) if(g_app[j].open) bn++;
+      if(i<SYSGUI_FIRST_APP&&bn>1) return 1; }
+    return 0;
+}
+
+static void taskmgr_startup_draw(int x,int y,int w,int h,uint8_t bg,uint8_t fg,uint8_t soft,uint8_t hover){
+    int row=theme_get_metric(METRIC_ROW_HEIGHT),fh=theme_get_font_h(FONT_TOKEN_BODY);
+    cjk_ui_text(x+8,y+4,"启动项审查",fg,bg);
+    cjk_ui_text(x+w-120,y+4,tm_page?"[1/2] 启动项":"[2/2] 进程",soft,bg);
+    int rows=(h-3*row)/row;if(rows<1)rows=1;
+    if(tm_sel<tm_top)tm_top=tm_sel;if(tm_sel>=tm_top+rows)tm_top=tm_sel-rows+1;
+    int n=taskmgr_startup_count();
+    int vis=0;
+    for(int i=0;i<NAPP&&vis<rows;i++){
+        if(!g_app[i].open)continue;
+        int idx=i;
+        if(vis<tm_top){vis++;continue;}
+        int yy=y+2*row+(vis-tm_top)*row;
+        uint8_t rb=vis==tm_sel?hover:bg;
+        gfx_fill_round_idx(x+4,yy,x+w-5,yy+row-2,4,rb);
+        cjk_ui_text_ellipsis(x+12,yy+(row-fh)/2,g_app[idx].name,w-110,fg,rb);
+        char geo[32];
+        char ab=taskmgr_startup_abnormal(idx);
+        if(ab){cjk_ui_text(x+w-90,yy+(row-fh)/2,"异常",theme_get_color_idx(COLOR_ACCENT),rb);}
+        else {cjk_ui_text(x+w-90,yy+(row-fh)/2,"正常",soft,rb);}
+        vis++;
+    }
+    cjk_ui_text_ellipsis(x+8,y+h-row+4,tm_status[0]?tm_status:"Tab 切换页 · Esc 关闭",w-16,soft,bg);
+}
+
 void taskmgr_draw(int x,int y,int w,int h){
     tm_x=x;tm_y=y;tm_w=w;tm_h=h;
     uint8_t bg=theme_get_color_idx(COLOR_BG_PANEL),fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT),hover=theme_get_color_idx(COLOR_HOVER);
@@ -270,6 +311,7 @@ void taskmgr_draw(int x,int y,int w,int h){
     gfx_fill_idx(x,y,x+w-1,y+h-1,bg);
     char mem[24];uitoa((uint32_t)(phys_mem_used_bytes()/1024),mem,0);
     cjk_ui_text(x+8,y+4,"内存使用 KB",soft,bg);cjk_ui_text(x+128,y+4,mem,fg,bg);
+    if(tm_page==1){taskmgr_startup_draw(x,y,w,h,bg,fg,soft,hover);return;}
     cjk_ui_text(x+8,y+row+4,"系统服务",fg,bg);
     int rows=(h-3*row)/row;if(rows<1)rows=1;
     if(tm_sel<tm_top)tm_top=tm_sel;if(tm_sel>=tm_top+rows)tm_top=tm_sel-rows+1;
@@ -279,11 +321,18 @@ void taskmgr_draw(int x,int y,int w,int h){
         cjk_ui_text_ellipsis(x+12,yy+(row-fh)/2,p->name,w-110,fg,rb);
         cjk_ui_text_ellipsis(x+w-90,yy+(row-fh)/2,proc_state_str(p->state),80,soft,rb);
     }
-    cjk_ui_text_ellipsis(x+8,y+h-row+4,tm_status[0]?tm_status:"K 结束 · R 恢复 · Esc 关闭",w-16,soft,bg);
+    cjk_ui_text_ellipsis(x+8,y+h-row+4,tm_status[0]?tm_status:"Tab 启动项 · K 结束 · R 恢复 · Esc 关闭",w-16,soft,bg);
 }
 int taskmgr_key(int key){
-    int n=proc_count();if(!n)return 1;
+    if(key==KEY_TAB){tm_page^=1;tm_sel=tm_top=tm_confirm=0;tm_status[0]=0;return 1;}
     if(key==KEY_ESC){if(tm_confirm){tm_confirm=0;tm_status[0]=0;return 1;}return GUI_KEY_CLOSE;}
+    if(tm_page==1){
+        int n=taskmgr_startup_count();if(!n)return 1;
+        if(key==KEY_UP||key==KEY_WHEEL_UP){if(tm_sel>0)tm_sel--;tm_status[0]=0;}
+        if(key==KEY_DOWN||key==KEY_WHEEL_DOWN){if(tm_sel<n-1)tm_sel++;tm_status[0]=0;}
+        return 1;
+    }
+    int n=proc_count();if(!n)return 1;
     if(tm_confirm&&key==KEY_ENTER){int rc=proc_kill(tm_sel);set_status(tm_status,rc==0?"已结束":"无法结束此服务");tm_confirm=0;return 1;}
     if(key==KEY_UP||key==KEY_WHEEL_UP){if(tm_sel>0)tm_sel--;tm_confirm=0;tm_status[0]=0;}
     if(key==KEY_DOWN||key==KEY_WHEEL_DOWN){if(tm_sel<n-1)tm_sel++;tm_confirm=0;tm_status[0]=0;}

@@ -4,7 +4,8 @@
 // 设计依据: .codeartsdoer/specs/gui_framework/design.md 2.1.5 / 2.4.3
 //
 // 优先级: 上下文菜单 > 开始菜单 > 任务栏 > 窗口 > 桌面
-// 容量: EVENT_QUEUE_SIZE=64, 环形缓冲, 满时丢弃最旧事件。
+// 容量: EVENT_QUEUE_SIZE=512, 容纳 255 个按键和 128 个鼠标按下边沿。
+// 驱动采集在队列满时保留未读输入，显式 push 满时仍丢弃最旧事件。
 #ifndef EVENT_QUEUE_H
 #define EVENT_QUEUE_H
 
@@ -26,11 +27,12 @@ typedef struct {
     event_type_t type;
     int    x, y;           // 鼠标坐标 (键盘事件时为光标位置)
     int    key;            // 键盘事件: 按键码; 鼠标事件: 0
+    int    mods;           // 与该按键一起采集的修饰键快照
     int    pressed;        // 1=按下边沿, 0=释放
     uint32_t timestamp;    // 事件时间戳 (get_ticks())
 } gui_event_t;
 
-#define EVENT_QUEUE_SIZE 64
+#define EVENT_QUEUE_SIZE 512
 
 // ---- 分发优先级 (数值越小优先级越高) ----
 typedef enum {
@@ -64,11 +66,11 @@ int  event_queue_pop(gui_event_t* out);
 // 查询队列中事件数量
 int  event_queue_count(void);
 
-// 从输入驱动采集原始事件入队 (kb_poll + mouse_get 差分)
+// 从输入驱动采集原始事件入队 (按下事件保留原始坐标，状态读仅用于移动)
 // 返回采集到的事件数
 int  event_queue_poll_from_drivers(void);
 
-// 重置鼠标边沿检测基线 (跳过一帧/应用切换后调用, 避免把状态突变误判为点击)
+// 同步当前鼠标状态并丢弃此前积压点击 (新会话/应用切换后调用)
 void event_queue_sync_mouse(void);
 
 // 分发队列中所有事件 (按优先级调用注册的处理器, 直至某处理器返回 1; 分发后清空队列)

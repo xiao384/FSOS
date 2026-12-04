@@ -25,6 +25,7 @@
 #define FSOS_SYS_GUI_DESTROY 20U  // gui_destroy(win)        -> 0
 #define FSOS_SYS_GUI_PALETTE 21U  // gui_palette(rgb,count)  -> 复制的项数
 #define FSOS_SYS_GUI_TEXT    22U  // gui_text(win,x,y,color,str) -> 0 (内核字体渲染透明文本)
+#define FSOS_SYS_GUI_RESIZE  26U  // gui_resize(win,w,h)       -> 0 (重分配客户区表面)
 
 // ---- 事件类型 ----
 enum {
@@ -34,6 +35,7 @@ enum {
     FSOS_EV_MOUSE_MOVE,  // a=x, b=y
     FSOS_EV_MOUSE_UP,    // a=x, b=y, c=0
     FSOS_EV_CLOSE,       // 窗口被 WM 关闭, 客户端应退出
+    FSOS_EV_RESIZE,      // a=新客户区宽, b=新客户区高 (窗口最大化/拖动缩放/贴靠后)
 };
 typedef struct {
     uint32_t type;
@@ -69,6 +71,10 @@ static inline int64_t fsos_gui_info(int64_t win, fsos_gui_info_t* out) {
 }
 static inline int64_t fsos_gui_destroy(int64_t win) {
     return fsos_syscall1(FSOS_SYS_GUI_DESTROY, win);
+}
+// 重分配窗口客户区表面为新尺寸 (内核重分配+重映射同一 VA, 客户端指针不变)
+static inline int64_t fsos_gui_resize(int64_t win, int32_t w, int32_t h) {
+    return fsos_syscall3(FSOS_SYS_GUI_RESIZE, win, (int64_t)w, (int64_t)h);
 }
 // 取回调色板: rgb 指向 count*3 字节 (r,g,b) 的缓冲
 static inline int64_t fsos_gui_palette(uint8_t* rgb, uint32_t count) {

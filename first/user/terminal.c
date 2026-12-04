@@ -25,6 +25,7 @@
 #include "bt.h"         // 蓝牙 (bt 命令)
 #include "lang.h"      // Python/C/Java 运行时
 #include "module.h"    // 解释器输出缓冲
+#include "linux_console.h"
 #include "linux.h"     // Linux PIE ELF
 
 static void fill_round(int x0,int y0,int x1,int y1,int r,uint8_t c){
@@ -67,6 +68,33 @@ static int g_edit_row = -1;
 // 输出视口滚动位置：0 = 跟随最新输出到底部，正数 = 向上翻了多少行。
 static int g_scroll_lines = 0;
 static int g_term_rows_last = 1;
+
+static int g_draw_scroll_base = -1;
+static int g_draw_geom_hash = 0;
+
+static int g_term_dirty_x = 0, g_term_dirty_y = 0, g_term_dirty_w = 0, g_term_dirty_h = 0;
+static int g_term_dirty_valid = 0;
+
+static int g_term_cursor_rx = 0, g_term_cursor_ry = 0, g_term_cursor_rw = 0, g_term_cursor_rh = 0;
+
+static void term_dirty_add(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (!g_term_dirty_valid) {
+        g_term_dirty_x = x; g_term_dirty_y = y;
+        g_term_dirty_w = w; g_term_dirty_h = h;
+        g_term_dirty_valid = 1;
+        return;
+    }
+    int x1 = g_term_dirty_x + g_term_dirty_w;
+    int y1 = g_term_dirty_y + g_term_dirty_h;
+    int nx1 = x + w, ny1 = y + h;
+    if (x < g_term_dirty_x) g_term_dirty_x = x;
+    if (y < g_term_dirty_y) g_term_dirty_y = y;
+    if (nx1 > x1) x1 = nx1;
+    if (ny1 > y1) y1 = ny1;
+    g_term_dirty_w = x1 - g_term_dirty_x;
+    g_term_dirty_h = y1 - g_term_dirty_y;
+}
 
 // ---- Shell 引擎全局: 工作目录 / 管道捕获 / 环境变量 ----
 static char  g_shell_cwd[VFS_PATH_MAX] = "/";
@@ -464,7 +492,7 @@ static void show_help(void) {
         int j = 0;
         tmp[j++] = ' '; tmp[j++] = ' ';
         for (int c = 0; g_cmds[i].name[c] && j < 16; c++) tmp[j++] = g_cmds[i].name[c];
-        for (; j < 16; j++) tmp[j++] = ' ';
+        for (; j < 16; j++) tmp[j] = ' ';      // 单步递增: 修复旧式 j++ 的双重递增 (残留栈垃圾渲染成多余字符)
         for (int c = 0; g_cmds[i].help[c] && j < TERM_COLS; c++) tmp[j++] = g_cmds[i].help[c];
         tmp[j] = '\0';
         buf_line(tmp, g_cmds[i].dynamic ? COL_LGREEN : COL_LGRAY);
@@ -542,7 +570,13 @@ static void env_set(const char* name, const char* val) {
     j = 0; while (val[j] && j < 255) { g_env_vl[i][j] = val[j]; j++; } g_env_vl[i][j] = 0;
 }
 const char* env_get(const char* name) {   // 非 static: execve 构造 envp 复用
-    int i = env_find(name); return i < 0 ? 0 : g_env_vl[i];
+    int i = env_find(name);
+    if(i>=0) return g_env_vl[i];
+    if(!str_cmp(name,"PATH")) return "/bin:/usr/bin:/sbin:/usr/sbin";
+    if(!str_cmp(name,"HOME")) return "/";
+    if(!str_cmp(name,"TERM")) return "dumb";
+    if(!str_cmp(name,"SHELL")) return "/bin/sh";
+    return 0;
 }
 static void env_unset(const char* name) {
     int i = env_find(name); if (i < 0) return;
@@ -1751,75 +1785,40 @@ static void sys_poweroff(void) {
 
 // 注册全部内置命令 (放在所有 cmd_* 定义之后, 以便引用其函数指针)
 static void term_init_cmds(void) {
-    g_ncmds = 0;
-    cmd_add("help",     cmd_help,     "show this help", 0, 0);
-    cmd_add("echo",     cmd_echo,     "echo <text>", 0, 0);
-    cmd_add("clear",    cmd_clear,    "clear screen", 0, 0);
-    cmd_add("cls",      cmd_clear,    "clear screen", 0, 0);
-    cmd_add("whoami",   cmd_whoami,   "show current user", 0, 0);
-    cmd_add("id",       cmd_whoami,   "show current user", 0, 0);
-    cmd_add("theme",    cmd_theme,    "theme 0|1|2 (root editable)", 0, 0);
-    cmd_add("config",   cmd_config,   "show system config", 0, 0);
-    cmd_add("ver",      cmd_ver,      "kernel & terminal info", 0, 0);
-    cmd_add("version",  cmd_ver,      "kernel & terminal info", 0, 0);
-    cmd_add("uptime",   cmd_uptime,   "time since boot", 0, 0);
-    cmd_add("meminfo",  cmd_meminfo,  "kernel memory info", 0, 0);
-    cmd_add("diskinfo", cmd_diskinfo, "ATA disk info", 0, 0);
-    cmd_add("users",    cmd_users,    "list user accounts", 0, 0);
-    cmd_add("useradd",  cmd_useradd,  "useradd <n> <p> [1=admin]", 0, 0);
-    cmd_add("userdel",  cmd_userdel,  "userdel <name>", 0, 0);
-    cmd_add("passwd",   cmd_passwd,   "passwd <n> <p>", 0, 0);
-    cmd_add("setrole",  cmd_setrole,  "setrole <n> <0|1>", 0, 0);
-    cmd_add("drivers",  cmd_drivers,  "list system drivers", 0, 0);
-    cmd_add("run",      cmd_run,      "run app/script/program", 0, 0);
-    cmd_add("vtest",    cmd_vtest,    "VFS self-test (Linux-style fs)", 0, 0);
-    cmd_add("python",   cmd_python,   "MicroPython REPL (exit/Ctrl+D returns)", 0, 0);
-    cmd_add("bt",       cmd_bt,       "Better terminal app", 0, 0);
-    cmd_add("vm",       vm_command,   "run virtual machine demo", 0, 0);
-    cmd_add("reboot",   cmd_reboot,   "restart system", 0, 0);
-    cmd_add("poweroff", cmd_poweroff, "power off system", 0, 0);
-    // ---- Linux 风格命令 (基于 VFS) ----
-    cmd_add("ls",       cmd_ls,       "list directory (ls [-l] [-a] [path])", 0, 0);
-    cmd_add("pwd",      cmd_pwd,      "print working directory", 0, 0);
-    cmd_add("cd",       cmd_cd,       "change directory (cd [path])", 0, 0);
-    cmd_add("cat",      cmd_cat,      "concatenate and print files", 0, 0);
-    cmd_add("mkdir",    cmd_mkdir,    "make directories (-p)", 0, 0);
-    cmd_add("rm",       cmd_rm,       "remove files/dirs (-f)", 0, 0);
-    cmd_add("touch",    cmd_touch,    "create empty file", 0, 0);
-    cmd_add("cp",       cmd_cp,       "copy file", 0, 0);
-    cmd_add("mv",       cmd_mv,       "move/rename file", 0, 0);
-    cmd_add("grep",     cmd_grep,     "search text (-i -v)", 0, 0);
-    cmd_add("chmod",    cmd_chmod,    "change mode (chmod <octal> <file>)", 0, 0);
-    cmd_add("head",     cmd_head,     "first lines (-n)", 0, 0);
-    cmd_add("tail",     cmd_tail,     "last lines (-n)", 0, 0);
-    cmd_add("wc",       cmd_wc,       "line/word/char count", 0, 0);
-    cmd_add("env",      cmd_env,      "show environment", 0, 0);
-    cmd_add("export",   cmd_export,   "set environment (export VAR=val)", 0, 0);
-    cmd_add("uname",    cmd_uname,    "system info (-a)", 0, 0);
-    cmd_add("bb",       cmd_bb,       "run static busybox (bb [args])", 0, 0);
-    // ---- 网络 ----
-    cmd_add("ifconfig", cmd_ifconfig, "network status or ifconfig up/down", 0, 0);
-    cmd_add("ping",     cmd_ping,     "ping host (ping [-c n] <ip>)", 0, 0);
-    cmd_add("arp",      cmd_arp,      "show ARP cache", 0, 0);
-    cmd_add("dhcp",     cmd_dhcp,     "renew IP via DHCP", 0, 0);
-    cmd_add("dns",      cmd_dns,      "resolve hostname to IPv4 (dns <host>)", 0, 0);
-    cmd_add("tcp",      cmd_tcp,      "TCP connect test (tcp <host> <port>)", 0, 0);
-    cmd_add("wget",     cmd_wget,     "HTTP download (wget <url>)", 0, 0);
-    cmd_add("bluetooth", cmd_bluetooth, "bluetooth [status|on|off|scan|stop|list|pair N]", 0, 0);
-    cmd_add("ddump",    cmd_ddump,    "dump dir records via fd getdents (diag)", 0, 0);
-    cmd_add("ttydbg",   cmd_ttydbg,   "toggle TTY byte dump to serial (diag)", 0, 0);
+    g_ncmds=0;
+    cmd_add("help",cmd_help,"Linux compatibility help",0,0);
+    cmd_add("clear",cmd_clear,"clear screen",0,0);
 }
 
 // ============================================================
 // 命令分发
 // ============================================================
 void run_command(const char* line) {
-    if (!line || !*line) return;
-    int cap_save = g_capturing; char* dst_save = g_cap_dst; int sz_save = g_cap_dst_sz; int len_save = g_cap_len;
-    char exp[TERM_INPUT_MAX*2 + 32];
-    expand_env(line, exp, sizeof exp);
-    exec_line(exp);
-    g_capturing = cap_save; g_cap_dst = dst_save; g_cap_dst_sz = sz_save; g_cap_len = len_save;
+    if (!line) return;
+    if (linux_console_status(0)>0) {
+        char input[202]; int n=0;
+        while(line[n] && n<200) { input[n]=line[n]; n++; }
+        input[n++]='\n';
+        if(linux_console_input(0,input,n)<0) buf_line("Input not accepted.",COL_LRED);
+        return;
+    }
+    if (!*line) return;
+    if (!str_cmp(line,"clear")) { g_nlines=0; return; }
+    if (!str_cmp(line,"help")) {
+        buf_line("Linux compatibility: BusyBox ash -c (cwd retained)",COL_WHITE);
+        buf_line("Try echo, pwd, cd, ls, cat, uname. Ctrl+C cancels.",COL_LGRAY);
+        buf_line("sh opens a persistent shell. Ctrl+D sends EOF. SSH/VS Code pending.",COL_LGRAY);
+        return;
+    }
+    if (linux_console_command(0,line)==-16)
+        buf_line("Command running; Ctrl+C cancels.",COL_LRED);
+}
+
+static int terminal_poll_linux(void) {
+    char output[1024];
+    int n=linux_console_poll(0,output,sizeof output);
+    if (n>0) buf_write_n(output,n,COL_WHITE);
+    return n>0;
 }
 
 int         term_cmd_count(void)      { return g_ncmds; }
@@ -1867,6 +1866,7 @@ static void terminal_run_c(void) {
     static mouse_state_t g_prev_mouse = {0};
 
     for (;;) {
+        terminal_poll_linux();
         term_draw();
         gfx_flip();              // 刷新画面 (终端用 kb_poll 非阻塞, 需手动翻页)
 
@@ -1891,6 +1891,15 @@ static void terminal_run_c(void) {
         // 键盘: 非阻塞, 处理所有排队按键 (鼠标点击不阻塞键盘)
         int k;
         while ((k = kb_poll()) != 0) {
+            if (k == 3) {
+                linux_console_cancel(0); buf_line("^C",COL_LGRAY);
+                g_inlen=0; g_input[0]=0; g_edit_row=-1; g_hist_pos=g_hist_cnt;
+                continue;
+            }
+            if (k == 4) {
+                if (!g_inlen) { linux_console_eof(0); continue; }
+                k=KEY_ENTER;
+            }
             // F2: 切换拼音输入法
             if (k == KEY_F2) {
                 pinyin_toggle();
@@ -1926,8 +1935,8 @@ static void terminal_run_c(void) {
 
                 g_edit_row = -1;             // 退出活动输入行
 
-                if (g_inlen == 0) continue;
-                if (str_cmp(g_input, "exit") == 0) return;
+                if (g_inlen == 0 && !linux_console_status(0)) continue;
+                if (str_cmp(g_input, "exit") == 0 && !linux_console_status(0)) return;
 
                 hist_add(g_input);
                 run_command(g_input);
@@ -1961,8 +1970,6 @@ static void terminal_run_c(void) {
                 } else {
                     return;                   // 否则退出终端
                 }
-            } else if (k == 4) {             // Ctrl+D: 退出终端
-                return;
             }
         }
 
@@ -2048,23 +2055,43 @@ void terminal_open(void) {
 
 static int term_out_x,term_out_y,term_out_w,term_out_h;
 void terminal_draw(int x,int y,int w,int h){
-    // 自愈: WM 已经在画本窗口, 说明它认为终端是打开的。若终端自身状态为关
-    // (例如 Esc/Ctrl+D 关闭后 WM 仍保留 g_app[8].open=1, 或登录/session 重置
-    //  造成两侧状态失配), 这里懒初始化, 避免出现"窗口在但内容永远空白"。
     if(!g_term_open) terminal_open();
     uint8_t panel=theme_get_color_idx(COLOR_BG_PANEL),title=theme_get_color_idx(COLOR_BG_TITLE),field=theme_get_color_idx(COLOR_FIELD),fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT),accent=theme_get_color_idx(COLOR_ACCENT);
     int fh=theme_get_font_h(FONT_TOKEN_BODY),cw=theme_get_font_w(FONT_TOKEN_ASCII),rh=fh+4,header=fh+12,status=fh+8;
-    gfx_fill_idx(x,y,x+w-1,y+h-1,panel);
-    fill_round(x,y,x+140,y+header-1,6,title);cjk_ui_text(x+12,y+6,"FSOS Terminal",fg,title);
     int input_y=y+h-status-rh-12;
     term_out_x=x+6;term_out_y=y+header+6;term_out_w=w-12;term_out_h=input_y-term_out_y-6;if(term_out_h<0)term_out_h=0;
-    gfx_fill_idx(term_out_x,term_out_y,term_out_x+term_out_w-1,term_out_y+term_out_h-1,field);
     int rows=terminal_output_rows(term_out_h,rh);g_term_rows_last=rows;terminal_scroll_clamp(rows);
     int start=g_nlines-rows-g_scroll_lines;if(start<0)start=0;
-    for(int i=start,yy=term_out_y;i<g_nlines&&yy+fh<=term_out_y+term_out_h;i++,yy+=rh){
-        uint8_t color=g_col[i];if(color==COL_LGRAY||color==COL_WHITE)color=fg;
-        cjk_ui_text_ellipsis(term_out_x+4,yy,g_lines[i],term_out_w-16,color,field);
+    int geom=term_out_w*4096+term_out_h;
+    int delta=g_draw_scroll_base-start;
+    int use_incr=(g_draw_scroll_base>=0 && geom==g_draw_geom_hash && delta!=0 && delta>-rows && delta<rows);
+    if(use_incr){
+        gfx_fill_idx(x,y,x+w-1,term_out_y-1,panel);
+        if(term_out_y+term_out_h<=y+h-1) gfx_fill_idx(x,term_out_y+term_out_h,x+w-1,y+h-1,panel);
+        if(term_out_x>x) gfx_fill_idx(x,term_out_y,term_out_x-1,term_out_y+term_out_h-1,panel);
+        if(term_out_x+term_out_w<=x+w-1) gfx_fill_idx(term_out_x+term_out_w,term_out_y,x+w-1,term_out_y+term_out_h-1,panel);
+        fill_round(x,y,x+140,y+header-1,6,title);cjk_ui_text(x+12,y+6,"FSOS Terminal",fg,title);
+        int dy=delta*rh;
+        if(gfx_is_lfb()){uint8_t R,G,B;gfx_idx_rgb(field,&R,&G,&B);gfx_scroll_rgb(term_out_x,term_out_y,term_out_w,term_out_h,dy,R,G,B);}
+        else gfx_scroll_idx(term_out_x,term_out_y,term_out_w,term_out_h,dy,field);
+        int adelta=delta<0?-delta:delta;
+        int i0=delta>0?start:start+rows-adelta;
+        int i1=delta>0?start+adelta-1:start+rows-1;
+        for(int i=i0,yy=term_out_y+(i0-start)*rh;i<=i1&&i<g_nlines&&yy+fh<=term_out_y+term_out_h;i++,yy+=rh){
+            uint8_t color=g_col[i];if(color==COL_LGRAY||color==COL_WHITE)color=fg;
+            cjk_ui_text_ellipsis(term_out_x+4,yy,g_lines[i],term_out_w-16,color,field);
+        }
+    } else {
+        gfx_fill_idx(x,y,x+w-1,y+h-1,panel);
+        fill_round(x,y,x+140,y+header-1,6,title);cjk_ui_text(x+12,y+6,"FSOS Terminal",fg,title);
+        gfx_fill_idx(term_out_x,term_out_y,term_out_x+term_out_w-1,term_out_y+term_out_h-1,field);
+        for(int i=start,yy=term_out_y;i<g_nlines&&yy+fh<=term_out_y+term_out_h;i++,yy+=rh){
+            if(gfx_clip_active()&&!gfx_clip_intersects(term_out_x+4,yy,term_out_x+term_out_w-5,yy+fh-1))continue;
+            uint8_t color=g_col[i];if(color==COL_LGRAY||color==COL_WHITE)color=fg;
+            cjk_ui_text_ellipsis(term_out_x+4,yy,g_lines[i],term_out_w-16,color,field);
+        }
     }
+    g_draw_scroll_base=start; g_draw_geom_hash=geom;
     int maxs=terminal_scroll_max(rows);
     if(maxs>0){control_t bar;control_init(&bar,CTRL_SCROLLBAR,0,x+w-10,term_out_y,8,term_out_h,0);bar.min_val=0;bar.max_val=maxs;bar.value=maxs-g_scroll_lines;control_draw(&bar);}
     fill_round(x+4,input_y,x+w-5,input_y+rh+4,4,field);rect_round(x+4,input_y,x+w-5,input_y+rh+4,4,accent);
@@ -2074,7 +2101,8 @@ void terminal_draw(int x,int y,int w,int h){
     while(*show&&cjk_ui_text_w(show)+cw>room){show++;while(*show&&((unsigned char)*show&192)==128)show++;}
     cjk_ui_text_ellipsis(x+10+pw,input_y+4,show,room,fg,field);
     if(g_term_cursor_phase){int cx=x+10+pw+cjk_ui_text_w(show);gfx_fill_idx(cx,input_y+4,cx+1,input_y+fh+3,fg);}
-    cjk_ui_text_ellipsis(x+8,y+h-status+4,g_scroll_lines?"历史输出 · 滚轮翻页":"Enter 执行 · 上下键历史 · Ctrl+D 关闭",w-16,soft,panel);
+    {int cx=x+10+pw+cjk_ui_text_w(show);g_term_cursor_rx=cx;g_term_cursor_ry=input_y+4;g_term_cursor_rw=2;g_term_cursor_rh=fh;}
+    cjk_ui_text_ellipsis(x+8,y+h-status+4,g_scroll_lines?"历史输出 · 滚轮翻页":"Enter 执行 · Ctrl+C 取消 · Ctrl+D EOF",w-16,soft,panel);
 }
 
 static void terminal_append_input(const char* p) {
@@ -2091,7 +2119,16 @@ static void terminal_append_input(const char* p) {
 
 int terminal_key(int k) {
     if (!g_term_open) return 0;
-    if(k==3||k==24){gui_clipboard_set(g_input,g_inlen);if(k==24){g_inlen=0;g_input[0]=0;}return 1;}
+    if (k==3) {
+        linux_console_cancel(0); buf_line("^C",COL_LGRAY);
+        g_inlen=0; g_input[0]=0; g_scroll_lines=0; g_hist_pos=g_hist_cnt;
+        return 1;
+    }
+    if (k==4) {
+        if (!g_inlen) { linux_console_eof(0); return 1; }
+        k=KEY_ENTER;
+    }
+    if(k==24){gui_clipboard_set(g_input,g_inlen);g_inlen=0;g_input[0]=0;return 1;}
     if(k==22){terminal_append_input(gui_clipboard_get());return 1;}
 
     if (k == KEY_F2) {
@@ -2132,8 +2169,9 @@ int terminal_key(int k) {
         str_cpy(full + str_len(PROMPT), g_input);
         buf_line(full, COL_LGREEN);
 
-        if (g_inlen == 0) return 1;
-        if (str_cmp(g_input, "exit") == 0 || str_cmp(g_input, "quit") == 0)
+        if (g_inlen == 0 && !linux_console_status(0)) return 1;
+        if (!linux_console_status(0) &&
+            (str_cmp(g_input, "exit") == 0 || str_cmp(g_input, "quit") == 0))
             return 2;
 
         hist_add(g_input);
@@ -2189,7 +2227,7 @@ int terminal_key(int k) {
         return 1;
     }
 
-    if (k == KEY_ESC || k == 4) return 2;
+    if (k == KEY_ESC) return 2;
 
     return 0;
 }
@@ -2207,11 +2245,50 @@ int terminal_on_mouse(int x, int y, int ldown) {
 
 int terminal_on_tick(void) {
     if (!g_term_open) return 0;
+    if (terminal_poll_linux()) {
+        term_dirty_add(term_out_x,term_out_y,term_out_w,term_out_h);
+        return 1;
+    }
     static uint32_t last=0;uint32_t now=get_ticks()/500;
-    if(now==last)return 0;last=now;g_term_cursor_phase=!g_term_cursor_phase;return 1;
+    if(now==last)return 0;last=now;g_term_cursor_phase=!g_term_cursor_phase;
+    term_dirty_add(g_term_cursor_rx, g_term_cursor_ry, g_term_cursor_rw, g_term_cursor_rh);
+    return 1;
+}
+
+int terminal_wheel(int delta) {
+    if (!g_term_open) return 0;
+    if (delta == 0) return 0;
+    int before = g_scroll_lines;
+    terminal_scroll_lines(delta * 3, g_term_rows_last);
+    int change = g_scroll_lines - before;
+    if (change == 0) return 0;
+    int fh = theme_get_font_h(FONT_TOKEN_BODY);
+    int rh = fh + 4;
+    int rows = g_term_rows_last;
+    int abs_c = change < 0 ? -change : change;
+    if (abs_c > 0 && abs_c < rows) {
+        if (change > 0)
+            term_dirty_add(term_out_x, term_out_y, term_out_w, abs_c * rh);
+        else
+            term_dirty_add(term_out_x, term_out_y + term_out_h - abs_c * rh, term_out_w, abs_c * rh);
+    } else {
+        term_dirty_add(term_out_x, term_out_y, term_out_w, term_out_h);
+    }
+    term_dirty_add(term_out_x + term_out_w + 2, term_out_y, 8, term_out_h);
+    return 1;
+}
+
+int terminal_take_dirty(int* x, int* y, int* w, int* h) {
+    if (!g_term_dirty_valid) return 0;
+    if (!x || !y || !w || !h) return 0;
+    *x = g_term_dirty_x; *y = g_term_dirty_y;
+    *w = g_term_dirty_w; *h = g_term_dirty_h;
+    g_term_dirty_valid = 0;
+    return 1;
 }
 
 void terminal_close(void) {
+    linux_console_close(0);
     g_term_open = 0;
     g_inlen = 0;
     g_input[0] = '\0';
@@ -2220,16 +2297,9 @@ void terminal_close(void) {
 // ============================================================
 // 系统终端统一入口
 // ------------------------------------------------------------
-// 系统终端 = Better terminal (MicroPython 应用 pyroot/bt.py)。
-// 它具备完整的命令集 (help/message/users/pkg/install/run ...) 且支持
-// 点击返回页任意行就地输入命令、回车执行。
-//
-// 健壮性: 若 MicroPython 未编译, 或 Better terminal 字节码编译/运行失败,
-// mp_fsos_run 返回 0, 此时回退到内置 C 终端 —— 保证"终端"永远是可用入口,
-// 不会再出现 BT 一闪即退、黑屏回到桌面的现象。
-// ============================================================
+// Both terminal surfaces use real BusyBox programs via the Linux console backend.
+// Interactive PTY and SSH compatibility remain in development.
 void terminal_run(void) {
-    // 默认进入 Linux 兼容的 C 终端 (管道/重定向/环境变量 + 标准命令);
-    // Better terminal (bt.py) 仍可通过终端内输入 "bt" 启动。
     terminal_run_c();
+    linux_console_close(0);
 }

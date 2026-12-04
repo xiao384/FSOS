@@ -26,4 +26,10 @@ int  safe_callback_on_tick(app_t* a);
 // 右键回调 (返回值透传)
 int  safe_callback_on_rmouse(app_t* a, int mx, int my);
 
+// 滚轮回调 (desktop_perf_fix T6: 帧内单次合并手势; 返回 1=已消费)
+int  safe_callback_on_wheel(app_t* a, int delta);
+
+// 脏区取用回调 (desktop_perf_fix T6: 取用并清除应用累积最小脏区; 返回 1=有脏区)
+int  safe_callback_take_dirty(app_t* a, int* x, int* y, int* w, int* h);
+
 #endif // SAFE_CALLBACK_H

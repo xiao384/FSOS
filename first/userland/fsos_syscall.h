@@ -45,6 +45,16 @@
 #define FSOS_SYS_GUI_TEXT    22U
 #define FSOS_SYS_GUI_INJECT  23U  // gui_inject(win,type,a,b,c)  -> 0 (测试: 事件入队)
 #define FSOS_SYS_NANOSLEEP   24U  // nanosleep(ns)             -> 0 (阻塞睡眠)
+#define FSOS_SYS_NET         25U  // net(op,input,output,cap)  -> bytes or negative error
+#define FSOS_SYS_GUI_RESIZE  26U  // gui_resize(win,w,h)       -> 0 (重分配客户区表面)
+#define FSOS_NET_STATUS 0U
+#define FSOS_NET_DHCP   1U
+#define FSOS_NET_UP     2U
+#define FSOS_NET_DOWN   3U
+#define FSOS_NET_DNS    4U
+#define FSOS_NET_PING   5U
+#define FSOS_NET_HTTP   6U
+#define FSOS_NET_OUTPUT_MAX 4096U
 
 // ---- 通用调用封装 (int64_t: LLP64 下 long 仅 32 位, 不可用于指针) ----
 static inline int64_t fsos_syscall0(uint64_t n) {
@@ -72,6 +82,10 @@ static inline int64_t fsos_syscall5(uint64_t n, int64_t a1, int64_t a2, int64_t 
 
 // 指针 -> 64 位寄存器值 (避免 LLP64 下的 long 截断)
 #define FSOS_PTR(p) ((int64_t)(intptr_t)(p))
+#define FSOS_SYS_SHELL 27U
+static inline int64_t fsos_shell(uint64_t op, void* data, uint64_t cap) {
+    return fsos_syscall3(FSOS_SYS_SHELL, (int64_t)op, FSOS_PTR(data), (int64_t)cap);
+}
 
 // ---- libc 雏形 (静态内联, 无外部依赖) ----
 static inline int64_t fsos_write(const char* buf, uint64_t len) { return fsos_syscall2(FSOS_SYS_WRITE, FSOS_PTR(buf), (int64_t)len); }
@@ -89,6 +103,11 @@ static inline int64_t fsos_wait(int64_t pid) { return fsos_syscall1(FSOS_SYS_WAI
 static inline int64_t fsos_brk(int64_t addr) { return fsos_syscall1(FSOS_SYS_BRK, addr); }
 // 阻塞睡眠 ns 纳秒 (降低忙等 CPU 占用)
 static inline int64_t fsos_nanosleep(uint64_t ns) { return fsos_syscall1(FSOS_SYS_NANOSLEEP, (int64_t)ns); }
+// Input must be a NUL-terminated host/URL shorter than 512 bytes (or NULL for
+// status/DHCP/up/down). Output is up to 4096 bytes, with no NUL guarantee.
+static inline int64_t fsos_net(uint64_t op, const char* input, void* output, uint64_t cap) {
+    return fsos_syscall4(FSOS_SYS_NET, (int64_t)op, FSOS_PTR(input), FSOS_PTR(output), (int64_t)cap);
+}
 // 测试用: 向自己的窗口注入合成事件, 验证事件路由管线
 static inline int64_t fsos_gui_inject(int64_t win, int32_t type, int32_t a, int32_t b, int32_t c) {
     return fsos_syscall5(FSOS_SYS_GUI_INJECT, win, (int64_t)type, (int64_t)a, (int64_t)b, (int64_t)c);

@@ -62,6 +62,10 @@ int  anim_get_enabled(void);
 
 // Phase 9: Reduced 模式 (时长缩半, 效果简化)
 void anim_set_reduced(int reduced);
-int  anim_get_reduced(void);
+int anim_get_reduced(void);
+
+// desktop_perf_fix T9: 仅结构性动画 (窗口几何/开始菜单/贴靠预览) 活跃时返回 1
+// 局部动画 (HOVER/BUTTON_PRESS/LAUNCHER_*/DOCK_MAGNIFY) 不计入
+int anim_structural_active(void);
 
 #endif // ANIMATION_H

@@ -155,6 +155,12 @@ int theme_get_font_w(font_token_t id);
 int theme_get_font_h(font_token_t id);
 int theme_get_scale_factor(void);
 
+// ---- 用户可配置 UI 缩放 (GUI_DESIGN_FOUNDATION.md:139) ----
+// permille: 1000=1x, 1250=1.25x, 1500=1.5x, 2000=2x。
+// 影响字体与所有 METRIC_*; 由设置页持久化到 sysconf。
+void theme_set_ui_scale(int permille);
+int  theme_get_ui_scale(void);
+
 // 圆角查询 (按 scale 缩放)
 int theme_get_radius(radius_token_t id);
 

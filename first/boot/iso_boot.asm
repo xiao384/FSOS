@@ -6,9 +6,8 @@
 ;
 ; 本加载器自身 < 64KB, 由 no-emulation 正常载入 0x7C00 (段 0x07C0)。随后:
 ;   1. 开 A20, 用 int10h 拷贝 8x8 字体到 0xB0000 (实模式, 依赖 BIOS);
-;   2. 进入 "unreal 模式" (PM 下把数据段限长设为 4GB, 再退回实模式),
-;      使 int13h 能把 CD 上的内核直接读到高位内存 0x100000+;
-;   3. 用 int13h 扩展读(AH=0x42, LBA 以 2048 字节扇区计)把 kernel.bin 读入 0x100000;
+;   2. 用 int13h 扩展读(AH=0x42, LBA 以 2048 字节扇区计)读到 0x10000;
+;   3. 每块通过保护模式搬到 0x100000+, 再经 16 位段安全退回实模式;
 ;   4. 建 4 级页表, 进 64 位长模式, 跳 KERNEL_ENTRY。
 ;
 ; 构建时由 tools/build_iso.py (_assemble_iso_boot) 注入:
@@ -35,17 +34,11 @@ STAGE_SEG  equ 0x1000            ; 0x1000:0x0000 = 物理 0x10000
 STAGE_OFF  equ 0x0000
 CHUNK_SECT equ 32                ; 每次 32 扇区 = 64KB
 
-; 返回实模式时用的远跳偏移 (rm_unreal 在文件中的偏移, 非绝对地址)
-; 注意: 不能用 `%define RM_OFF (rm_unreal - start)` —— NASM 会把该字面量
-; 重新展开成 `jmp 0x07C0:(rm_unreal - start)` 的"括号标签表达式"形式, 从而
-; 把段值 0x07C0 误解析为段覆盖前缀并丢弃(编码成 jmp 0:0x72)。
-; 正确做法: 用 `equ` 常量, 且必须定义在 rm_unreal 标签 *之后*(使 rm_unreal
-; 在求值 equ 时已可见), 见文件末尾附近的 RM_OFF equ 定义。
-
 ; ---- 调试: 同时输出到 QEMU 0xE9 调试端口与 COM1 (VMware 串口 0x3F8) ----
 ; 注意: NASM 中 `;` 是注释符, 因此不能用 `%define MARK(c) a; b` 的形式,
 ; 必须用 %macro 才能包含多条指令。
 %macro MARK 1
+    pushf                      ; 调试输出不得改写 int13h 返回的 CF
     push dx
     push cx
     push ax
@@ -68,10 +61,12 @@ CHUNK_SECT equ 32                ; 每次 32 扇区 = 64KB
     pop ax
     pop cx
     pop dx
+    popf
 %endmacro
 
 start:
     cli
+    cld
     xor ax, ax
     mov ds, ax
     mov es, ax
@@ -122,67 +117,12 @@ start:
 %endif
     MARK 0x32                   ; '2' 早期初始化完成
 
-    ; ---- 进入 unreal 模式: PM 下把数据段限长设为 4GB, 再退回实模式 ----
-    lgdt [gdt_ptr]
-    mov eax, cr0
-    or eax, 0x01
-    mov cr0, eax
-    jmp 0x08:.pm_unreal
-bits 32
-.pm_unreal:
-    mov ax, 0x10                ; 4GB 数据段 (base 0)
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-    mov esp, 0x7C00
-    MARK 0x37                   ; '7' 已进入 32 位 PM (unreal 准备)
-    ; 退回实模式, 但保留段描述符缓存里的 4GB 限长 -> unreal 模式。
-    ; 返回用的远跳: 段选择子必须是合法 GDT 项。0x18 是 base=0x7C00 的 32 位
-    ; 代码段; 其 IP 取文件偏移(.rm_unreal - start), 于是物理地址 =
-    ; 0x7C00 + 文件偏移 = 加载器内 .rm_unreal 的真实位置。
-    MARK 0x38                   ; '8' 即将清除 PE 退回实模式
-    mov eax, cr0
-    and eax, ~0x01
-    mov cr0, eax
-    ; !! 关键: 清 PE 后必须有一条"序列化指令"提交该写, 否则紧随其后的远跳
-    ;    仍会在 PM 下执行(把 0x07C0 当 GDT 选择子 -> #GP -> 死机)。读取 CR0
-    ;    本身是序列化指令, 足以让 PE=0 在远跳前生效。
-    mov eax, cr0                ; 序列化: 提交 PE 清零
-    ; 再插入一次序列化 + 近跳, 强制 QEMU 结束当前翻译块(TB), 使下面的远跳在
-    ; "PE 已清零"的新 TB 中被翻译(否则仍在 PM 下解析段值 -> #GP -> 死机)。
-    jmp .flush
-.flush:
-    ; 返回实模式: 直接远跳到实模式段 0x07C0, IP 取文件偏移 RM_OFF。
-    ; 注意: 在实模式下远跳的段值被当作"原始段值"解释 (不是 GDT 选择子),
-    ; 于是物理地址 = 0x07C0*16 + RM_OFF = 0x7C00 + RM_OFF = rm_unreal 的真实位置。
-    ; 关键: 该远跳必须以 32 位上下文(bits 32)编码为 ptr16:32
-    ; (EA + 32 位偏移 + 16 位段, 共 6 字节)。实测若切到 bits 16, NASM 会编码成
-    ; 5 字节的 ptr16:16, 执行时无法正确返回实模式(死机)。因此此处不能加 bits 16。
-    MARK 0x2E                   ; '.' 端口写: 强制 QEMU 退出翻译块, 提交 PE=0
-    jmp 0x07C0:(rm_unreal - start)
-bits 16
-rm_unreal:
-    MARK 0x39                   ; '9' 已回到实模式并落到 rm_unreal (PE 清除+远跳成功)
-    ; 诊断: 回读 CR0, 确认 PE 是否真的清除了
-    mov eax, cr0
-    test al, 1
-    jz .pe_ok
-    MARK 0x50                   ; 'P' PE 仍置位 (远跳后仍在 PM!)
-    jmp .pe_done
-.pe_ok:
-    MARK 0x51                   ; 'Q' PE 已清除
-.pe_done:
-    ; 回到实模式后, ds/es/ss 仍可能是 PM 选择子(0x10); 在实模式下会被当作
-    ; 实模式段值(0x100)解释, 导致 org 0x7C00 的数据地址错位。复位为 0。
-
-; RM_OFF 必须定义在 rm_unreal 标签之后: 这样 `equ` 求值时 rm_unreal 已可见,
-; 得到正确文件偏移; 否则 (equ 在标签前) 会得到 0xFFFF 错误偏移。
-RM_OFF equ (rm_unreal - start)
+    ; BIOS 读盘只使用低位暂存区; 每块复制时才切换保护模式。
     xor ax, ax
     mov ds, ax
     mov es, ax
     mov ss, ax
-    MARK 0x33                   ; '3' 进入 unreal 模式 (可访问高位内存)
+    MARK 0x33                   ; '3' 实模式读盘准备完成
     MARK 0x61                   ; 'a' 进入 CD 读阶段
 
     ; 关键: 读取阶段必须关中断。PM<->RM 往返 (pm_copy_chunk 的 popf) 与 BIOS
@@ -214,7 +154,7 @@ RM_OFF equ (rm_unreal - start)
     add eax, ebx
     mov [pkt_lba], eax
     MARK 0x25                   ; '%' LBA 已写入包
-    ; int13h 扩展读到暂存区 STAGE_SEG:STAGE_OFF
+    ; int13h 扩展读到暂存区 STAGE_SEG:STAGE_OFF (盘号用 BIOS 传入并保存的值)
     mov si, pkt
     mov dl, [boot_drv]
     mov ah, 0x42
@@ -252,7 +192,7 @@ RM_OFF equ (rm_unreal - start)
 ; 保护模式小程序: 把暂存区 0x10000 处 chunk_n 个 2048 字节扇区
 ; 拷到 0x100000 + copy_off, 然后退回实模式返回调用者。
 ; 调用约定: 实模式下 call pm_copy_chunk, 内部自管 RM<->PM 切换。
-; 返回实模式复用文件上方已验证过的 ptr16:32 远跳 (段 0x07C0 + 文件偏移)。
+; 清 PE 前先加载 D=0 的 16 位代码段和 B=0 的数据/栈段。
 ; ============================================================
 bits 16
 pm_copy_chunk:
@@ -281,15 +221,19 @@ bits 32
     add edi, 0x100000           ; 目的: 内核加载基址 + 已搬运字节数
     cld
     rep movsd
-    ; 退回实模式 (与 unreal 返回同一套路: 先序列化提交 PE=0, 再 ptr16:32 远跳)
+    ; CR0.PE 清零不会替我们清除 CS.D/SS.B 的描述符缓存。
+    ; 必须先在保护模式下加载 16 位段, 再执行实模式远跳。
+    jmp 0x18:pmc16
+bits 16
+pmc16:
+    mov ax, 0x20
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
     mov eax, cr0
     and eax, ~0x01
     mov cr0, eax
-    mov eax, cr0                ; 序列化
-    jmp .pmc_flush
-.pmc_flush:
-    jmp 0x07C0:(pmc_rm - start) ; 物理地址 = 0x7C00 + 文件偏移
-bits 16
+    jmp 0x0000:pmc_rm
 pmc_rm:
     xor ax, ax
     mov ds, ax
@@ -383,21 +327,21 @@ pm_start:
     mov cr4, eax
     mov ecx, 0xC0000080         ; EFER
     rdmsr
-    or eax, 0x100               ; LME
+    or eax, 0x900               ; LME (bit8) + NXE (bit11)
     xor edx, edx
     wrmsr
     mov eax, 0x9000
     mov cr3, eax
-    lgdt [gdt_ptr]
+    lgdt [gdt64_ptr]
     mov eax, cr0
-    or eax, 0x80000001          ; PG | PE
+    or eax, 0x80010001          ; PG | PE | WP
     mov cr0, eax
     MARK 0x36                   ; '6' 已开分页, 跳内核
     jmp far [pm64_far]
 
 bits 64
 pm64_start:
-    mov ax, 0x28
+    mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov ss, ax
@@ -405,41 +349,41 @@ pm64_start:
     mov rax, KERNEL_ENTRY
     jmp rax
 
-; 跳转到 64 位代码的远指针 (16 位段选择子 + 32 位偏移=pm64_start 的绝对地址)
+; m16:32 远指针: 先 32 位偏移, 后 16 位段选择子。
 pm64_far:
-    dw 0x20
     dd pm64_start
+    dw 0x08
 
 ; ============================================================
-; 单一 GDT (实模式加载一次即可, 全程复用)
+; 读盘/复制使用的保护模式 GDT。
 ;   0x08    32 位代码, base 0
 ;   0x10    32 位数据, base 0, 4GB 限长 (扁平)
-;   0x18    32 位代码, base 0x7C00, 4GB 限长 (unreal 返回用)
-;   0x20    64 位代码, base 0
-;   0x28    64 位数据, base 0
-;   0x07C0  16 位代码, base 0, limit 0xFFFF
-;           注: 清 PE 后远跳回实模式时, 段值 0x07C0 在 PM 下会被当 selector 检查,
-;           因此必须在 GDT 偏移 0x07C0 处放一条合法描述符, 否则在 VMware/QEMU
-;           严格实现上会 #GP/triple fault。
+;   0x18    16 位代码, base 0, limit 0xFFFF (退回实模式)
+;   0x20    16 位数据, base 0, limit 0xFFFF (退回实模式)
 align 4
 gdt:
     dq 0x0000000000000000
     dq 0x00CF9A000000FFFF        ; 0x08: 32-bit code, base 0, limit 4G
     dq 0x00CF92000000FFFF        ; 0x10: 32-bit data, base 0, limit 4G
-    dq 0x00CF9A00007C00FF        ; 0x18: 32-bit code, base 0x7C00, limit 4G
-    dq 0x0020980000000000        ; 0x20: 64-bit code, base 0
-    dq 0x0000920000000000        ; 0x28: 64-bit data, base 0
-    ; padding to selector 0x07C0 (index 0xF8 -> GDT offset 0x7C0)
-    times (0x7C0 - ($ - gdt)) db 0
-    dq 0x00009A007C00FFFF        ; 0x07C0: 16-bit code, base 0x7C00, limit 0xFFFF
-                                 ; 关键: 清 PE 后的远跳会被 CPU 在 PM 下用 GDT 选择子解析,
-                                 ; 该描述符 base 必须为 0x7C00(等于段 0x07C0 * 16), 才能让
-                                 ; 目标线性地址与实模式地址一致(0x7C00+偏移)。base=0 会导致
-                                 ; 跳到 IVT/BIOS 数据区 -> triple fault。
+    dq 0x00009A000000FFFF        ; 0x18: 16-bit code, base 0, limit 64K
+    dq 0x000092000000FFFF        ; 0x20: 16-bit data, base 0, limit 64K
 gdt_end:
 gdt_ptr:
     dw gdt_end - gdt - 1
     dd gdt
+
+; 与 BIOS loader 和 kernel/core/gdt.c 的 handoff ABI 一致。
+; 内核重建 GDT 后第一次中断的 iretq 仍会使用进入内核时的 CS/SS,
+; 所以此处必须使用内核选择子 0x08/0x10。
+align 4
+gdt64:
+    dq 0x0000000000000000
+    dq 0x00209A0000000000        ; 0x08: 64-bit kernel code
+    dq 0x0000920000000000        ; 0x10: kernel data
+gdt64_end:
+gdt64_ptr:
+    dw gdt64_end - gdt64 - 1
+    dd gdt64
 
 ; ---- int13h 扩展读数据包 (16 字节) ----
 pkt:

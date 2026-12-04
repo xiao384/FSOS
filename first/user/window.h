@@ -28,6 +28,7 @@
 #define ACT_POWEROFF  (-7)
 #define ACT_START     (-8)
 #define ACT_SEARCH    (-9)
+#define ACT_TOOLBOX   (-10)   // 打开"FSOS 应用"工具箱 (系统软件架), 不弹开始菜单
 
 // ---- Window Snap 区域 (gui_full_upgrade Phase 4) ----
 typedef enum {
@@ -41,6 +42,16 @@ typedef enum {
     SNAP_QUARTER_BR,
 } snap_region_t;
 
+// ---- 窗口几何状态 (统一状态机) ----
+// 同一时刻窗口恰处于其中一种状态; 特殊状态各存自己的"进入前普通几何",
+// 避免最大化与吸附共用一条恢复槽互相覆盖 (GUI_DESIGN_FOUNDATION.md:111)。
+typedef enum {
+    WM_GEOM_NORMAL = 0,   // 普通几何: 当前 x/y/w/h 即用户几何
+    WM_GEOM_SNAP,         // 吸附态: 原几何存 snap_x/y/w/h (旧 ox..oh)
+    WM_GEOM_MAXIMIZED,    // 最大化: 原几何存 restore_x/y/w/h
+    WM_GEOM_FULLSCREEN,   // 全屏: 原几何存 restore_x/y/w/h (与最大化共用一条槽)
+} wm_geom_state_t;
+
 // app_t::on_key 返回值：1=消费事件，0=未消费，2=请求窗口管理器关闭当前应用。
 #define GUI_KEY_CLOSE 2
 
@@ -51,14 +62,20 @@ typedef struct {
     int        open;
     int        minimized;
     int        maximized;
-    int        ox, oy, ow, oh;   // 最大化前原几何
+    int        ox, oy, ow, oh;   // 原"最大化前几何"——新状态机中作为 snap 专用槽
     int        z;
     void (*draw)(int x, int y, int w, int h);
     int  (*on_key)(int k);
     int  (*on_mouse)(int x, int y, int ldown);
     int  (*on_tick)(void);
     int  (*on_rmouse)(int mx, int my);
+    int  (*on_wheel)(int delta);
+    int  (*take_dirty)(int* x, int* y, int* w, int* h);
     snap_region_t snap_region;   // Phase 4: Window Snap 状态 (默认 SNAP_NONE)
+    // ---- 新增字段放在末尾: 保持上面位置初始化器 (g_app[]) 的兼容性 ----
+    int        fullscreen;       // 兼容字段: geom_state==WM_GEOM_FULLSCREEN
+    int        rx, ry, rw, rh;   // 最大化/全屏态的原普通几何 (与 snap 的 ox..oh 分离)
+    wm_geom_state_t geom_state;  // 统一状态; NORMAL 时 x/y/w/h 即用户几何
 } app_t;
 
 // ---- 命中类型 ----
@@ -72,9 +89,42 @@ typedef enum {
     HT_RESIZE_LEFT=8, HT_RESIZE_RIGHT=16, HT_RESIZE_TOP=32, HT_RESIZE_BOTTOM=64,
 } hit_kind_t;
 
+// ---- 缩放光标形态 (window_startup_fix T1) ----
+typedef enum {
+    CURSOR_ARROW = 0,
+    CURSOR_RESIZE_H,           // 水平双向 (左/右边缘)
+    CURSOR_RESIZE_V,           // 垂直双向 (上/下边缘)
+    CURSOR_RESIZE_DIAG_NW_SE,  // 对角 (左上/右下)
+    CURSOR_RESIZE_DIAG_NE_SW,  // 对角 (右上/左下)
+} cursor_kind_t;
+
+// 边缘悬停命中查询 (纯只读): 返回最高 z 序可缩放窗口下标并写出 edges 位掩码;
+// 未命中或命中不可缩放区返回 -1 且 *edges=0; edges==NULL 直接返回 -1。
+int wm_hit_resize(int mx, int my, int* edges);
+
+// 边缘位掩码 -> 光标形态 (无方向回落 CURSOR_ARROW)
+cursor_kind_t cursor_kind_for_edges(int edges);
+
+// 光标形态单例状态机 (越界 kind 回落 CURSOR_ARROW)
+void wm_cursor_set_kind(cursor_kind_t kind);
+cursor_kind_t wm_cursor_get(void);
+void wm_cursor_reset(void);
+void wm_cursor_update(int mx, int my);  // 内部调 wm_hit_resize + cursor_kind_for_edges
+
+// 按形态绘制鼠标光标 (热点: 箭头在尖端, 缩放形态在中心)
+void wm_cursor_draw(int x, int y, cursor_kind_t kind);
+
+// 光标外接框 (含 1px 描边, 覆盖所有形态最大值), 供脏区失效与绘制同源复用
+void wm_cursor_bounds(int px, int py, int* x, int* y, int* w, int* h);
+
 void wm_constrain(app_t* a);
 void wm_resize(app_t* a, int edges, int x, int y);
+// ---- 统一几何状态机 (GUI_DESIGN_FOUNDATION.md:139 下一步任务) ----
 void wm_toggle_maximize(app_t* a);
+void wm_toggle_fullscreen(app_t* a);
+void wm_restore_normal(app_t* a);          // 从任意特殊状态还原普通几何
+void wm_sync_compat_flags(app_t* a);       // geom_state -> maximized/fullscreen 兼容字段
+wm_geom_state_t wm_window_state(const app_t* a);
 void wm_focus_top(void);
 
 // ==================== 全局状态访问器 ====================

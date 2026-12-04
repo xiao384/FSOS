@@ -7,7 +7,7 @@
 #include "kb.h"
 #include "user.h"
 #include "wm.h"
-#include "editor.h"
+#include "vscode.h"
 #include "filesys.h"
 static anim_id_t g_open_anim=ANIM_INVALID;
 static int g_menu_target=0,g_selected=0,g_query_len=0,g_nav=0;
@@ -19,7 +19,7 @@ static int matches(const char*s,const char*q){
     for(;*s;s++){int i=0;while(q[i]&&s[i]&&lower((unsigned char)q[i])==lower((unsigned char)s[i]))i++;if(!q[i])return 1;}return 0;
 }
 static const char* alias(int act){
-    switch(act){case 6:return "files file manager";case 5:return "editor text";case ACT_TERMINAL:return "terminal shell";case 4:return "devstudio code";case 3:return "settings";case 0:return "about";case 1:return "users";case 2:return "clock";case ACT_PYTHON:return "python";case ACT_CC:return "c c++";case ACT_JAVA:return "java";case 7:return "disk";case 9:return "task manager services";default:return "";}
+    switch(act){case 6:return "files file manager";case 5:return "visual studio code vscode";case ACT_TERMINAL:return "terminal shell";case 3:return "settings";case 0:return "about";case 1:return "users";case 2:return "clock";case 7:return "disk";case 9:return "task manager services";default:return "";}
 }
 static int results(int*out){int n=0;for(int i=0;i<g_nstart;i++)if(g_start[i].act!=ACT_LOGOFF&&(matches(g_start[i].label,g_query)||matches(alias(g_start[i].act),g_query)))out[n++]=i;return n;}
 int startmenu_width(void){int w=560;if(w>VGA_W-16)w=VGA_W-16;return w;}
@@ -38,8 +38,11 @@ static int recent_count(void){return recent_visible()?(g_recent_count<2?g_recent
 static int page_size(void){int rows=(startmenu_height()-grid_top()-44-(recent_visible()?80:0))/row_height();if(rows<1)rows=1;return rows*cols();}
 void startmenu_set_open(int open){
     if(open&&!g_menu_target){g_query_len=0;g_query[0]=0;g_selected=0;g_nav=0;}
-    g_menu_target=!!open;anim_cancel(g_open_anim);
+    open=!!open;
+    if(open==g_menu_target)return;   // 状态未变化: 不播动画 (修复: 开机从未打开也创建
+    anim_cancel(g_open_anim);        // CLOSE 动画 -> startmenu_is_visible() 为真 ->
     g_open_anim=anim_create(open?ANIM_STARTMENU_OPEN:ANIM_STARTMENU_CLOSE,theme_get_anim_duration(ANIM_MENU_T));
+    g_menu_target=open;              // 菜单开机"自开"几秒且点不动)
 }
 void startmenu_item_rect(int i,int*x,int*y,int*w,int*h){
     int list[32],n=results(list),pos=-1;for(int j=0;j<n;j++)if(list[j]==i)pos=j;
@@ -56,19 +59,34 @@ void startmenu_record_file(const char*name,uint32_t dir){
 }
 static int activate(int selected){
     int list[32],n=results(list),nr=recent_count();
+    if(selected<0)return STARTMENU_NONE;
     if(selected<n)return g_start[list[selected]].act;
-    if(selected<n+nr){int i=selected-n;wm_launch_app(5);editor_open_file_in(g_recent[i],g_recent_dir[i]);return STARTMENU_DISMISS;}
-    return selected==n+nr?ACT_LOGOFF:ACT_POWEROFF;
+    if(selected<n+nr){int i=selected-n;wm_launch_app(5);vscode_open_file_in(g_recent[i],g_recent_dir[i]);return STARTMENU_DISMISS;}
+    if(selected==n+nr)return ACT_LOGOFF;
+    if(selected==n+nr+1)return ACT_POWEROFF;
+    return STARTMENU_NONE;   // 索引越界: 不执行任何危险操作(避免误关机)
 }
 int startmenu_on_key(int key,int mods){
     int list[32],n=results(list),total=n+recent_count()+2;
     if(key==KEY_ESC)return STARTMENU_DISMISS;
     if(key==KEY_ENTER)return (!n&&!g_nav)?STARTMENU_NONE:activate(g_selected);
-    int delta=0;
+    int delta=0, arrow=0;
     if(key==KEY_TAB)delta=(mods&KB_MOD_SHIFT)?-1:1;
-    if(key==KEY_RIGHT)delta=1;if(key==KEY_LEFT)delta=-1;
-    if(key==KEY_DOWN)delta=cols();if(key==KEY_UP)delta=-cols();
-    if(delta){g_selected=((g_selected+delta)%total+total)%total;g_nav=1;return STARTMENU_NONE;}
+    else if(key==KEY_RIGHT){delta=1;arrow=1;}
+    else if(key==KEY_LEFT){delta=-1;arrow=1;}
+    else if(key==KEY_DOWN){delta=cols();arrow=1;}
+    else if(key==KEY_UP){delta=-cols();arrow=1;}
+    if(delta){
+        int s=g_selected+delta;
+        if(arrow && n>0 && g_selected<n){
+            // 应用区内用方向键: 不要因步长(cols)或单步越过应用区直接跳到"注销/关机"
+            if(s>n-1)s=n-1;
+            if(s<0)s=0;
+        } else {
+            s=((s%total)+total)%total;   // TAB 或已在页脚/最近区: 正常回绕(可跨段)
+        }
+        g_selected=s; g_nav=1; return STARTMENU_NONE;
+    }
     if(key==KEY_BS&&g_query_len){g_query[--g_query_len]=0;g_selected=0;g_nav=0;}
     else if(key>=32&&key<127&&g_query_len<(int)sizeof(g_query)-1){g_query[g_query_len++]=(char)key;g_query[g_query_len]=0;g_selected=0;g_nav=0;}
     return STARTMENU_NONE;

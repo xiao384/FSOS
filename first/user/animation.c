@@ -2,7 +2,7 @@
 // from cancelling or observing a newly reused slot.
 #include "animation.h"
 #include "idt.h"
-typedef struct {int active;anim_id_t id;uint32_t start;int duration;} instance_t;
+typedef struct {int active;anim_id_t id;anim_type_t type;uint32_t start;int duration;} instance_t;
 static instance_t pool[ANIM_POOL_SIZE];
 static unsigned generation=1;static int enabled=1,finish_dirty=0;
 static int g_reduced=0;  // Phase 9: reduced 模式
@@ -15,7 +15,7 @@ anim_id_t anim_create(anim_type_t type,int duration){
     if(duration<1)duration=1;
     for(int i=0;i<ANIM_POOL_SIZE;i++)if(!pool[i].active){
         if(++generation>=0x07ffffffu)generation=1;
-        pool[i].id=(int)(generation*ANIM_POOL_SIZE+(unsigned)i);pool[i].start=get_ticks();pool[i].duration=duration;pool[i].active=1;return pool[i].id;
+        pool[i].id=(int)(generation*ANIM_POOL_SIZE+(unsigned)i);pool[i].type=type;pool[i].start=get_ticks();pool[i].duration=duration;pool[i].active=1;return pool[i].id;
     }
     return ANIM_INVALID;
 }
@@ -31,3 +31,16 @@ void anim_set_enabled(int value){enabled=!!value;if(!enabled){for(int i=0;i<ANIM
 int anim_get_enabled(void){return enabled;}
 void anim_set_reduced(int reduced){g_reduced=!!reduced;}
 int anim_get_reduced(void){return g_reduced;}
+int anim_structural_active(void){
+    for(int i=0;i<ANIM_POOL_SIZE;i++)if(pool[i].active){
+        switch(pool[i].type){
+            case ANIM_WINDOW_OPEN: case ANIM_WINDOW_CLOSE:
+            case ANIM_WINDOW_MINIMIZE: case ANIM_WINDOW_RESTORE:
+            case ANIM_STARTMENU_OPEN: case ANIM_STARTMENU_CLOSE:
+            case ANIM_SNAP_PREVIEW:
+                return 1;
+            default: break;
+        }
+    }
+    return 0;
+}

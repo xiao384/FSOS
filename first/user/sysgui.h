@@ -18,6 +18,12 @@ void kernel_spawn_userland(const char* name);
 // ---- 系统调用实现 (kernel/core/syscall.c 调用) ----
 int sysgui_create(uint32_t w, uint32_t h, const char* title, uint64_t* out_va, int32_t* out_win);
 int sysgui_commit(int32_t win);
+void sysgui_flush_commits(void); // WM calls every frame before deciding whether to repaint
+int sysgui_resize(int32_t win, int w, int h);   // 重分配客户区表面 (ring3 客户端经 syscall 调用)
+// WM geometry updates retain the latest size even when the input queue is
+// full. Poll delivers it after older queued input and before newer input.
+// P1B.3 (A08): 返回 0=通知已受理 / -1=窗口无效 / -2=入队失败。WM 仅在 0 时提交记忆值。
+int  sysgui_notify_resize(int slot, int w, int h);
 int sysgui_poll(int32_t win, void* evbuf, uint32_t max_events);
 int sysgui_info(int32_t win, void* info_out);
 int sysgui_destroy(int32_t win);

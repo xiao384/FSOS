@@ -17,9 +17,18 @@ void draw_icon(int kind, int x, int y);
 void draw_icon_big(int kind, int x, int y, int size);
 
 void desktop_draw_wallpaper(void);
-void desktop_draw_topbar(void);
+void desktop_draw_topbar(int mx, int my);
 int  desktop_topbar_h(void);            // 顶栏高度 (sidebar 对齐热区用)
 int  desktop_topbar_cluster_x(void);    // 顶栏右侧状态簇左边界 (=控制中心热区)
+
+// ==================== 顶栏下拉菜单 (macOS 风格) ====================
+int  desktop_topbar_item_hit(int mx, int my);   // 命中的菜单项索引(0文件/1编辑/2视图), 否则 -1
+void desktop_topbar_menu_open(int idx);
+void desktop_topbar_menu_close(void);
+int  desktop_topbar_menu_get(void);             // 当前展开的下拉索引, -1=无
+int  desktop_topbar_menu_hit(int mx, int my);   // 命中的条目 act, 否则 -1 (菜单未开/点在外面)
+void desktop_topbar_menu_draw(int mx, int my);  // 绘制展开的下拉面板
+void desktop_topbar_menu_rect(int*x,int*y,int*w,int*h);
 void desktop_icon_rect(int i,int*x,int*y,int*w,int*h);
 void desktop_draw_icons(int mx, int my);
 int  desktop_icon_hit(int mx, int my);
@@ -31,6 +40,9 @@ void desktop_draw_help_overlay(void);
 
 int  desktop_ctx_hit(int mx, int my);
 void desktop_ctx_execute(int idx);
+
+// P1B.5 (A10): 右键菜单几何的唯一来源 — wm 脏区必须复用, 禁止另写一份尺寸。
+void desktop_ctx_rect(int* x, int* y, int* w, int* h, int* row);
 
 // ==================== 电源操作 ====================
 

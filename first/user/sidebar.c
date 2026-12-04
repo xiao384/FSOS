@@ -86,6 +86,12 @@ static void fmt_pair(char* out, uint64_t used, uint64_t total) {
     fmt_bytes(a, used); fmt_bytes(b, total);
     char* p = out; p = put_s(p, a); p = put_s(p, " / "); p = put_s(p, b); *p = 0;
 }
+// 紧凑档 "24.8MB/256MB": 同一行内与标签并列时留出宽度, 避免把标签挤成省略号
+static void fmt_pair_compact(char* out, uint64_t used, uint64_t total) {
+    char a[24], b[24];
+    fmt_bytes(a, used); fmt_bytes(b, total);
+    char* p = out; p = put_s(p, a); p = put_s(p, "/"); p = put_s(p, b); *p = 0;
+}
 
 // ==================== 矢量图标 ====================
 // 人形 (切换用户)
@@ -273,7 +279,10 @@ void sidebar_toggle(void) { sidebar_set_open(!g_target); }
 int sidebar_is_open(void) { return g_target || g_anim != ANIM_INVALID; }
 
 void sidebar_toggle_rect(int* x, int* y, int* w, int* h) {
-    *w=VGA_W>=600?140:64;*x=VGA_W-*w;*y=WM_TASKBAR_Y;*h=WM_TASKBAR_H;
+    // 热区 = 顶栏右侧状态簇 (NET/BT/时间): 与面板滑出方向一致, macOS 控制中心交互习惯。
+    // 面板收起态不绘制入口按钮, 全靠这个热区; 若指到别处, 控制中心将"消失"无法打开。
+    *x = desktop_topbar_cluster_x() - 22; *y = 0;
+    *w = VGA_W - *x - 10; *h = desktop_topbar_h();
 }
 
 static int prog(void) {
@@ -314,11 +323,13 @@ void sidebar_draw(int mx, int my) {
     // 玻璃面板: 毛玻璃(背景模糊 + 半透明) 或 8bpp/性能不足降级为半透明纯色
     int panel_r = theme_get_radius(RADIUS_PANEL_T);
     int blur = theme_get_blur_radius();
+    // 不透明度下限提高: 面板下方窗口文字/标题会穿透半透明底, 造成"UI 错乱"观感。
+    // 保留轻微透明以体现玻璃层次, 但保证正文与开关的对比度。
     if (blur > 0) {
         gfx_blur_rgb(x, y, x + w, y + L.h, blur);
-        gfx_fill_round_rgb_alpha(x, y, x + w, y + L.h, panel_r, 16, 20, 32, 150);
+        gfx_fill_round_rgb_alpha(x, y, x + w, y + L.h, panel_r, 16, 20, 32, 206);
     } else {
-        gfx_fill_round_rgb_alpha(x, y, x + w, y + L.h, panel_r, 16, 20, 32, 214);
+        gfx_fill_round_rgb_alpha(x, y, x + w, y + L.h, panel_r, 16, 20, 32, 238);
     }
     rect_round(x, y, x + w, y + L.h, panel_r, border);
 
@@ -383,12 +394,15 @@ void sidebar_draw(int mx, int my) {
     for (int i = 0; i < 2; i++) {
         int ry = rows_top + i * rh2;
         if (i == 0) ico_chip(ix + 8, ry + 8, soft, panel); else ico_disk(ix + 8, ry + 8, soft, panel);
-        char val[40]; fmt_pair(val, rused[i], rtot[i]);
-        int vw = cjk_ui_text_w(val);
-        int label_w = iw - 22 - vw - 10;
-        if (label_w < 40) label_w = 40;
+        // 数值用紧凑格式并做上限裁剪, 标签保底宽度: 两者都不再互相挤压/溢出卡片
+        char val[40]; fmt_pair_compact(val, rused[i], rtot[i]);
+        int vmax = iw - 22 - 56; if (vmax < 40) vmax = 40;
+        int vw = cjk_ui_text_w(val); if (vw > vmax) vw = vmax;
+        int vx = ix + iw - vw;
+        int label_w = vx - 8 - (ix + 22);
+        if (label_w < 52) label_w = 52;
         cjk_ui_text_ellipsis(ix + 22, ry, rlab[i], label_w, fg, panel);
-        txt(ix + iw - vw, ry, val, soft, panel);
+        cjk_ui_text_ellipsis(vx, ry, val, vw, soft, panel);
         bar(ix + 22, ry + cw, iw - 22, rpct[i], hover, accent);
     }
 
@@ -407,7 +421,11 @@ void sidebar_draw(int mx, int my) {
         else if (!g_nst.link_up) { ns = "链路未连接"; }
         else if (has_ip) { ns = net_ip_str(g_nst.ip, b); nc = fg; }
         else { ns = net_dhcp_progress()<0 ? "获取地址失败" : "正在获取地址"; }
-        txt(ix + iw - cjk_ui_text_w(ns), rnet, ns, nc, panel);
+        // 右侧数值同样限制宽度: IP 等长文本不再溢出卡片边界
+        int nw = cjk_ui_text_w(ns);
+        int nmax = iw - 22 - 72; if (nmax < 40) nmax = 40;
+        if (nw > nmax) nw = nmax;
+        cjk_ui_text_ellipsis(ix + iw - nw, rnet, ns, nw, nc, panel);
     }
 
     // ---------------- 快捷操作 ----------------

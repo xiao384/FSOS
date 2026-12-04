@@ -16,9 +16,16 @@
 #include "event_queue.h" // 事件队列 (登录界面事件驱动)
 #include "syslog.h"       // 登录审计
 
-// hires: 比例缩放宏 (320x200 基准, 高分辨率下按比例放大)
-#define SX(x) ((x) * VGA_W / 320)
-#define SY(y) ((y) * SCREEN_H / 200)
+// hires/P2.4: 单一缩放因子 + 4:3 居中安全边距 (控件/表单)。
+// 640x480 下 u=1/gx=gy=0, 与旧 SX/SY 逐像素一致; 不保留 320/200 双基准。
+static int app_scale_q8(void) {
+    int sx = VGA_W * 256 / 640;
+    int sy = SCREEN_H * 256 / 480;
+    return sx < sy ? sx : sy;
+}
+#define APP_U_Q8 (app_scale_q8())
+#define UX(x) ((x) * 2 * APP_U_Q8 / 256 + (VGA_W - 640 * APP_U_Q8 / 256) / 2)
+#define UY(y) ((y) * 12 * APP_U_Q8 / 5 / 256 + (SCREEN_H - 480 * APP_U_Q8 / 256) / 2)
 
 // ============================================================
 // 自动登录演示模式 (便于直接查看桌面 UI)
@@ -405,7 +412,7 @@ static void screen_main(void) {
         {
             const char* welcome = "欢迎";
             int ww = cjk_text_w(welcome);
-            cjk_text((VGA_W - ww) / 2, SY(40), welcome, COL_YELLOW, COL_PANEL);
+            cjk_text((VGA_W - ww) / 2, UY(40), welcome, COL_YELLOW, COL_PANEL);
         }
         vga_draw_text_center(58, u->name, COL_WHITE, COL_PANEL);
         {
@@ -492,13 +499,13 @@ static void draw_admin_list(int sel) {
         for (int c = 0; u->name[c] && j < 20; c++) line[j++] = u->name[c];
         line[j] = '\0';
         vga_draw_text(14, y + 3, line, COL_WHITE, bg);
-        vga_draw_text(SX(150), y + 3, role_str(u->role),
+        vga_draw_text(UX(150), y + 3, role_str(u->role),
                       (i == sel) ? COL_YELLOW : COL_LGRAY, bg);
     }
 
     // 右侧信息
-    vga_fill_rect(SX(200), SY(18), SX(310), SY(150), COL_PANEL);
-    vga_draw_rect(SX(200), SY(18), SX(310), SY(150), COL_LBLUE);
+    vga_fill_rect(UX(200), UY(18), UX(310), UY(150), COL_PANEL);
+    vga_draw_rect(UX(200), UY(18), UX(310), UY(150), COL_LBLUE);
     if (sel < cnt) {
         const UserRec* u = user_get(sel);
         cjk_text(206, 22, "已选：", COL_LGRAY, COL_PANEL);

@@ -42,3 +42,15 @@ int safe_callback_on_rmouse(app_t* a, int mx, int my) {
     if (!a->on_rmouse) return 0;
     return a->on_rmouse(mx, my);
 }
+int safe_callback_on_wheel(app_t* a, int delta) {
+    if (!app_valid(a)) return 0;
+    if (!a->on_wheel) return 0;
+    return a->on_wheel(delta);
+}
+
+int safe_callback_take_dirty(app_t* a, int* x, int* y, int* w, int* h) {
+    if (!app_valid(a)) return 0;
+    if (!a->take_dirty) return 0;
+    if (!x || !y || !w || !h) return 0;
+    return a->take_dirty(x, y, w, h);
+}

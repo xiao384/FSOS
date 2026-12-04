@@ -115,7 +115,7 @@ static int     g_pending_bullet;
 // 最小字符串工具 (不依赖 libc)
 // ------------------------------------------------------------------
 static int  b_len(const char* s){ int n=0; while(s&&s[n]) n++; return n; }
-static void b_cpy(char* d, const char* s){ int i=0; if(!s){d[0]=0;return;} while(s[i]) d[i]=s[i++]; d[i]=0; }
+static void b_cpy(char* d, const char* s){ int i=0; if(!s){d[0]=0;return;} while(s[i]){ d[i]=s[i]; i++; } d[i]=0; }
 static int  b_cmp(const char* a, const char* b){ if(!a||!b) return 0; while(*a && *a==*b){a++;b++;} return *a==*b; }
 static int  b_ncmp(const char* a, const char* b, int n){ for(int i=0;i<n;i++){ if(a[i]!=b[i]) return 0; if(!a[i]) return 1; } return 1; }
 static int  b_tolower(int c){ if(c>='A'&&c<='Z') return c+32; return c; }
@@ -490,8 +490,26 @@ static void perform_fetch(const char* url){
 
 static void navigate(const char* raw){
     char norm[256]; normalize_url(raw, norm);
+    // 降级路径: 不静默把 https:// 当作 http:// 处理, 而是显式提示且停留当前页 (spec 5.5.3-3)
+    if (browser_url_is_https(norm)){ browser_show_unsupported(norm); return; }
     hist_push(norm);
     perform_fetch(norm);
+}
+
+// 地址协议判定: 1 = https:// (本浏览器不支持), 0 = 其它
+int browser_url_is_https(const char* url){
+    return (url && b_ncmp(url, "https://", 8)) ? 1 : 0;
+}
+
+// HTTPS 不支持提示: 显示业务化文案, 停留当前页(不改动 g_url/历史), 不崩溃。
+void browser_show_unsupported(const char* url){
+    (void)url;
+    b_cpy(g_status, "暂不支持 HTTPS，请使用 http:// 地址");
+    b_cpy(g_errmsg, "暂不支持 HTTPS，请使用 http:// 地址");
+    b_cpy(g_body, "<h1>暂不支持 HTTPS</h1><p>当前内置浏览器暂不支持 HTTPS，请改用 http:// 地址访问。</p>");
+    g_nlines = 0; g_top = 0;
+    g_state = ST_ERROR;
+    g_dirty_req = 1;
 }
 
 static void back(void){ if (g_hc > 0){ g_hc--; perform_fetch(g_hist[g_hc]); } }

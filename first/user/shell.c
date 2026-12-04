@@ -58,7 +58,20 @@ void desktop_draw_wallpaper(void){
 /* macOS-style top menu bar: semi-transparent acrylic + left menu + right clock. */
 int desktop_topbar_h(void){return theme_get_metric(METRIC_TOPBAR_HEIGHT);}
 int desktop_topbar_cluster_x(void){return VGA_W-theme_get_metric(METRIC_TOPBAR_PADDING_X)-cjk_ui_text_w("NETBT00:00")-2*theme_get_metric(METRIC_TOPBAR_ITEM_SPACING);}
-void desktop_draw_topbar(void){
+/* 顶栏三个下拉菜单的标签 (与下方面板条目一致) */
+static const char* TB_LABELS[3] = {"文件","编辑","视图"};
+// 计算第 idx 个菜单标签的矩形 (与 desktop_draw_topbar 的绘制位置严格一致)
+static void topbar_item_rects(int idx,int*x,int*w){
+    int px=theme_get_metric(METRIC_TOPBAR_PADDING_X);
+    int sp=theme_get_metric(METRIC_TOPBAR_ITEM_SPACING);
+    int fw=cjk_ui_text_w("FSOS");
+    int sx[3]={cjk_ui_text_w(TB_LABELS[0]),cjk_ui_text_w(TB_LABELS[1]),cjk_ui_text_w(TB_LABELS[2])};
+    int base=px+fw+sp, off=0;
+    for(int i=0;i<idx;i++) off+=sx[i]+sp;
+    *x=base+off; *w=sx[idx];
+}
+
+void desktop_draw_topbar(int mx, int my){
     int th=desktop_topbar_h();
     uint8_t bg=theme_get_color_idx(COLOR_BG_TASKBAR),fg=theme_get_color_idx(COLOR_FG),soft=theme_get_color_idx(COLOR_FG_SOFT);
     uint8_t r,g,b;gfx_idx_rgb(bg,&r,&g,&b);
@@ -67,33 +80,85 @@ void desktop_draw_topbar(void){
     int px=theme_get_metric(METRIC_TOPBAR_PADDING_X);
     int fh=theme_get_font_h(FONT_TOKEN_BODY);
     int cy=(th-fh)/2;
+    int sp=theme_get_metric(METRIC_TOPBAR_ITEM_SPACING);
+    int fw=cjk_ui_text_w("FSOS");
     cjk_ui_text_over(px,cy,"FSOS",fg);
     if(VGA_W>=480){
-        int sp=theme_get_metric(METRIC_TOPBAR_ITEM_SPACING);
-        int x2=px+cjk_ui_text_w("FSOS")+sp;
-        if(VGA_W>=800){
-            cjk_ui_text_over(x2,cy,"\xe6\x96\x87\xe4\xbb\xb6",soft);x2+=cjk_ui_text_w("\xe6\x96\x87\xe4\xbb\xb6")+sp;
-            cjk_ui_text_over(x2,cy,"\xe7\xbc\x96\xe8\xbe\x91",soft);x2+=cjk_ui_text_w("\xe7\xbc\x96\xe8\xbe\x91")+sp;
-            cjk_ui_text_over(x2,cy,"\xe8\xa7\x86\xe5\x9b\xbe",soft);
+        uint8_t hover=theme_get_color_idx(COLOR_HOVER), hot_fg=theme_get_color_idx(COLOR_FG);
+        for(int i=0;i<3;i++){
+            int x,w;topbar_item_rects(i,&x,&w);
+            int hot=(my>=0&&my<th&&mx>=x&&mx<x+w)||(desktop_topbar_menu_get()==i);
+            if(hot)gfx_fill_round_idx(x-4,4,x+w+3,th-5,4,hover);
+            cjk_ui_text_over(x,cy,TB_LABELS[i],hot?hot_fg:soft);
         }
     }
-    // RTC 每帧只读一次: rtc_update() 由 WM 主循环在合成前统一调用 (wm.c 主循环中
-    // 标注"每帧只读一次"的那一行), 这里只消费 rtc_h/rtc_m/rtc_ok。
-    // 原实现在此处又调一次 rtc_update(), 于是每帧要做两轮完整 CMOS 扫描
-    // (每轮 7 次 outb/inb + io_wait), 而秒值每秒才变一次, 纯属浪费。
+    // RTC 每帧只读一次: rtc_update() 由 WM 主循环在合成前统一调用, 这里只消费 rtc_h/rtc_m/rtc_ok。
     char clock[6]="--:--";
     if(rtc_ok){clock[0]='0'+rtc_h/10;clock[1]='0'+rtc_h%10;clock[3]='0'+rtc_m/10;clock[4]='0'+rtc_m%10;}
     int cw=cjk_ui_text_w(clock);
     // 网络/蓝牙状态来自后端；获得地址不代表已验证互联网可达。
     int sx=VGA_W-cw-px;
     if(VGA_W>=480){
-        int sp=theme_get_metric(METRIC_TOPBAR_ITEM_SPACING);
+        int sp2=theme_get_metric(METRIC_TOPBAR_ITEM_SPACING);
         net_status_t ns;bt_status_t bs;net_get_status(&ns);bt_get_status(&bs);
         uint8_t active=theme_get_color_idx(COLOR_SUCCESS);
-        sx-=sp+cjk_ui_text_w("BT");cjk_ui_text_over(sx,cy,"BT",bs.powered?active:soft);
-        sx-=sp+cjk_ui_text_w("NET");cjk_ui_text_over(sx,cy,"NET",ns.enabled&&ns.link_up&&(ns.ip[0]|ns.ip[1]|ns.ip[2]|ns.ip[3])?active:soft);
+        sx-=sp2+cjk_ui_text_w("BT");cjk_ui_text_over(sx,cy,"BT",bs.powered?active:soft);
+        sx-=sp2+cjk_ui_text_w("NET");cjk_ui_text_over(sx,cy,"NET",ns.enabled&&ns.link_up&&(ns.ip[0]|ns.ip[1]|ns.ip[2]|ns.ip[3])?active:soft);
     }
     cjk_ui_text_over(VGA_W-cw-px,cy,clock,fg);
+}
+
+// ==================== 顶栏下拉菜单 (macOS 风格) ====================
+typedef struct { const char* label; int act; } tb_item_t;
+static const tb_item_t TB_FILE[] = { {"文件管理器",6},{"Visual Studio Code",5},{"终端",-2},{"磁盘工具",7} };
+static const tb_item_t TB_EDIT[] = { {"Visual Studio Code",5},{"设置",3},{"安全中心",11} };
+static const tb_item_t TB_VIEW[] = { {"任务管理器",9},{"系统日志",12},{"刷新桌面",-99},{"关于本机",0} };
+static const tb_item_t* TB_MENUS[3] = { TB_FILE, TB_EDIT, TB_VIEW };
+static const int TB_COUNT[3] = { 4, 3, 4 };
+static int g_tb_menu = -1;   // 当前展开的下拉索引 (-1=无)
+static int g_tb_menu_x = 0;  // 下拉面板左边界
+
+void desktop_topbar_menu_open(int idx){ int tw; topbar_item_rects(idx,&g_tb_menu_x,&tw); g_tb_menu=idx; g_force_redraw=1; }
+void desktop_topbar_menu_close(void){ if(g_tb_menu>=0){g_tb_menu=-1;g_force_redraw=1;} }
+int  desktop_topbar_menu_get(void){ return g_tb_menu; }
+int  desktop_topbar_item_hit(int mx,int my){
+    if(my<0||my>=desktop_topbar_h()) return -1;
+    for(int i=0;i<3;i++){ int x,w; topbar_item_rects(i,&x,&w); if(mx>=x&&mx<x+w) return i; }
+    return -1;
+}
+int desktop_topbar_menu_hit(int mx,int my){
+    int idx=g_tb_menu; if(idx<0) return -1;
+    int w=210, row=theme_get_metric(METRIC_ROW_HEIGHT), n=TB_COUNT[idx];
+    int x=g_tb_menu_x; if(x+w>VGA_W-8)x=VGA_W-8-w; if(x<8)x=8;
+    int y=desktop_topbar_h(), h=n*row+8;
+    if(mx<x||mx>=x+w||my<y||my>=y+h) return -1;
+    int it=(my-y-4)/row; if(it<0||it>=n) return -1;
+    return TB_MENUS[idx][it].act;
+}
+void desktop_topbar_menu_rect(int*x,int*y,int*w,int*h){
+    int idx=g_tb_menu; if(idx<0){*w=0;*h=0;return;}
+    *w=210; int n=TB_COUNT[idx]; *h=n*theme_get_metric(METRIC_ROW_HEIGHT)+8;
+    *x=g_tb_menu_x; if(*x+*w>VGA_W-8)*x=VGA_W-8-*w; if(*x<8)*x=8;
+    *y=desktop_topbar_h();
+}
+void desktop_topbar_menu_draw(int mx,int my){
+    int idx=g_tb_menu; if(idx<0) return;
+    int w=210, row=theme_get_metric(METRIC_ROW_HEIGHT), n=TB_COUNT[idx], th=desktop_topbar_h();
+    int x=g_tb_menu_x; if(x+w>VGA_W-8)x=VGA_W-8-w; if(x<8)x=8;
+    int y=th, h=n*row+8;
+    uint8_t panel=theme_get_color_idx(COLOR_BG_PANEL), border=theme_get_color_idx(COLOR_BORDER);
+    uint8_t hover=theme_get_color_idx(COLOR_HOVER), fg=theme_get_color_idx(COLOR_FG), soft=theme_get_color_idx(COLOR_FG_SOFT);
+    uint8_t r,g,b;gfx_idx_rgb(panel,&r,&g,&b);
+    if(gfx_is_lfb())gfx_fill_round_rgb_alpha(x,y,x+w-1,y+h-1,10,r,g,b,theme_get_surface_alpha());
+    else gfx_fill_idx(x,y,x+w-1,y+h-1,panel);
+    gfx_rect_idx(x,y,x+w-1,y+h-1,border);
+    int fh=theme_get_font_h(FONT_TOKEN_BODY);
+    for(int i=0;i<n;i++){
+        int iy=y+4+i*row;
+        int hot=(mx>=x&&mx<x+w&&my>=iy&&my<iy+row);
+        if(hot)gfx_fill_round_idx(x+3,iy+2,x+w-4,iy+row-3,5,hover);
+        cjk_ui_text_over(x+10, iy+(row-fh)/2, TB_MENUS[idx][i].label, hot?fg:soft);
+    }
 }
 
 // ==================== 桌面图标 ====================
@@ -169,14 +234,15 @@ void desktop_reboot(void){
 
 
 // ==================== 右键菜单 ====================
-static void ctx_rect(int*x,int*y,int*w,int*h,int*row){
+// P1B.5 (A10): 单一几何来源 — wm 脏区必须复用本函数, 禁止另写一份尺寸。
+void desktop_ctx_rect(int*x,int*y,int*w,int*h,int*row){
     *row=theme_get_metric(METRIC_ROW_HEIGHT);if(*row*g_nctx+8>WM_TASKBAR_Y)*row=(WM_TASKBAR_Y-8)/g_nctx;
     *w=220;if(*w>VGA_W)*w=VGA_W;*h=g_nctx*(*row)+8;*x=g_ctx_x;*y=g_ctx_y;
     if(*x+*w>VGA_W)*x=VGA_W-*w;if(*y+*h>WM_TASKBAR_Y)*y=WM_TASKBAR_Y-*h;
     if(*x<0)*x=0;if(*y<0)*y=0;
 }
 int desktop_ctx_hit(int mx,int my){
-    int x,y,w,h,row;ctx_rect(&x,&y,&w,&h,&row);
+    int x,y,w,h,row;desktop_ctx_rect(&x,&y,&w,&h,&row);
     if(mx<x||mx>=x+w||my<y+4||my>=y+h-4)return -1;
     return (my-y-4)/row;
 }
@@ -187,7 +253,7 @@ void desktop_ctx_execute(int idx){
     if(act==-98){desktop_poweroff();return;}if(act==-97){desktop_reboot();return;}wm_launch_app(act);
 }
 void desktop_draw_context_menu(int mx,int my){
-    int x,y,w,h,row;ctx_rect(&x,&y,&w,&h,&row);
+    int x,y,w,h,row;desktop_ctx_rect(&x,&y,&w,&h,&row);
     uint8_t panel=theme_get_color_idx(COLOR_BG_MENU),hover=theme_get_color_idx(COLOR_HOVER),fg=theme_get_color_idx(COLOR_FG);
     fill_round(x,y,x+w-1,y+h-1,6,panel);rect_round(x,y,x+w-1,y+h-1,6,theme_get_color_idx(COLOR_BORDER));
     int hit=desktop_ctx_hit(mx,my);

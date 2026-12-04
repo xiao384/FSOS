@@ -10,7 +10,7 @@ int gui_open(gui_ctx_t* c, int w, int h, const char* title) {
     c->win = (int)win;
 
     fsos_gui_info_t info;
-    if (fsos_gui_info(win, &info) != 0) return -2;
+    if (fsos_gui_info(win, &info) != 0) { gui_close(c); return -2; }
     c->surf   = (uint8_t*)(uintptr_t)info.surface_va;
     c->w      = info.width;
     c->h      = info.height;
@@ -44,9 +44,17 @@ void gui_pixel(gui_ctx_t* c, int x, int y, uint8_t col) {
     c->surf[(uint32_t)y * (uint32_t)c->stride + (uint32_t)x] = col;
 }
 void gui_fill(gui_ctx_t* c, int x, int y, int w, int h, uint8_t col) {
-    for (int yy = y; yy < y + h; yy++)
-        for (int xx = x; xx < x + w; xx++)
-            gui_pixel(c, xx, yy, col);
+    if (!c->surf || w <= 0 || h <= 0 || c->w <= 0 || c->h <= 0) return;
+    // Clip once, before iterating. Besides avoiding a bounds check/function call
+    // for every pixel, wide arithmetic keeps extreme/off-screen rectangles safe.
+    int64_t right = (int64_t)x + w, bottom = (int64_t)y + h;
+    if (right <= 0 || bottom <= 0 || x >= c->w || y >= c->h) return;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (right > c->w) right = c->w;
+    if (bottom > c->h) bottom = c->h;
+    for (int yy = y; yy < bottom; yy++)
+        memset(c->surf + (uint64_t)yy * c->stride + x, col, (uint64_t)(right - x));
 }
 void gui_clear(gui_ctx_t* c, uint8_t col) { gui_fill(c, 0, 0, c->w, c->h, col); }
 void gui_frame(gui_ctx_t* c, int x, int y, int w, int h, uint8_t col) {
@@ -65,6 +73,15 @@ int gui_poll(gui_ctx_t* c, fsos_gui_event_t* out, int max) {
     return (n <= 0) ? 0 : (int)n;
 }
 
+int gui_resize(gui_ctx_t* c, int w, int h) {
+    if (c->win < 0 || w <= 0 || h <= 0) return -1;
+    if (w == c->w && h == c->h) return 0;
+    if (fsos_gui_resize(c->win, w, h) != 0) return -1;
+    c->w = w; c->h = h; c->stride = w;   // 行跨度=宽: 像素地址 surf[y*w + x]
+    return 0;
+}
+
 void gui_delay_ms(int ms) {
+    if (ms <= 0) return;
     fsos_nanosleep((uint64_t)ms * 1000000ULL);   // 阻塞睡眠: 让出 CPU, 而非忙等
 }

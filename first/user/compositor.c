@@ -14,18 +14,29 @@ static int     g_count = 0;
 static int     g_full_invalidate = 0;  // 全屏脏标记
 static draw_callback_t g_draw_all = 0;
 
+// 最近一次合成实际处理的区域 (供 compositor_flip 只提交这些像素)
+static rect_t  s_flip_regions[DIRTY_REGION_MAX];
+static int     s_flip_count = 0;
+static int     s_flip_full = 0;
+
 // 屏幕尺寸缓存 (避免每帧查询)
 static int g_screen_w = 0;
 static int g_screen_h = 0;
 
 // Count actual compositions. Idle ticks never increase effects or override user choice.
 static uint32_t g_frame_count,g_fps_sample_start,g_theme_revision;
-static int g_fps;
+static uint32_t g_render_ticks;
+static int g_fps,g_busy;
 void compositor_tick_fps(void) {
     uint32_t now=get_ticks(),elapsed=now-g_fps_sample_start;
-    if(elapsed>=1000){g_fps=(int)((uint64_t)g_frame_count*1000/elapsed);g_frame_count=0;g_fps_sample_start=now;}
+    if(elapsed>=1000){
+        g_fps=(int)((uint64_t)g_frame_count*1000/elapsed);
+        g_busy=(uint64_t)g_render_ticks*100 >= (uint64_t)elapsed*80;
+        g_frame_count=0;g_render_ticks=0;g_fps_sample_start=now;
+    }
 }
 int compositor_get_fps(void){return g_fps;}
+int compositor_was_busy(void){return g_busy;}
 
 // ---- 矩形辅助 ----
 static int rects_overlap(const rect_t* a, const rect_t* b) {
@@ -55,7 +66,7 @@ void compositor_init(draw_callback_t draw_all) {
     surface_cache_init(gfx_is_lfb());
     g_frame_count = 0;
     g_fps_sample_start = get_ticks();
-    g_fps=0;g_theme_revision=theme_get_revision();
+    g_fps=0;g_busy=0;g_render_ticks=0;g_theme_revision=theme_get_revision();
 }
 
 void compositor_invalidate(int x, int y, int w, int h) {
@@ -139,14 +150,14 @@ void compositor_merge(void) {
     }
 
 merge_done:
-    // Phase 5: 脏区域覆盖超过屏幕 70% 时退化为全屏重绘
+    // Phase 5: 脏区域覆盖超过屏幕 COMPOSITOR_DEGRADE_PCT% 时退化为全屏重绘
     {
         long total_area = 0;
         long screen_area = (long)g_screen_w * g_screen_h;
         for (int i = 0; i < g_count; i++) {
             total_area += (long)g_regions[i].w * g_regions[i].h;
         }
-        if (screen_area > 0 && total_area * 10 >= screen_area * 7) {
+        if (screen_area > 0 && total_area * 100 >= screen_area * COMPOSITOR_DEGRADE_PCT) {
             compositor_invalidate_all();
         }
     }
@@ -169,17 +180,34 @@ void compositor_compose(void) {
     compositor_merge();
     rect_t regions[DIRTY_REGION_MAX];int count=g_count,full=g_full_invalidate;
     for(int i=0;i<count;i++)regions[i]=g_regions[i];
+    // Record exact rectangles: presentation never needs to read device memory.
+    s_flip_full = full;
+    s_flip_count = count;
+    for(int i=0;i<count;i++)s_flip_regions[i]=regions[i];
     // Consume before callbacks so invalidation raised while drawing survives.
     compositor_clear();
+    uint32_t render_start=get_ticks();
     if(full)g_draw_all(0);
     else for(int i=0;i<count;i++)g_draw_all(&regions[i]);
+    g_render_ticks+=get_ticks()-render_start;
     g_frame_count++;
     // Record actual rendered frames; preserve the user's effects preference.
     compositor_tick_fps();
 }
 
 void compositor_flip(void) {
-    gfx_flip();
+    // 全屏合成提交全缓冲; 局部合成只提交对应矩形, 不读显存、不拷贝整行。
+    // 无合成记录 (compose 被跳过) 时不动屏幕 —— 此时后台缓冲没有任何变化。
+    if (s_flip_count <= 0 && !s_flip_full) return;
+    if (s_flip_full) {
+        gfx_flip();
+    } else {
+        for (int i = 0; i < s_flip_count; i++)
+            gfx_flip_rect(s_flip_regions[i].x, s_flip_regions[i].y,
+                          s_flip_regions[i].w, s_flip_regions[i].h);
+    }
+    s_flip_count = 0;
+    s_flip_full = 0;
 }
 
 void compositor_force_full_redraw(void) {

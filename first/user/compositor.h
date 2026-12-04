@@ -20,6 +20,9 @@ typedef struct {
 
 #define DIRTY_REGION_MAX 32
 
+// desktop_perf_fix T8: 脏区面积占屏幕比例 >= 此阈值时退化为全屏重绘 (默认 85%)
+#define COMPOSITOR_DEGRADE_PCT 85
+
 // ---- 绘制回调类型 ----
 // compositor_compose 调用此回调绘制指定区域内的所有元素。
 // region=NULL 表示全屏绘制。
@@ -65,5 +68,7 @@ void compositor_snapshot_backdrop(int x0, int y0, int x1, int y1, uint8_t* dst);
 // Actual composition rate. Idle sampling does not alter user-selected effects.
 void compositor_tick_fps(void);
 int compositor_get_fps(void);
+/* True only if drawing occupied >=80% of the latest sample, excluding idle. */
+int compositor_was_busy(void);
 
 #endif // COMPOSITOR_H

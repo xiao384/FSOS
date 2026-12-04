@@ -55,12 +55,82 @@ int cjk_text_w(const char* s) {
     return w;
 }
 
+// ---- 字形位图缓存 (LRU): 每个字符只栅格化一次, 之后整块 gfx_blit_idx ----
+// 修复前: 每次绘制逐像素调 gfx_pixel_idx (LFB 下每像素 idx_to_rgb + pack_rgb +
+// put_px 三层调用), 终端满屏重绘一次即数十万次函数调用 —— 这是打字/滚动卡顿的主因。
+#define GCACHE_MAX   128
+// 上限 48: 用户 UI 缩放 2x 时 CJK 字号可达 48px (24*2)。
+// 超出则 gcache_get 返回 0, 退化为逐像素慢路径 (打字/滚动卡顿)。
+#define GCACHE_WMAX  48
+#define GCACHE_HMAX  48
+typedef struct {
+    uint32_t cp;
+    uint16_t w, h;
+    uint8_t  fg, bg;
+    uint32_t stamp;
+    uint8_t  bits[GCACHE_WMAX * GCACHE_HMAX];
+} gcache_ent_t;
+static gcache_ent_t g_gcache[GCACHE_MAX];
+static uint32_t     g_gcache_stamp = 1;
+
+// 与 ui_glyph/draw_ascii/draw_cjk 的栅格化规则逐位一致 (含缺字方框/箭头映射)
+static void glyph_raster(uint8_t* bits, int w, int h, uint32_t cp, uint8_t fg, uint8_t bg) {
+    for (int i = 0; i < w * h; i++) bits[i] = bg;
+    int wide = cjk_is_cjk(cp);
+    if (cp == 0x00b7 || cp == 0x2022) {           // 居中 2x2 点
+        bits[(h / 2) * w + w / 2 - 1] = fg;
+        bits[(h / 2) * w + w / 2] = fg;
+        bits[(h / 2 + 1) * w + w / 2 - 1] = fg;
+        bits[(h / 2 + 1) * w + w / 2] = fg;
+        return;
+    }
+    if (cp==0x2190)cp='<';else if(cp==0x2192||cp==0x203a)cp='>';else if(cp==0x2191)cp='^';else if(cp==0x2193)cp='v';
+    const uint16_t* gl16 = wide ? cjk_lookup(cp) : 0;
+    const uint32_t* gl24 = (wide && h >= 24) ? cjk_lookup24(cp) : 0;
+    unsigned ch = (cp >= 32 && cp < 128) ? cp : '?';
+    const uint8_t* ascii = (const uint8_t*)g_font8x8 + (ch - 32) * 8;
+    int gh = wide ? h : (h == 24 ? 16 : 8), top = (h - gh) / 2;
+    for (int dy = 0; dy < gh; dy++)
+        for (int dx = 0; dx < w; dx++) {
+            int on;
+            if (!wide) on = (ascii[dx * 8 / w] >> (dy * 8 / gh)) & 1;
+            else if (gl24) on = (gl24[dy] >> (23 - dx)) & 1;
+            else if (gl16) on = (gl16[dy * 16 / h] >> (15 - dx * 16 / w)) & 1;
+            else on = (dx == 0 || dy == 0 || dx == w - 1 || dy == gh - 1);
+            if (on) bits[(top + dy) * w + dx] = fg;
+        }
+}
+
+// 返回缓存项 (未命中则栅格化); 位图尺寸超限时返回 0, 调用方退回逐像素路径
+static gcache_ent_t* gcache_get(uint32_t cp, int w, int h, uint8_t fg, uint8_t bg) {
+    if (w <= 0 || h <= 0 || w > GCACHE_WMAX || h > GCACHE_HMAX) return 0;
+    gcache_ent_t* best = 0;
+    for (int i = 0; i < GCACHE_MAX; i++) {
+        gcache_ent_t* e = &g_gcache[i];
+        if (e->cp == cp && e->w == w && e->h == h && e->fg == fg && e->bg == bg) {
+            e->stamp = ++g_gcache_stamp;
+            return e;
+        }
+        if (!best || e->stamp < best->stamp) best = e;
+    }
+    gcache_ent_t* e = 0;
+    for (int i = 0; i < GCACHE_MAX; i++)
+        if (g_gcache[i].cp == 0) { e = &g_gcache[i]; break; }
+    if (!e) e = best;
+    glyph_raster(e->bits, w, h, cp, fg, bg);
+    e->cp = cp; e->w = (uint16_t)w; e->h = (uint16_t)h;
+    e->fg = fg; e->bg = bg; e->stamp = ++g_gcache_stamp;
+    return e;
+}
+
 static void draw_ascii(int x, int y, unsigned char ch, uint8_t fg, uint8_t bg) {
     if (ch < 0x20) {           // 控制字符: 画空白格子 (保底间距)
         gfx_fill_idx(x, y, x + 7, y + 7, bg);
         return;
     }
     if (ch >= 128) ch = '?';   // 内置字体只覆盖可打印 ASCII (0x20..0x7F)
+    gcache_ent_t* e = gcache_get(ch, 8, 8, fg, bg);
+    if (e) { gfx_blit_idx(x, y, 8, 8, e->bits); return; }
     const uint8_t* gl = (const uint8_t*)g_font8x8 + (uint32_t)(ch - 0x20) * 8;
     int sc = 1; /* Fixed 8x16 text cells for code editors. */
     for (int col = 0; col < 8; col++) {
@@ -76,6 +146,8 @@ static void draw_ascii(int x, int y, unsigned char ch, uint8_t fg, uint8_t bg) {
 }
 
 static void draw_cjk(int x, int y, uint32_t cp, uint8_t fg, uint8_t bg) {
+    gcache_ent_t* e = gcache_get(cp, CJK_CHAR_W, CJK_CHAR_H, fg, bg);
+    if (e) { gfx_blit_idx(x, y, CJK_CHAR_W, CJK_CHAR_H, e->bits); return; }
     const uint16_t* gl = cjk_lookup(cp);
     // 背景格先铺满 (中文高 16, 可能超出所在行)
     gfx_fill_idx(x, y, x + CJK_CHAR_W - 1, y + CJK_CHAR_H - 1, bg);
@@ -96,7 +168,11 @@ static void draw_cjk(int x, int y, uint32_t cp, uint8_t fg, uint8_t bg) {
 static void ui_glyph(int x,int y,uint32_t cp,uint8_t fg,uint8_t bg,int over) {
     int h=theme_get_font_h(FONT_TOKEN_BODY);
     int wide=cjk_is_cjk(cp), w=wide?h:theme_get_font_w(FONT_TOKEN_ASCII);
-    if (!over) gfx_fill_idx(x,y,x+w-1,y+h-1,bg);
+    if (!over) {   // 缓存命中: 位图已含背景, 整块 blit (主路径, 消除逐像素调用)
+        gcache_ent_t* e = gcache_get(cp, w, h, fg, bg);
+        if (e) { gfx_blit_idx(x, y, e->w, e->h, e->bits); return; }
+    }
+    if (!over) gfx_fill_idx(x,y,x+w-1,y+h-1,bg);   // 兜底/over 模式: 原逐像素路径
     if(cp==0x00b7||cp==0x2022){gfx_fill_idx(x+w/2-1,y+h/2-1,x+w/2,y+h/2,fg);return;}
     if(cp==0x2190)cp='<';else if(cp==0x2192||cp==0x203a)cp='>';else if(cp==0x2191)cp='^';else if(cp==0x2193)cp='v';
     const uint16_t* gl16=wide?cjk_lookup(cp):0;

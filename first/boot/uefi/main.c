@@ -69,6 +69,14 @@ static void uart_puthex(uint64_t n){
         uart_putc(d < 10 ? ('0' + d) : ('A' + d - 10));
     }
 }
+static void uart_putdec(uint64_t n){
+    char buf[24];
+    int i = (int)sizeof(buf) - 1;
+    buf[i] = '\0';
+    if (!n) { uart_putc('0'); return; }
+    while (n && i > 0) { buf[--i] = (char)('0' + (n % 10)); n /= 10; }
+    uart_puts(&buf[i]);
+}
 
 static void Print(const CHAR16* s) {
     if (!gST || !gST->ConOut) return;
@@ -146,15 +154,32 @@ static void query_gop(void) {
             gBS->FreePool(buf);
         }
     }
-    if(!gop||!gop->Mode||!gop->Mode->Info||!gop->Mode->FrameBufferBase){uart_puts("[UEFI] GOP not available\n");return;}
+    if(!gop||!gop->Mode||!gop->Mode->Info||!gop->Mode->FrameBufferBase){
+        disp_boot_t* db=(disp_boot_t*)(uintptr_t)DISP_BOOT_ADDR;
+        db->magic=DISP_BOOT_MAGIC;db->req_w=1920;db->req_h=1080;db->src=0;db->reason=2;
+        for(int i=0;i<6;i++)db->reserved[i]=0;
+        uart_puts("[UEFI] GOP not available\n");return;
+    }
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* best=0; UINT32 bestMode=gop->Mode->Mode; UINTN bestScore=0;
+    gfx_mode_t* candidates=(gfx_mode_t*)(uintptr_t)GFX_MODE_TABLE_ADDR;
+    UINT32 candCount=0;
     for(UINT32 m=0;m<gop->Mode->MaxMode;m++){
         UINTN sz=0; EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* inf=0;
         if(!gop->QueryMode)break;
         EFI_STATUS st=gop->QueryMode(gop,m,&sz,&inf);
         if(st!=EFI_SUCCESS||!inf)continue;
         UINT32 w=inf->HorizontalResolution,h=inf->VerticalResolution;
-        if(inf->PixelFormat==3||w<640||h<480){gBS->FreePool(inf);continue;}
+        if(inf->PixelFormat==3||w<640||h<480||w>4096||h>2160||m>0xFFFF||
+           inf->PixelsPerScanLine*4<w*4){gBS->FreePool(inf);continue;}
+        // 发布候选: 上限 32, 必须在写入前钳制 (RK3)。
+        if(candCount<GFX_MODE_MAX){
+            candidates[candCount].mode_id=(uint16_t)m;
+            candidates[candCount].width=(uint16_t)w;
+            candidates[candCount].height=(uint16_t)h;
+            candidates[candCount].bpp=32;
+            candidates[candCount].reserved=0;
+            candCount++;
+        }
         UINT64 area=(UINT64)w*h; int is16_9=(w*9>=h*16-8&&w*9<=h*16+8);
         UINTN score=0;
         if(w==1920&&h==1080)score=0xFFFFFFFFu;
@@ -163,6 +188,9 @@ static void query_gop(void) {
         if(!best||score>bestScore){if(best)gBS->FreePool(best);best=inf;bestMode=m;bestScore=score;}else gBS->FreePool(inf);
         if(score==0xFFFFFFFFu)break;
     }
+    // 先完成枚举与候选发布, 再 SetMode (P1.1 顺序约束)。
+    *(uint16_t*)(uintptr_t)GFX_MODE_COUNT_ADDR = (uint16_t)candCount;
+    uart_puts("[UEFI] GOP mode candidates="); uart_putdec(candCount); uart_puts("\n");
     if(best && gop->SetMode && bestMode!=gop->Mode->Mode){if(gop->SetMode(gop,bestMode)==EFI_SUCCESS)uart_puts("[UEFI] GOP mode selected\n");}
     if(best)gBS->FreePool(best);
     // 只写 +0..+31 (几何/帧缓冲)、+32 的 reserved 与 +40 的 acpi_rsdp。
@@ -176,6 +204,11 @@ static void query_gop(void) {
     gi->magic=GOP_INFO_MAGIC;gi->width=gop->Mode->Info->HorizontalResolution;gi->height=gop->Mode->Info->VerticalResolution;
     gi->pitch=gop->Mode->Info->PixelsPerScanLine*4;gi->bpp=32;gi->format=gop->Mode->Info->PixelFormat;gi->fb_addr=(uint64_t)gop->Mode->FrameBufferBase;gi->acpi_rsdp=g_acpi_rsdp;
     g_gop_info=gi;uart_puts("[UEFI] GOP ");uart_puthex(gi->width);uart_puts("x");uart_puthex(gi->height);uart_puts(" fmt=");uart_puthex(gi->format);uart_puts("\n");
+    // disp_boot_t: 目标 1920x1080, 来源 default; reason=0 命中目标 / 1 未提供 / 2 无候选。
+    disp_boot_t* db=(disp_boot_t*)(uintptr_t)DISP_BOOT_ADDR;
+    db->magic=DISP_BOOT_MAGIC;db->req_w=1920;db->req_h=1080;db->src=0;
+    db->reason=(uint8_t)((bestScore==0xFFFFFFFFu)?0:(best?1:2));
+    for(int i=0;i<6;i++)db->reserved[i]=0;
 }
 
 // 从 ESP 文件系统读取内核文件到 0x100000, 返回内核字节数 (<=0 表示失败)
@@ -491,6 +524,19 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
 
     reload_cs();                      // 对齐 BIOS loader: CS=0x08 (自有 GDT 的 64 位代码段)
     uart_puts("[UEFI] cs reloaded to 0x08\n");
+
+    // K3-T1: 显式置 EFER.NXE (bit11) 与 CR0.WP (bit16)，与 BIOS/ISO 路径一致。
+    // 固件可能已置位，但显式写保证三条引导路径语义相同。
+    {
+        uint32_t lo, hi;
+        __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080));
+        lo |= (1u << 11);
+        __asm__ volatile("wrmsr" : : "c"(0xC0000080), "a"(lo), "d"(hi));
+        uint64_t cr0;
+        __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+        cr0 |= (1ULL << 16);
+        __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    }
 
     install_font();                   // 填 8x8 字体到 0xB0000 (BIOS 路径由 int10h 干这事)
 

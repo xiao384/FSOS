@@ -10,7 +10,7 @@
 #include "cjk.h"
 #include "kb.h"
 #include "filesys.h"
-#include "editor.h"
+#include "vscode.h"
 #include "wm.h"
 #include "ata.h"
 #include "layout.h"
@@ -37,6 +37,82 @@ static void txt(int x,int y,const char*s,uint8_t f,uint8_t b){cjk_ui_text(x,y,s,
 static void txt_ellipsis(int x,int y,const char*s,int w,uint8_t f,uint8_t b){cjk_ui_text_ellipsis(x,y,s,w,f,b);}
 static void fill_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_fill_round_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_fill_round_idx(x0,y0,x1,y1,r,c);}
 static void rect_round(int x0,int y0,int x1,int y1,int r,uint8_t c){uint8_t R,G,B;gfx_idx_rgb(c,&R,&G,&B);if(gfx_is_lfb())gfx_round_rect_rgb_aa(x0,y0,x1,y1,r,R,G,B);else gfx_round_rect_idx(x0,y0,x1,y1,r,c);}
+
+// ---- Windows/macOS 观感助手: 混色 (LFB 真彩; 8bpp 回退到给定调色板索引) ----
+static void mix_rgb(int base_tok,int over_tok,int pct,uint8_t* R,uint8_t* G,uint8_t* B){
+    uint8_t br,bg,bb,or_,og,ob;
+    gfx_idx_rgb(theme_get_color_idx((color_token_t)base_tok),&br,&bg,&bb);
+    gfx_idx_rgb(theme_get_color_idx((color_token_t)over_tok),&or_,&og,&ob);
+    *R=(uint8_t)((br*(100-pct)+or_*pct)/100);
+    *G=(uint8_t)((bg*(100-pct)+og*pct)/100);
+    *B=(uint8_t)((bb*(100-pct)+ob*pct)/100);
+}
+// 斑马纹/悬停底色: 面板色与前景色按 pct 混合, 得到极轻的层次而不换主题
+static void fill_tone(int x0,int y0,int x1,int y1,int base_tok,int over_tok,int pct,uint8_t fb){
+    if(x1<x0||y1<y0) return;
+    if(gfx_is_lfb()){ uint8_t R,G,B; mix_rgb(base_tok,over_tok,pct,&R,&G,&B); gfx_fill_rgb(x0,y0,x1,y1,R,G,B); }
+    else gfx_fill_idx(x0,y0,x1,y1,fb);
+}
+static void fill_round_tone(int x0,int y0,int x1,int y1,int rad,int base_tok,int over_tok,int pct,uint8_t fb){
+    if(x1<x0||y1<y0) return;
+    if(gfx_is_lfb()){ uint8_t R,G,B; mix_rgb(base_tok,over_tok,pct,&R,&G,&B); gfx_fill_round_rgb_aa(x0,y0,x1,y1,rad,R,G,B); }
+    else gfx_fill_round_idx(x0,y0,x1,y1,rad,fb);
+}
+static void line_rgb(int x0,int y0,int x1,int y1,uint8_t c){
+    uint8_t R,G,B; gfx_idx_rgb(c,&R,&G,&B);
+    gfx_line_aa(x0,y0,x1,y1,R,G,B);
+}
+// macOS 风格细箭头 (返回/前进/展开)
+static void chevron(int cx,int cy,int s,int dir,uint8_t c){
+    if(dir<0){ line_rgb(cx+s,cy-s,cx-s,cy,c); line_rgb(cx-s,cy,cx+s,cy+s,c); }
+    else if(dir>0){ line_rgb(cx-s,cy-s,cx+s,cy,c); line_rgb(cx+s,cy,cx-s,cy+s,c); }
+    else { line_rgb(cx-s,cy-s,cx,cy+s,c); line_rgb(cx,cy+s,cx+s,cy-s,c); }
+}
+// 单色扁平文件夹 / 磁盘字形 (侧栏与列表共用, 不依赖图标资源)
+static void glyph_folder(int x,int y,int s,uint8_t c){
+    if(s<6) s=6;
+    fill_round(x,y+s/5,x+s/2,y+s/3,2,c);            // 背板页签
+    fill_round(x,y+s/4,x+s-1,y+s-1,2,c);            // 主体
+}
+static void glyph_disk(int x,int y,int s,uint8_t c,uint8_t bg){
+    if(s<6) s=6;
+    fill_round(x,y,x+s-1,y+s-1,3,c);
+    fill_round(x+s/2-2,y+s/4,x+s/2+2,y+s/2,1,bg);   // 主轴
+    fill_round(x+s/4,y+s/4*3,x+s-1-s/4,y+s/4*3+1,1,bg); // 读头
+}
+// 圆弧刷新字形 (8 段折线近似, 留右上缺口更像"刷新")
+static void glyph_refresh(int cx,int cy,int r,uint8_t c){
+    static const signed char p[9][2]={{0,-4},{3,-3},{4,0},{3,3},{0,4},{-3,3},{-4,0},{-3,-3},{0,-4}};
+    for(int i=1;i<8;i++){
+        int x0=cx+p[i][0]*r/4,   y0=cy+p[i][1]*r/4;
+        int x1=cx+p[i+1][0]*r/4, y1=cy+p[i+1][1]*r/4;
+        line_rgb(x0,y0,x1,y1,c);
+    }
+    line_rgb(cx+p[1][0]*r/4, cy+p[1][1]*r/4, cx+r, cy-r/2, c);   // 缺口处箭头
+    line_rgb(cx+r, cy-r/2, cx+r/2, cy-r, c);
+}
+// 列表 / 网格 视图切换字形
+static void glyph_list(int cx,int cy,int s,uint8_t c){
+    for(int i=-1;i<=1;i++) fill_round(cx-s/2, cy+i*s/3, cx+s/2, cy+i*s/3+1, 0, c);
+}
+static void glyph_grid(int cx,int cy,int s,uint8_t c){
+    int q=s/3;
+    fill_round(cx-s/2, cy-s/2, cx-s/2+q, cy-s/2+q, 1, c);
+    fill_round(cx+s/2-q, cy-s/2, cx+s/2, cy-s/2+q, 1, c);
+    fill_round(cx-s/2, cy+s/2-q, cx-s/2+q, cy+s/2, 1, c);
+    fill_round(cx+s/2-q, cy+s/2-q, cx+s/2, cy+s/2, 1, c);
+}
+// 放大镜字形 (搜索框)
+static void glyph_search(int cx,int cy,int r,uint8_t c){
+    // 用 8 段折线画圆环 + 右下把手
+    static const signed char p[9][2]={{0,-4},{3,-3},{4,0},{3,3},{0,4},{-3,3},{-4,0},{-3,-3},{0,-4}};
+    for(int i=0;i<8;i++){
+        int x0=cx+p[i][0]*r/4,   y0=cy+p[i][1]*r/4;
+        int x1=cx+p[i+1][0]*r/4, y1=cy+p[i+1][1]*r/4;
+        line_rgb(x0,y0,x1,y1,c);
+    }
+    line_rgb(cx+r/2+r/3, cy+r/2+r/3, cx+r, cy+r, c);
+}
 
 // ---- 静态全局状态: 文件列表 ----
 static char g_fm_names[FS_MAX_FILES][FS_NAME_SZ];
@@ -90,6 +166,7 @@ static int   g_fm_ctx_file = -1;
 
 // ---- 静态全局状态: 工具栏热区缓存 ----
 static int g_fm_back_x, g_fm_back_w;             // 后退按钮
+static int g_fm_ref_x,  g_fm_ref_w;              // 刷新按钮
 static int g_fm_view_x, g_fm_view_w;             // 视图切换区
 static int g_fm_search_x, g_fm_search_w;         // 搜索框区
 
@@ -132,7 +209,13 @@ static int fm_sidebar_w(int w){
     if(w < FM_SIDEBAR_THRESHOLD) return 0;
     int p = theme_get_padding(PADDING_PANEL);
     if(p < 8) p = 8;
-    return p * 14;  // ~112px when p=8
+    int s = p * 14;              // 基准: p=8 时约 112px
+    int maxs = w / 4;            // 上限: 不超过窗口 1/4 (资源管理器/访达的导航窗格比例)
+    if(maxs < 140) maxs = 140;
+    if(s > maxs) s = maxs;
+    if(s > w - 260) s = w - 260; // 内容区保底 260px, 否则名称/大小/类型列会被挤掉
+    if(s < 120) s = 120;
+    return s;
 }
 
 // ==================== 模块 7: 搜索过滤 ====================
@@ -224,6 +307,7 @@ static void fm_refresh(void){
         g_fm_n = 1;
     }
     int m = fs_list_in(g_fm_dir, g_fm_names + g_fm_n, g_fm_type + g_fm_n, FS_MAX_FILES - g_fm_n);
+    if(m < 0){ set_msg("读取目录失败"); m = 0; }
     g_fm_n += m;
     for(int i=0;i<g_fm_n;i++){
         if(fm_isdir(i)) g_fm_size[i] = 0;
@@ -275,7 +359,7 @@ static int fm_op_newfile(uint32_t dir, const char* name){
     if(fs_size_in(dir, name)>=0){ set_msg("文件已存在"); return -1; }
     if(fs_write_in(dir, name, "")<0){ set_msg("创建失败"); return -1; }
     fm_refresh();
-    wm_launch_app(5); editor_open_file_in(name, dir);
+    wm_launch_app(5); vscode_open_file_in(name, dir);
     return 0;
 }
 
@@ -287,28 +371,21 @@ static int fm_op_newdir(uint32_t dir, const char* name){
     return rc;
 }
 
-static char g_fm_paste_buf[FS_MAX_FILES * 512];
 static int fm_op_paste(uint32_t target_dir){
     if(!g_fm_clip_valid){ set_msg("剪贴板为空"); return -1; }
-    if(fs_size_in(g_fm_clip_dir, g_fm_clip_name) < 0){
-        set_msg("源文件不存在");
-        fm_clip_clear();
-        return -1;
-    }
-    if(fs_size_in(target_dir, g_fm_clip_name) >= 0){
-        set_msg("目标已存在同名文件");
-        return -1;
-    }
-    int sz = fs_read_in(g_fm_clip_dir, g_fm_clip_name, g_fm_paste_buf, sizeof(g_fm_paste_buf));
-    if(sz < 0){ set_msg("读取源文件失败"); return -1; }
-    if(sz >= (int)sizeof(g_fm_paste_buf)) sz = (int)sizeof(g_fm_paste_buf)-1;
-    g_fm_paste_buf[sz] = 0;
-    if(fs_write_in(target_dir, g_fm_clip_name, g_fm_paste_buf) < 0){
-        set_msg("目标目录已满");
-        return -1;
+    int rc = fs_copy_in(g_fm_clip_dir, g_fm_clip_name, target_dir, g_fm_clip_name);
+    if(rc < 0){
+        set_msg(rc == -1 ? "源文件不存在或不是文件" :
+                rc == -3 ? "目标已存在或目录已满" :
+                rc == -4 ? "数据区已满" : "复制失败，源文件已保留");
+        return rc;
     }
     if(g_fm_clip_is_move){
-        fs_remove_in(g_fm_clip_dir, g_fm_clip_name);
+        if(fs_remove_in(g_fm_clip_dir, g_fm_clip_name) != 0){
+            set_msg("已复制，但删除源文件失败");
+            fm_refresh();
+            return -1;
+        }
         fm_clip_clear();
         set_msg("已移动");
     } else {
@@ -342,45 +419,67 @@ static void fm_sidebar_resolve(void){
 
 static void fm_sidebar_draw(int x, int y, int w, int h){
     if(w <= 0) return;
-    uint8_t title=theme_get_color_idx(COLOR_BG_TITLE), panel=theme_get_color_idx(COLOR_BG_PANEL);
+    uint8_t panel=theme_get_color_idx(COLOR_BG_PANEL);
     uint8_t fg=theme_get_color_idx(COLOR_FG), soft=theme_get_color_idx(COLOR_FG_SOFT);
-    uint8_t hover=theme_get_color_idx(COLOR_ACCENT_SOFT), disabled=theme_get_color_idx(COLOR_DISABLED);
+    uint8_t accent=theme_get_color_idx(COLOR_ACCENT), border=theme_get_color_idx(COLOR_BORDER);
+    uint8_t field=theme_get_color_idx(COLOR_FIELD), disabled=theme_get_color_idx(COLOR_DISABLED);
+    uint8_t hover=theme_get_color_idx(COLOR_HOVER);
     int fh=theme_get_font_h(FONT_TOKEN_BODY);
+    int rad=theme_get_radius(RADIUS_CTRL_T);
+    int pad=theme_get_padding(PADDING_MD); if(pad<8) pad=8;
 
-    gfx_fill_idx(x, y, x+w-1, y+h-1, title);
+    // 侧栏底色: 相对内容区轻微分层 (Finder/Explorer 均有侧栏层次), 文字用 over 版不铺底
+    fill_tone(x, y, x+w-1, y+h-1, COLOR_BG_PANEL, COLOR_FG, 7, field);
+    fill_tone(x+w-1, y, x+w-1, y+h-1, COLOR_BG_PANEL, COLOR_FG, 20, border);   // 右侧分隔线
 
-    int yy = y + 12;
-    cjk_ui_text(x+10, yy, "收藏位置", soft, title);
-    yy += 24;
+    int row_h = FM_ROW_H; if(row_h < 22) row_h = 22;
+    g_fm_sidebar_entry_h = row_h;
+    int gx = x + pad + 2;                 // 字形列
+    int tx = gx + 12 + 8;                 // 文本列
+    int yy = y + pad;
+
+    // ---- 分组标题 ----
+    cjk_ui_text_over(x + pad, yy, "收藏位置", soft);
+    yy += fh + 8;
 
     int fav_count = 4;  // 桌面/文档/下载/根目录
     for(int i=0; i<fav_count && i<g_fm_sidebar_n; i++){
         fm_sidebar_entry_t* e = &g_fm_sidebar_entries[i];
         g_fm_sidebar_entry_y[i] = yy;
-        uint8_t bg = title;
-        int is_current = (e->valid && e->dir_lba == g_fm_dir);
-        if(is_current){ bg = hover; fill_round(x+4, yy-2, x+w-5, yy+g_fm_sidebar_entry_h-3, 4, bg); }
-        uint8_t col = e->valid ? fg : disabled;
-        cjk_ui_text_ellipsis(x+16, yy+(g_fm_sidebar_entry_h-fh)/2, e->label, w-24, col, bg);
-        yy += g_fm_sidebar_entry_h;
+        int is_cur = (e->valid && e->dir_lba == g_fm_dir);
+        uint8_t col = e->valid ? (is_cur ? accent : fg) : disabled;
+        if(is_cur){
+            fill_round_tone(x+4, yy, x+w-5, yy+row_h-1, rad, COLOR_BG_PANEL, COLOR_ACCENT, 26, hover);
+            fill_round(x+4, yy+row_h/4, x+5, yy+row_h-1-row_h/4, 1, accent);   // 左侧强调条
+        }
+        glyph_folder(gx, yy+(row_h-12)/2, 12, col);
+        cjk_ui_text_ellipsis_over(tx, yy+(row_h-fh)/2, e->label, x+w-6-tx, col);
+        yy += row_h;
     }
 
-    yy += 8;
-    cjk_ui_text(x+10, yy, "设备", soft, title);
-    yy += 24;
+    yy += pad;
+    cjk_ui_text_over(x + pad, yy, "此电脑", soft);
+    yy += fh + 8;
 
     for(int i=fav_count; i<g_fm_sidebar_n; i++){
         fm_sidebar_entry_t* e = &g_fm_sidebar_entries[i];
         g_fm_sidebar_entry_y[i] = yy;
-        uint8_t bg = title;
-        int is_current = (e->valid && e->dir_lba == g_fm_dir);
-        if(is_current){ bg = hover; fill_round(x+4, yy-2, x+w-5, yy+g_fm_sidebar_entry_h-3, 4, bg); }
-        cjk_ui_text_ellipsis(x+16, yy+(g_fm_sidebar_entry_h-fh)/2, e->label, w-24, fg, bg);
-        // 容量标签
+        int is_cur = (e->valid && e->dir_lba == g_fm_dir);
+        if(is_cur){
+            fill_round_tone(x+4, yy, x+w-5, yy+row_h-1, rad, COLOR_BG_PANEL, COLOR_ACCENT, 26, hover);
+            fill_round(x+4, yy+row_h/4, x+5, yy+row_h-1-row_h/4, 1, accent);
+        }
+        glyph_disk(gx, yy+(row_h-12)/2, 12, soft, field);
+        // 容量标签: 用真实字宽定位并给主名预留空间 (旧代码按 8px/字符估算 -> 高清下被截断)
         char cap[32]; char* sp=cap; sp=app_gb(sp, ata_total_sectors()); *sp=0;
-        cjk_ui_text_ellipsis(x+w-fm_strlen(cap)*8-8, yy+(g_fm_sidebar_entry_h-fh)/2, cap, w-20, soft, bg);
-        yy += g_fm_sidebar_entry_h;
+        int capw = cjk_ui_text_w(cap);
+        int namew = x + w - 8 - capw - 8 - tx;
+        if(namew < 24) namew = 24;
+        cjk_ui_text_ellipsis_over(tx, yy+(row_h-fh)/2, e->label, namew, fg);
+        cjk_ui_text_ellipsis_over(x + w - 8 - capw, yy+(row_h-fh)/2, cap, capw, soft);
+        yy += row_h;
     }
+    (void)panel;
 }
 
 static int fm_sidebar_hit(int mx, int my){
@@ -401,7 +500,6 @@ static int fm_sidebar_hit(int mx, int my){
 
 // ==================== 模块 5: 工具栏 ====================
 static void fm_crumb_layout(int x, int w_avail){
-    int fh=theme_get_font_h(FONT_TOKEN_BODY);
     int cx = x;
     int total_w = 0;
     int widths[9];
@@ -417,7 +515,8 @@ static void fm_crumb_layout(int x, int w_avail){
             g_fm_crumb_omit[i] = 1;
         }
         g_crumb_x[i] = cx;
-        int tw = g_fm_crumb_omit[i] ? cjk_ui_text_w("…") : widths[i];
+        // 注意: "…" 在内置字体中无字形 (非 CJK 且 >=128 -> 渲染为 '?'), 统一用 ".."
+        int tw = g_fm_crumb_omit[i] ? cjk_ui_text_w("..") : widths[i];
         g_crumb_w[i] = tw;
         cx += tw + FM_CRUMB_SEP;
     }
@@ -426,72 +525,91 @@ static void fm_crumb_layout(int x, int w_avail){
 static void fm_toolbar_draw(int x, int y, int w){
     uint8_t title=theme_get_color_idx(COLOR_BG_TITLE), field=theme_get_color_idx(COLOR_FIELD);
     uint8_t fg=theme_get_color_idx(COLOR_FG), soft=theme_get_color_idx(COLOR_FG_SOFT);
-    uint8_t hover=theme_get_color_idx(COLOR_ACCENT_SOFT), disabled=theme_get_color_idx(COLOR_DISABLED);
+    uint8_t border=theme_get_color_idx(COLOR_BORDER), disabled=theme_get_color_idx(COLOR_DISABLED);
     uint8_t accent=theme_get_color_idx(COLOR_ACCENT);
     int fh=theme_get_font_h(FONT_TOKEN_BODY);
+    int rad=theme_get_radius(RADIUS_CTRL_T);
 
     gfx_fill_idx(x, y, x+w-1, y+FM_HDR_H-1, title);
 
-    // 后退按钮
-    int back_w = 60;
-    g_fm_back_x = x + 8;
-    g_fm_back_w = back_w;
-    int back_y = y + (FM_HDR_H - 24) / 2;
-    if(g_fm_depth > 0){
-        control_t c; control_init(&c, CTRL_BUTTON, 0, g_fm_back_x, back_y, back_w, 24, "后退"); control_draw(&c);
-    } else {
-        control_t c; control_init(&c, CTRL_BUTTON, 0, g_fm_back_x, back_y, back_w, 24, "后退"); control_set_enabled(&c, 0); control_draw(&c);
-    }
+    // 方形图标按钮尺寸 (跟随标题高, 并夹在合理范围)
+    int bs = FM_HDR_H - 14; if(bs<20) bs=20; if(bs>30) bs=30;
+    int by = y + (FM_HDR_H - bs)/2;
 
-    // 面包屑区
-    int crumb_x = g_fm_back_x + back_w + 12;
-    int crumb_w = w - back_w - 12 - 140 - 120 - 24;  // 减去后退/视图切换/搜索框/边距
-    if(crumb_w < 80) crumb_w = 80;
-    fm_crumb_layout(crumb_x, crumb_w);
-    for(int i=0; i<=g_fm_depth; i++){
-        const char* label = i ? g_fm_path[i-1] : "FSOS";
-        if(g_fm_crumb_omit[i]){
-            cjk_ui_text_ellipsis(g_crumb_x[i], y+(FM_HDR_H-fh)/2, "…", g_crumb_w[i], soft, title);
-        } else {
-            cjk_ui_text_ellipsis(g_crumb_x[i], y+(FM_HDR_H-fh)/2, label, g_crumb_w[i], fg, title);
+    // ---- 左簇: 后退 / 刷新 图标按钮 (macOS 风格: 无边框 + 悬停底色) ----
+    g_fm_back_x = x + 8;               g_fm_back_w = bs;
+    g_fm_ref_x  = g_fm_back_x + bs + 4; g_fm_ref_w  = bs;
+    chevron(g_fm_back_x + bs/2, by + bs/2, bs/4, -1, g_fm_depth>0 ? fg : disabled);
+    glyph_refresh(g_fm_ref_x + bs/2, by + bs/2, bs/3, soft);
+
+    // ---- 右簇: 视图切换 (分段控件) + 搜索框 ----
+    int search_w = (w >= 620) ? 170 : 120;
+    int view_w   = bs * 2;
+    g_fm_search_w = search_w;
+    g_fm_search_x = x + w - search_w - 10;
+    g_fm_view_w = view_w;
+    g_fm_view_x = g_fm_search_x - view_w - 8;
+    if(g_fm_view_x < g_fm_back_x + bs*2 + 16) g_fm_view_x = g_fm_back_x + bs*2 + 16;
+
+    // ---- 中: 地址栏 (圆角 field + 面包屑 + ">" 分隔) ----
+    int addr_x = g_fm_back_x + bs*2 + 4 + 10;
+    int addr_w = g_fm_view_x - addr_x - 10;
+    if(addr_w < 90) addr_w = 90;
+    fill_round(addr_x, by, addr_x+addr_w-1, by+bs-1, rad, field);
+    rect_round(addr_x, by, addr_x+addr_w-1, by+bs-1, rad, border);   // 地址栏描边 (资源管理器观感)
+    glyph_folder(addr_x+7, by+(bs-11)/2, 12, accent);
+    {
+        int tx = addr_x + 7 + 12 + 7;
+        int tw = addr_x + addr_w - 8 - tx;
+        if(tw < 24) tw = 24;
+        fm_crumb_layout(tx, tw);
+        int ty = y + (FM_HDR_H - fh)/2;
+        for(int i=0; i<=g_fm_depth; i++){
+            int last = (i == g_fm_depth);
+            const char* label = i ? g_fm_path[i-1] : "FSOS";
+            if(g_fm_crumb_omit[i]){
+                cjk_ui_text_ellipsis(g_crumb_x[i], ty, "..", g_crumb_w[i], soft, field);
+            } else {
+                // 末级目录用主前景色, 祖先用柔和色 (Windows 11 地址栏层次)
+                cjk_ui_text_ellipsis(g_crumb_x[i], ty, label, g_crumb_w[i], last?fg:soft, field);
+            }
+            if(!last){
+                int sx = g_crumb_x[i] + g_crumb_w[i] + FM_CRUMB_SEP/2 - 3;
+                chevron(sx, ty + fh/2, 4, 1, soft);
+            }
         }
     }
 
-    // 视图切换区
-    int view_w = 120;
-    g_fm_view_x = x + w - 140 - view_w - 12;
-    g_fm_view_w = view_w;
-    int view_y = y + (FM_HDR_H - 24) / 2;
-    int btn_w = (view_w - 4) / 2;
+    // ---- 视图切换: 分段控件, 选中半段用强调柔色填充 ----
     {
-        control_t c; control_init(&c, CTRL_BUTTON, 0, g_fm_view_x, view_y, btn_w, 24, "列表");
-        if(g_fm_view == 0) control_set_state(&c, CTRL_STATE_FOCUSED);
-        control_draw(&c);
-    }
-    {
-        control_t c; control_init(&c, CTRL_BUTTON, 1, g_fm_view_x+btn_w+4, view_y, btn_w, 24, "图标");
-        if(g_fm_view == 1) control_set_state(&c, CTRL_STATE_FOCUSED);
-        control_draw(&c);
+        int vy = by, vh = bs;
+        fill_round(g_fm_view_x, vy, g_fm_view_x+view_w-1, vy+vh-1, rad, field);
+        int half = (view_w - 4) / 2;
+        if(g_fm_view == 0) fill_round_tone(g_fm_view_x+2, vy+2, g_fm_view_x+2+half-1, vy+vh-3, rad, COLOR_FIELD, COLOR_ACCENT, 45, accent);
+        else               fill_round_tone(g_fm_view_x+view_w-2-half, vy+2, g_fm_view_x+view_w-3, vy+vh-3, rad, COLOR_FIELD, COLOR_ACCENT, 45, accent);
+        glyph_list(g_fm_view_x+2+half/2, vy+vh/2, 10, g_fm_view==0 ? fg : soft);
+        glyph_grid(g_fm_view_x+view_w-2-half/2, vy+vh/2, 11, g_fm_view==1 ? fg : soft);
     }
 
-    // 搜索框
-    int search_w = 140;
-    g_fm_search_x = x + w - search_w - 8;
-    g_fm_search_w = search_w;
-    int search_y = y + (FM_HDR_H - 24) / 2;
-    uint8_t search_bg = g_fm_search_focused ? theme_get_color_idx(COLOR_FIELD_FOCUS) : field;
-    fill_round(g_fm_search_x, search_y, g_fm_search_x+search_w-1, search_y+23, 4, search_bg);
-    if(g_fm_search[0]){
-        cjk_ui_text_ellipsis(g_fm_search_x+8, search_y+(24-fh)/2, g_fm_search, search_w-16, fg, search_bg);
-    } else if(!g_fm_search_focused){
-        cjk_ui_text_ellipsis(g_fm_search_x+8, search_y+(24-fh)/2, "搜索…", search_w-16, soft, search_bg);
+    // ---- 搜索框 (放大镜 + 占位文本) ----
+    {
+        uint8_t search_bg = g_fm_search_focused ? theme_get_color_idx(COLOR_FIELD_FOCUS) : field;
+        fill_round(g_fm_search_x, by, g_fm_search_x+g_fm_search_w-1, by+bs-1, rad, search_bg);
+        glyph_search(g_fm_search_x+8+5, by+bs/2, 8, soft);
+        int tx = g_fm_search_x + 8 + 12 + 6;
+        int tw = g_fm_search_x + g_fm_search_w - 8 - tx;
+        if(tw < 20) tw = 20;
+        int ty = y + (FM_HDR_H - fh)/2;
+        if(g_fm_search[0]) cjk_ui_text_ellipsis(tx, ty, g_fm_search, tw, fg, search_bg);
+        else if(!g_fm_search_focused) cjk_ui_text_ellipsis(tx, ty, "搜索", tw, soft, search_bg);
+        if(g_fm_search_focused){
+            int cx = tx + cjk_ui_text_w(g_fm_search);
+            gfx_fill_idx(cx, by+5, cx+1, by+bs-6, fg);
+        }
     }
-    if(g_fm_search_focused){
-        int text_w = cjk_ui_text_w(g_fm_search);
-        int cx = g_fm_search_x + 8 + text_w;
-        int cy = search_y + 4;
-        gfx_fill_idx(cx, cy, cx+1, cy+15, fg);
-    }
+
+    // ---- 工具栏底部分隔线 (与内容区拉开层次) ----
+    fill_tone(x, y+FM_HDR_H-1, x+w-1, y+FM_HDR_H-1, COLOR_BG_TITLE, COLOR_FG, 14, border);
 }
 
 static int fm_toolbar_hit(int mx, int my, int ldown){
@@ -501,6 +619,12 @@ static int fm_toolbar_hit(int mx, int my, int ldown){
     // 后退按钮
     if(mx >= g_fm_back_x && mx < g_fm_back_x + g_fm_back_w){
         if(g_fm_depth > 0) fm_nav_up();
+        return 1;
+    }
+    // 刷新按钮
+    if(mx >= g_fm_ref_x && mx < g_fm_ref_x + g_fm_ref_w){
+        fm_refresh();
+        set_msg("已刷新");
         return 1;
     }
     // 面包屑
@@ -532,18 +656,38 @@ static void fm_listview_draw(int x, int y, int w, int h){
     uint8_t panel=theme_get_color_idx(COLOR_BG_PANEL), field=theme_get_color_idx(COLOR_FIELD);
     uint8_t fg=theme_get_color_idx(COLOR_FG), soft=theme_get_color_idx(COLOR_FG_SOFT);
     uint8_t hover=theme_get_color_idx(COLOR_ACCENT_SOFT);
+    uint8_t accent=theme_get_color_idx(COLOR_ACCENT), border=theme_get_color_idx(COLOR_BORDER);
     int fh=theme_get_font_h(FONT_TOKEN_BODY);
+    (void)panel; (void)hover;
 
-    // 列头
-    gfx_fill_idx(x, y, x+w-1, y+27, field);
-    cjk_ui_text(x+6, y+(28-fh)/2, "名称", soft, field);
-    if(w >= 220) cjk_ui_text(x+w-88, y+(28-fh)/2, "大小 / 类型", soft, field);
-    // 列头分隔线
-    uint8_t border=theme_get_color_idx(COLOR_BORDER);
-    gfx_fill_idx(x, y+27, x+w-1, y+27, border);
+    // ---- 列布局 (Windows 资源管理器详情视图: 名称 | 大小 | 类型) ----
+    int hdr_h = fh + 12; if(hdr_h < 26) hdr_h = 26;
+    int col_type_w = (w >= 340) ? 96 : 0;
+    int col_size_w = (w >= 240) ? 92 : 0;
+    int sb_w = 0;   // 滚动条占位 (需要时才保留)
+    long total_h = (long)g_fm_visible_n * FM_ROW_H;
+    if(total_h > (long)(h - hdr_h - 4)) sb_w = 8;
+    int area_r = x + w - 4 - sb_w;
+    int size_r  = area_r - col_type_w - 8;
+    int name_x  = x + 4 + 20 + 6;
+    int name_w  = size_r - col_size_w - 8 - name_x;
+    if(name_w < 30) name_w = 30;
 
-    g_fm_list0 = y + 32;
-    g_fm_listH = h - 32;
+    // 列头: 淡底 + 列分隔 + 底边线
+    fill_tone(x, y, x+w-1, y+hdr_h-1, COLOR_BG_PANEL, COLOR_FG, 6, field);
+    cjk_ui_text_over(x+4+20+6, y+(hdr_h-fh)/2, "名称", soft);
+    if(col_size_w){
+        cjk_ui_text_ellipsis_over(size_r - col_size_w, y+(hdr_h-fh)/2, "大小", col_size_w, soft);
+        fill_tone(size_r - col_size_w - 6, y+4, size_r - col_size_w - 6, y+hdr_h-5, COLOR_BG_PANEL, COLOR_FG, 16, border);
+    }
+    if(col_type_w){
+        cjk_ui_text_over(size_r + 6, y+(hdr_h-fh)/2, "类型", soft);
+        fill_tone(size_r - 2, y+4, size_r - 2, y+hdr_h-5, COLOR_BG_PANEL, COLOR_FG, 16, border);
+    }
+    fill_tone(x, y+hdr_h-1, x+w-1, y+hdr_h-1, COLOR_BG_PANEL, COLOR_FG, 20, border);
+
+    g_fm_list0 = y + hdr_h;
+    g_fm_listH = h - hdr_h;
     g_fm_listX = x;
     g_fm_listW = w;
     if(g_fm_listH < 0) g_fm_listH = 0;
@@ -559,23 +703,56 @@ static void fm_listview_draw(int x, int y, int w, int h){
         int idx = g_fm_visible[vi];
         if(idx >= g_fm_n) break;
         int yy = g_fm_list0 + r * FM_ROW_H;
-        uint8_t rb = (vi == g_fm_sel) ? hover : panel;
-        if(vi == g_fm_sel) fill_round(x, yy, x+w-1, yy+FM_ROW_H-2, 4, rb);
-        draw_icon_big(fm_isdir(idx)?10:6, x+4, yy+4, 18);
-        cjk_ui_text_ellipsis(x+28, yy+(FM_ROW_H-fh)/2, g_fm_names[idx], w-(w>=220?124:32), fg, rb);
-        if(w >= 220){
-            char size[24]; char* sp=size;
-            if(fm_isdir(idx)) sp=app_str(sp,"文件夹");
-            else if(fm_isup(idx)) sp=app_str(sp,"上级");
-            else { sp=app_uint(sp, g_fm_size[idx]>0?(unsigned)g_fm_size[idx]:0); sp=app_str(sp," B"); }
+        int sel = (vi == g_fm_sel);
+        // 斑马纹 (隔行极轻底色) + 选中强调 (Windows 11: 淡强调底 + 左侧色条)
+        if(sel){
+            fill_tone(x+2, yy, x+w-3, yy+FM_ROW_H-1, COLOR_BG_PANEL, COLOR_ACCENT, 30, hover);
+            fill_round(x+2, yy+2, x+4, yy+FM_ROW_H-3, 1, accent);
+        } else if(vi & 1){
+            fill_tone(x+2, yy, x+w-3, yy+FM_ROW_H-1, COLOR_BG_PANEL, COLOR_FG, 4, field);
+        }
+        int isz = FM_ROW_H - 12; if(isz < 14) isz = 14; if(isz > 20) isz = 20;
+        draw_icon_big(fm_isdir(idx)?10:6, x+6, yy+(FM_ROW_H-isz)/2, isz);
+        cjk_ui_text_ellipsis_over(name_x, yy+(FM_ROW_H-fh)/2, g_fm_names[idx], name_w, sel?fg:fg);
+        // 大小列 (右对齐) + 类型列
+        char size[24]; char typ[20]; char* sp;
+        if(fm_isup(idx)){ sp=size; sp=app_str(sp,"-"); *sp=0; sp=typ; sp=app_str(sp,"上级目录"); *sp=0; }
+        else if(fm_isdir(idx)){ sp=size; sp=app_str(sp,"-"); *sp=0; sp=typ; sp=app_str(sp,"文件夹"); *sp=0; }
+        else {
+            sp=size; sp=app_uint(sp, g_fm_size[idx]>0?(unsigned)g_fm_size[idx]:0); sp=app_str(sp," B"); *sp=0;
+            const char* dot=0; const char* nm=g_fm_names[idx];
+            for(const char* q=nm;*q;q++) if(*q=='.') dot=q;
+            sp=typ;
+            if(dot&&dot[1]){ const char* q=dot+1; int n=0; while(*q&&n<8){ *sp++=*q++; n++; } }
+            else sp=app_str(sp,"文件");
             *sp=0;
-            cjk_ui_text_ellipsis(x+w-88, yy+(FM_ROW_H-fh)/2, size, 84, soft, rb);
+        }
+        if(col_size_w){
+            int vw=cjk_ui_text_w(size);
+            int vx=size_r-4-vw; if(vx<size_r-col_size_w) vx=size_r-col_size_w;
+            cjk_ui_text_ellipsis_over(vx, yy+(FM_ROW_H-fh)/2, size, size_r-4-vx, soft);
+        }
+        if(col_type_w) cjk_ui_text_ellipsis_over(size_r+6, yy+(FM_ROW_H-fh)/2, typ, col_type_w-6, soft);
+    }
+
+    // ---- 滚动条 (仅有溢出时) ----
+    if(sb_w){
+        int track_x = x + w - 6, track_y = g_fm_list0 + 2, track_h = g_fm_listH - 4;
+        if(track_h > 8){
+            fill_tone(track_x, track_y, track_x+3, track_y+track_h-1, COLOR_BG_PANEL, COLOR_FG, 8, field);
+            int thumb_h = (int)((long)track_h * (long)g_fm_listH / (total_h ? total_h : 1));
+            if(thumb_h < 20) thumb_h = 20;
+            if(thumb_h > track_h) thumb_h = track_h;
+            int max_top = g_fm_visible_n - rows; if(max_top < 1) max_top = 1;
+            int off = (int)((long)(track_h - thumb_h) * (g_fm_top < 0 ? 0 : g_fm_top) / max_top);
+            fill_round(track_x, track_y+off, track_x+3, track_y+off+thumb_h-1, 1,
+                       theme_get_color_idx(COLOR_FG_SOFT));
         }
     }
 
     if(!g_fm_visible_n && rows){
-        const char* msg = g_fm_search[0] ? "无匹配结果" : "文件夹为空";
-        cjk_ui_text(x+8, g_fm_list0+8, msg, soft, panel);
+        const char* msg = g_fm_search[0] ? "无匹配结果" : "此文件夹为空";
+        cjk_ui_text_over(x+10, g_fm_list0+10, msg, soft);
     }
 }
 
@@ -617,10 +794,11 @@ static void fm_iconview_draw(int x, int y, int w, int h){
             int ix = x + c * cell_w + gap/2;
             int iy = y + r * cell_h + gap/2;
             if(vi == g_fm_sel){
-                fill_round(ix-2, iy-2, ix+icon_sz+1, iy+icon_sz+20, 4, hover);
+                // 与列表视图一致的选中强调 (淡强调底 + 圆角), 不用实心块以免像文本反白
+                fill_round_tone(ix-4, iy-4, ix+icon_sz+3, iy+icon_sz+22, 6, COLOR_BG_PANEL, COLOR_ACCENT, 30, hover);
             }
             draw_icon_big(fm_isdir(idx)?10:6, ix, iy, icon_sz);
-            cjk_ui_text_ellipsis(ix-4, iy+icon_sz+2, g_fm_names[idx], cell_w-4, fg, panel);
+            cjk_ui_text_ellipsis_over(ix-4, iy+icon_sz+4, g_fm_names[idx], cell_w-4, fg);
         }
     }
 
@@ -653,7 +831,7 @@ static int fm_content_hit(int mx, int my, int ldown){
             g_last_row = -1;
             if(fm_isup(real_idx)) fm_nav_up();
             else if(fm_isdir(real_idx)) fm_nav_enter(g_fm_names[real_idx]);
-            else { wm_launch_app(5); editor_open_file_in(g_fm_names[real_idx], g_fm_dir); }
+            else { wm_launch_app(5); vscode_open_file_in(g_fm_names[real_idx], g_fm_dir); }
         } else {
             g_fm_sel = row; g_fm_confirm=0; g_last_row=row; g_last_row_time=now;
         }
@@ -674,7 +852,7 @@ static int fm_content_hit(int mx, int my, int ldown){
             g_last_row = -1;
             if(fm_isup(real_idx)) fm_nav_up();
             else if(fm_isdir(real_idx)) fm_nav_enter(g_fm_names[real_idx]);
-            else { wm_launch_app(5); editor_open_file_in(g_fm_names[real_idx], g_fm_dir); }
+            else { wm_launch_app(5); vscode_open_file_in(g_fm_names[real_idx], g_fm_dir); }
         } else {
             g_fm_sel = vi; g_fm_confirm=0; g_last_row=vi; g_last_row_time=now;
         }
@@ -685,13 +863,41 @@ static int fm_content_hit(int mx, int my, int ldown){
 // ==================== 模块 14: 状态栏 ====================
 static void fm_statusbar_draw(int x, int y, int w){
     uint8_t title=theme_get_color_idx(COLOR_BG_TITLE), soft=theme_get_color_idx(COLOR_FG_SOFT);
+    uint8_t fg=theme_get_color_idx(COLOR_FG), border=theme_get_color_idx(COLOR_BORDER);
     int fh=theme_get_font_h(FONT_TOKEN_BODY);
+    int ty=y+(FM_FOOT_H-fh)/2;
     gfx_fill_idx(x, y, x+w-1, y+FM_FOOT_H-1, title);
-    char status[80]; char* sp=status;
-    sp=app_uint(sp, (unsigned)g_fm_visible_n);
-    sp=app_str(sp, " 项 · Enter 打开 · F2 改名 · Del 删除 · F5 刷新");
+    fill_tone(x, y, x+w-1, y, COLOR_BG_TITLE, COLOR_FG, 22, border);   // 上边线, 与内容区分层
+
+    // 左: 项目数 (资源管理器风格)
+    char left[48]; char* sp=left;
+    sp=app_uint(sp,(unsigned)g_fm_visible_n);
+    sp=app_str(sp, " 个项目");
     *sp=0;
-    cjk_ui_text_ellipsis(x+8, y+(FM_FOOT_H-fh)/2, g_fm_msg[0]?g_fm_msg:status, w-16, soft, title);
+
+    // 右: 选中项信息; 无选中时显示快捷键提示
+    char right[144]; char* rp=right;
+    int svi = g_fm_sel;
+    if(g_fm_msg[0]) rp=app_str(rp, g_fm_msg);
+    else if(svi>=0 && svi<g_fm_visible_n){
+        int idx=g_fm_visible[svi];
+        rp=app_str(rp,"已选 ");
+        const char* nm=g_fm_names[idx];
+        for(int i=0;i<30&&nm[i];i++) *rp++=nm[i];
+        if(fm_isdir(idx)||fm_isup(idx)) rp=app_str(rp,"  文件夹");
+        else { rp=app_str(rp,"  "); rp=app_uint(rp,(unsigned)(g_fm_size[idx]>0?g_fm_size[idx]:0)); rp=app_str(rp," B"); }
+    } else {
+        rp=app_str(rp,"Enter 打开  F2 改名  Del 删除  F5 刷新");
+    }
+    *rp=0;
+
+    int lmax = w/2 - 14; if(lmax < 20) lmax = 20;
+    cjk_ui_text_ellipsis(x+10, ty, left, lmax, soft, title);
+    int rw=cjk_ui_text_w(right);
+    int rx=x+w-10-rw;
+    if(rx < x+w/2) rx=x+w/2;
+    int rmax=x+w-10-rx; if(rmax < 20) { rx = x+w-30; rmax = 20; }
+    cjk_ui_text_ellipsis(x+rx, ty, right, rmax, g_fm_msg[0]?fg:soft, title);
 }
 
 // ==================== 模块 13: 右键菜单 ====================
@@ -775,7 +981,7 @@ static void fm_ctxmenu_exec(int act){
             if(real_idx >= 0 && real_idx < g_fm_n){
                 if(fm_isup(real_idx)) fm_nav_up();
                 else if(fm_isdir(real_idx)) fm_nav_enter(g_fm_names[real_idx]);
-                else { wm_launch_app(5); editor_open_file_in(g_fm_names[real_idx], g_fm_dir); }
+                else { wm_launch_app(5); vscode_open_file_in(g_fm_names[real_idx], g_fm_dir); }
             }
             break;
         case 2:  // 改名
@@ -923,7 +1129,7 @@ int filemgr_key(int k){
             int real_idx = g_fm_visible[g_fm_sel];
             if(fm_isup(real_idx)) fm_nav_up();
             else if(fm_isdir(real_idx)) fm_nav_enter(g_fm_names[real_idx]);
-            else { wm_launch_app(5); editor_open_file_in(g_fm_names[real_idx], g_fm_dir); }
+            else { wm_launch_app(5); vscode_open_file_in(g_fm_names[real_idx], g_fm_dir); }
         }
     }
     else if(k==KEY_DEL || k=='d'||k=='D'){

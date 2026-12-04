@@ -26,7 +26,9 @@ void event_queue_init(void) {
     g_head = 0;
     g_tail = 0;
     g_count = 0;
-    g_prev_mouse_valid = 0;
+    mouse_get(&g_prev_mouse);
+    mouse_clear_presses();
+    g_prev_mouse_valid = 1;
     for (int i = 0; i < PRIO_COUNT; i++) g_handlers[i] = 0;
 }
 
@@ -51,6 +53,7 @@ int event_queue_pop(gui_event_t* out) {
     *out = g_events[g_head];
     g_head = (g_head + 1) % EVENT_QUEUE_SIZE;
     g_count--;
+    if(out->type==EV_KEY)kb_set_event_mods(out->mods);
     return 1;
 }
 
@@ -58,9 +61,11 @@ int event_queue_count(void) {
     return g_count;
 }
 
-// 重置边沿基线: 下一次 poll 仅记录当前鼠标状态, 不产生点击事件
+// Discard pre-session presses; subsequent presses retain their own coordinates.
 void event_queue_sync_mouse(void) {
-    g_prev_mouse_valid = 0;
+    mouse_get(&g_prev_mouse);
+    mouse_clear_presses();
+    g_prev_mouse_valid = 1;
 }
 
 int event_queue_poll_from_drivers(void) {
@@ -73,7 +78,6 @@ int event_queue_poll_from_drivers(void) {
     if (!g_prev_mouse_valid) {
         g_prev_mouse = m;
         g_prev_mouse_valid = 1;
-        return 0;
     }
 
     // 鼠标移动 (高频节流: 若队尾已是移动事件则仅更新其坐标, 不追加)
@@ -88,7 +92,7 @@ int event_queue_poll_from_drivers(void) {
                 merged = 1;
             }
         }
-        if (!merged) {
+        if (!merged && g_count < EVENT_QUEUE_SIZE) {
             gui_event_t ev = {0};
             ev.type = EV_MOUSE_MOVE;
             ev.x = m.x;
@@ -99,38 +103,28 @@ int event_queue_poll_from_drivers(void) {
         }
     }
 
-    // 左键按下边沿
-    if (m.left && !g_prev_mouse.left) {
-        gui_event_t ev = {0};
-        ev.type = EV_MOUSE_LEFT;
-        ev.x = m.x;
-        ev.y = m.y;
-        ev.pressed = 1;
-        ev.timestamp = get_ticks();
-        event_queue_push(&ev);
-        collected++;
-    }
-
-    // 右键按下边沿
-    if (m.right && !g_prev_mouse.right) {
-        gui_event_t ev = {0};
-        ev.type = EV_MOUSE_RIGHT;
-        ev.x = m.x;
-        ev.y = m.y;
-        ev.pressed = 1;
-        ev.timestamp = get_ticks();
-        event_queue_push(&ev);
-        collected++;
+    /* State reads may see only the release. Drain saved edges exactly once. */
+    mouse_press_t press;
+    while(g_count <= EVENT_QUEUE_SIZE-2 && mouse_take_press(&press)){
+        for(int button=1;button<=2;button<<=1)if(press.buttons&button){
+            gui_event_t ev={0};ev.type=button==1?EV_MOUSE_LEFT:EV_MOUSE_RIGHT;
+            ev.x=press.x;ev.y=press.y;ev.pressed=1;ev.timestamp=press.timestamp;
+            event_queue_push(&ev);collected++;
+        }
     }
 
     g_prev_mouse = m;
 
-    // ---- 键盘事件 ----
-    int k = kb_poll();
-    if (k) {
+    // ---- 键盘事件: 一次性排空驱动环形缓冲 ----
+    // 旧实现每次泵只取 1 个键, 连发输入每帧仅处理 1 键 (36 键连发需 36 帧才回显完),
+    // 是"打字滞后/高负载响应缓慢"的结构性根因。排空后同帧内全部入队、一次重绘,
+    // 突发输入即时上屏。
+    int k;
+    while (g_count < EVENT_QUEUE_SIZE && (k = kb_poll()) != 0) {
         gui_event_t ev = {0};
         ev.type = EV_KEY;
         ev.key = k;
+        ev.mods = kb_mods();
         ev.x = m.x;
         ev.y = m.y;
         ev.pressed = 1;

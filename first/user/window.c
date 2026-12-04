@@ -61,7 +61,8 @@ void wm_focus_top(void){
     wm_set_focus(best);
 }
 void wm_constrain(app_t*a){
-    if (a->snap_region != SNAP_NONE) return;  // Phase 4: Snap 几何已合法
+    // 所有特殊状态的几何都由状态机精确计算, 不应再被普通窗口约束修改。
+    if (a->geom_state != WM_GEOM_NORMAL) return;
     int topbar_h=desktop_topbar_h();
     int avail_h=WM_TASKBAR_Y-topbar_h;
     int minw=VGA_W<240?VGA_W:240, minh=avail_h<160?avail_h:160;
@@ -72,20 +73,72 @@ void wm_constrain(app_t*a){
     if(a->y+a->h>WM_TASKBAR_Y)a->y=WM_TASKBAR_Y-a->h;
 }
 void wm_resize(app_t*a,int edges,int x,int y){
-    if(a->maximized)return;
-    int r=a->x+a->w,b=a->y+a->h, minw=VGA_W<240?VGA_W:240,minh=WM_TASKBAR_Y<160?WM_TASKBAR_Y:160;
-    if(x<0)x=0;if(x>VGA_W)x=VGA_W;if(y<0)y=0;if(y>WM_TASKBAR_Y)y=WM_TASKBAR_Y;
+    if(a->maximized||!(edges&(HT_RESIZE_LEFT|HT_RESIZE_RIGHT|HT_RESIZE_TOP|HT_RESIZE_BOTTOM)))return;
+    /* Manual sizing converts any special state to NORMAL, using the currently
+     * visible rectangle as the new user geometry. This avoids restoring a stale
+     * geometry and keeps geom_state/compat flags consistent. */
+    a->geom_state=WM_GEOM_NORMAL;
+    a->snap_region=SNAP_NONE;
+    wm_sync_compat_flags(a);
+    int top=desktop_topbar_h(),avail_h=WM_TASKBAR_Y-top;
+    int r=a->x+a->w,b=a->y+a->h, minw=VGA_W<240?VGA_W:240,minh=avail_h<160?avail_h:160;
+    if(x<0)x=0;if(x>VGA_W)x=VGA_W;if(y<top)y=top;if(y>WM_TASKBAR_Y)y=WM_TASKBAR_Y;
     if(edges&HT_RESIZE_LEFT){if(x>r-minw)x=r-minw;a->x=x;a->w=r-x;}
     if(edges&HT_RESIZE_RIGHT){a->w=x-a->x;if(a->w<minw)a->w=minw;}
     if(edges&HT_RESIZE_TOP){if(y>b-minh)y=b-minh;a->y=y;a->h=b-y;}
     if(edges&HT_RESIZE_BOTTOM){a->h=y-a->y;if(a->h<minh)a->h=minh;}
     wm_constrain(a);
 }
+// ---- 统一窗口几何状态机 ----
+// 设计约束 (GUI_DESIGN_FOUNDATION.md:111):
+//   1. 任一时刻 geom_state 唯一; maximized/fullscreen 兼容字段与它同步;
+//   2. 吸附与原几何存 ox..oh; 最大化/全屏与原几何存 rx..rh, 互不覆盖;
+//   3. 进入特殊状态前若处于另一特殊状态, 先还原出"普通几何"再保存, 从而
+//      普通→吸附→最大化→还原可以完整回到最初的普通几何。
+void wm_sync_compat_flags(app_t*a){
+    a->maximized  = (a->geom_state==WM_GEOM_MAXIMIZED);
+    a->fullscreen = (a->geom_state==WM_GEOM_FULLSCREEN);
+}
+wm_geom_state_t wm_window_state(const app_t*a){return a?a->geom_state:WM_GEOM_NORMAL;}
+
+// 把窗口还原为普通几何 (不论当前处于 snap/max/full 哪一种), 保持状态一致。
+void wm_restore_normal(app_t*a){
+    if(!a||a->geom_state==WM_GEOM_NORMAL)return;
+    if(a->geom_state==WM_GEOM_SNAP){
+        a->x=a->ox;a->y=a->oy;a->w=a->ow;a->h=a->oh;
+    }else{  // MAXIMIZED / FULLSCREEN
+        a->x=a->rx;a->y=a->ry;a->w=a->rw;a->h=a->rh;
+    }
+    a->geom_state=WM_GEOM_NORMAL;
+    a->snap_region=SNAP_NONE;
+    wm_sync_compat_flags(a);
+}
+
+// 进入特殊状态: 先确保当前为普通几何, 再保存普通几何到对应槽。
+static void enter_special(app_t*a,wm_geom_state_t state){
+    if(!a)return;
+    if(a->geom_state!=WM_GEOM_NORMAL)wm_restore_normal(a);
+    a->rx=a->x;a->ry=a->y;a->rw=a->w;a->rh=a->h;
+    a->geom_state=state;
+    wm_sync_compat_flags(a);
+}
 void wm_toggle_maximize(app_t*a){
-    int topbar_h=desktop_topbar_h();
-    if(a->maximized){a->x=a->ox;a->y=a->oy;a->w=a->ow;a->h=a->oh;a->maximized=0;}
-    else{a->ox=a->x;a->oy=a->y;a->ow=a->w;a->oh=a->h;a->x=0;a->y=topbar_h;a->w=VGA_W;a->h=WM_TASKBAR_Y-topbar_h;a->maximized=1;}
+    if(!a)return;
+    if(a->geom_state==WM_GEOM_MAXIMIZED){wm_restore_normal(a);}
+    else{
+        enter_special(a,WM_GEOM_MAXIMIZED);
+        int topbar_h=desktop_topbar_h();
+        a->x=0;a->y=topbar_h;a->w=VGA_W;a->h=WM_TASKBAR_Y-topbar_h;
+    }
     wm_constrain(a);
+}
+void wm_toggle_fullscreen(app_t*a){
+    if(!a)return;
+    if(a->geom_state==WM_GEOM_FULLSCREEN){wm_restore_normal(a);}
+    else{
+        enter_special(a,WM_GEOM_FULLSCREEN);
+        a->x=0;a->y=0;a->w=VGA_W;a->h=SCREEN_H;  // 真正的全屏: 覆盖顶栏与任务栏
+    }
 }
 void wm_draw_window(app_t*a,int focused){
     int x,y,w,h;wm_window_anim_get_geom(a,&x,&y,&w,&h);
@@ -121,9 +174,13 @@ void wm_draw_window(app_t*a,int focused){
         int on,cx0,cy0,cx1,cy1;gfx_get_clip(&on,&cx0,&cy0,&cx1,&cy1);
         int l=x+10,t=y+th+8,rr=x+w-11,bb=y+h-9;
         if(on){if(l<cx0)l=cx0;if(t<cy0)t=cy0;if(rr>cx1)rr=cx1;if(bb>cy1)bb=cy1;}
-        gfx_set_clip(l,t,rr,bb);
-        safe_callback_draw(a,x+10,y+th+8,w-20,h-th-16);
-        if(on)gfx_set_clip(cx0,cy0,cx1,cy1);else gfx_reset_clip();
+        /* A title-bar/cursor dirty rectangle need not repaint the application's
+         * contents. Some draw callbacks also prepare sizeable text buffers. */
+        if(l<=rr&&t<=bb){
+            gfx_set_clip(l,t,rr,bb);
+            safe_callback_draw(a,x+10,y+th+8,w-20,h-th-16);
+            if(on)gfx_set_clip(cx0,cy0,cx1,cy1);else gfx_reset_clip();
+        }
     }
 }
 
@@ -159,6 +216,124 @@ int wm_hit_test(app_t*a,int mx,int my,int*what){
         *what=HT_TITLE;
     }else *what=HT_CLIENT;
     return 1;
+}
+// ==================== 缩放光标形态 (window_startup_fix T1) ====================
+// 纯只读: 遍历可见窗口, 取"鼠标所在的最上层窗口"(最高 z)的命中结果; 仅当其命中可缩放
+// 边缘时返回该窗口下标与 edges。被上层窗口客户区遮挡时不穿透到下层边缘。
+// 说明: 关闭动画中的窗口由 wm.c 的 g_closing 保护缩放操作, 此处不需额外过滤。
+int wm_hit_resize(int mx,int my,int*edges){
+    if(!edges)return -1;
+    *edges=0;
+    int best=-1,bestz=-1,what=HT_NONE;
+    for(int i=0;i<NAPP;i++){
+        app_t*a=&g_app[i];
+        if(!a->open||a->minimized)continue;
+        int w=HT_NONE;
+        if(!wm_hit_test(a,mx,my,&w))continue;   // 指针不在此窗口内
+        if(a->z>bestz){bestz=a->z;best=i;what=w;}
+    }
+    if(best<0)return -1;
+    if(what>=HT_RESIZE_LEFT){
+        *edges=what&(HT_RESIZE_LEFT|HT_RESIZE_RIGHT|HT_RESIZE_TOP|HT_RESIZE_BOTTOM);
+        return best;
+    }
+    return -1;
+}
+cursor_kind_t cursor_kind_for_edges(int edges){
+    int lr=edges&(HT_RESIZE_LEFT|HT_RESIZE_RIGHT);
+    int tb=edges&(HT_RESIZE_TOP|HT_RESIZE_BOTTOM);
+    if(lr&&tb){
+        if((edges&HT_RESIZE_LEFT&&edges&HT_RESIZE_TOP)||
+           (edges&HT_RESIZE_RIGHT&&edges&HT_RESIZE_BOTTOM))
+            return CURSOR_RESIZE_DIAG_NW_SE;   // 左上 / 右下
+        return CURSOR_RESIZE_DIAG_NE_SW;        // 右上 / 左下
+    }
+    if(lr)return CURSOR_RESIZE_H;
+    if(tb)return CURSOR_RESIZE_V;
+    return CURSOR_ARROW;
+}
+static cursor_kind_t g_cursor_kind=CURSOR_ARROW;
+void wm_cursor_set_kind(cursor_kind_t kind){
+    if(kind<CURSOR_ARROW||kind>CURSOR_RESIZE_DIAG_NE_SW)kind=CURSOR_ARROW;
+    g_cursor_kind=kind;
+}
+cursor_kind_t wm_cursor_get(void){return g_cursor_kind;}
+void wm_cursor_reset(void){g_cursor_kind=CURSOR_ARROW;}
+void wm_cursor_update(int mx,int my){
+    int edges=0;int idx=wm_hit_resize(mx,my,&edges);
+    wm_cursor_set_kind(idx>=0?cursor_kind_for_edges(edges):CURSOR_ARROW);
+}
+// ==================== 多形态缩放光标绘制 (window_startup_fix T2) ====================
+// 逻辑坐标以热点为原点: 箭头热点在尖端(向右下延伸), 缩放形态热点在几何中心。
+// sc 缩放系数与鼠标输入坐标 1:1, 保证热点命中一致; 黑描边 + 白色主体。
+static void cursor_blk(int bx,int by,int sc,int lx,int ly,uint8_t c){
+    int px=bx+lx*sc,py=by+ly*sc;
+    if(px<0||py<0||px>=VGA_W||py>=SCREEN_H)return;
+    int ex=px+sc-1,ey=py+sc-1;
+    if(ex>=VGA_W)ex=VGA_W-1;
+    if(ey>=SCREEN_H)ey=SCREEN_H-1;
+    gfx_fill_idx(px,py,ex,ey,c);
+}
+static void draw_cursor_arrow(int x,int y,int sc){
+    static const uint8_t outer[16]={2,3,4,5,6,7,8,9,10,11,12,13,11,9,8,7};
+    static const uint8_t inner[16]={1,2,3,4,5,6,7,8,9,10,11,12,9,7,6,5};
+    int maxx=VGA_W-1,maxy=SCREEN_H-1;
+    for(int r=0;r<16;r++){
+        int xo=x,yo=y+r*sc;
+        int ow=outer[r]*sc,iw=inner[r]*sc;
+        if(xo>maxx||yo>maxy)continue;
+        int ox1=xo+ow-1;if(ox1>maxx)ox1=maxx;
+        int oy1=yo+sc-1;if(oy1>maxy)oy1=maxy;
+        gfx_fill_idx(xo,yo,ox1,oy1,COL_BLACK);
+        if(iw>0){int ix1=xo+iw-1;if(ix1>maxx)ix1=maxx;gfx_fill_idx(xo,yo,ix1,oy1,COL_WHITE);}
+    }
+}
+static void draw_cursor_h(int x,int y,int sc){
+    for(int lx=-5;lx<=5;lx++){
+        cursor_blk(x,y,sc,lx,-1,COL_BLACK);cursor_blk(x,y,sc,lx,0,COL_WHITE);cursor_blk(x,y,sc,lx,1,COL_BLACK);
+    }
+    for(int lx=-8;lx<=-5;lx++){int span=lx+8;for(int ly=-3;ly<=3;ly++)if(ly>=-span&&ly<=span){
+        uint8_t c=(ly==-span||ly==span||lx==-8)?COL_BLACK:COL_WHITE;cursor_blk(x,y,sc,lx,ly,c);}}
+    for(int lx=5;lx<=8;lx++){int span=8-lx;for(int ly=-3;ly<=3;ly++)if(ly>=-span&&ly<=span){
+        uint8_t c=(ly==-span||ly==span||lx==8)?COL_BLACK:COL_WHITE;cursor_blk(x,y,sc,lx,ly,c);}}
+}
+static void draw_cursor_v(int x,int y,int sc){
+    for(int ly=-5;ly<=5;ly++){
+        cursor_blk(x,y,sc,-1,ly,COL_BLACK);cursor_blk(x,y,sc,0,ly,COL_WHITE);cursor_blk(x,y,sc,1,ly,COL_BLACK);
+    }
+    for(int ly=-8;ly<=-5;ly++){int span=ly+8;for(int lx=-3;lx<=3;lx++)if(lx>=-span&&lx<=span){
+        uint8_t c=(lx==-span||lx==span||ly==-8)?COL_BLACK:COL_WHITE;cursor_blk(x,y,sc,lx,ly,c);}}
+    for(int ly=5;ly<=8;ly++){int span=8-ly;for(int lx=-3;lx<=3;lx++)if(lx>=-span&&lx<=span){
+        uint8_t c=(lx==-span||lx==span||ly==8)?COL_BLACK:COL_WHITE;cursor_blk(x,y,sc,lx,ly,c);}}
+}
+static void draw_cursor_diag(int x,int y,int sc,int nwse){
+    for(int t=-5;t<=5;t++){int lx=t,ly=nwse?t:-t;
+        cursor_blk(x,y,sc,lx,ly-1,COL_BLACK);cursor_blk(x,y,sc,lx,ly,COL_WHITE);cursor_blk(x,y,sc,lx-1,ly,COL_BLACK);}
+    for(int i=0;i<=3;i++)for(int j=0;j<=3;j++)if(i+j<=3){
+        uint8_t c=(i+j<=1)?COL_WHITE:COL_BLACK;
+        if(nwse)cursor_blk(x,y,sc,-8+i,-8+j,c);else cursor_blk(x,y,sc,8-i,-8+j,c);
+    }
+    for(int i=0;i<=3;i++)for(int j=0;j<=3;j++)if(i+j<=3){
+        uint8_t c=(i+j<=1)?COL_WHITE:COL_BLACK;
+        if(nwse)cursor_blk(x,y,sc,8-i,8-j,c);else cursor_blk(x,y,sc,-8+i,8-j,c);
+    }
+}
+void wm_cursor_draw(int x,int y,cursor_kind_t kind){
+    int sc=(VGA_W>=1400)?2:1;
+    switch(kind){
+        case CURSOR_RESIZE_H:draw_cursor_h(x,y,sc);break;
+        case CURSOR_RESIZE_V:draw_cursor_v(x,y,sc);break;
+        case CURSOR_RESIZE_DIAG_NW_SE:draw_cursor_diag(x,y,sc,1);break;
+        case CURSOR_RESIZE_DIAG_NE_SW:draw_cursor_diag(x,y,sc,0);break;
+        default:draw_cursor_arrow(x,y,sc);break;
+    }
+}
+// 光标外接框: 统一覆盖各形态最大值 (箭头向右下 13x16; 缩放态四向 ±8), 含 1px 描边留白。
+void wm_cursor_bounds(int px,int py,int* x,int* y,int* w,int* h){
+    int sc=(VGA_W>=1400)?2:1;
+    int x0=px-8*sc-1, y0=py-8*sc-1;
+    int x1=px+13*sc,  y1=py+16*sc;
+    *x=x0;*y=y0;*w=x1-x0+1;*h=y1-y0+1;
 }
 // ==================== T3.4: 窗口动画状态机实现 ====================
 static int wma_idx(app_t*a){for(int i=0;i<NAPP;i++)if(&g_app[i]==a)return i;return -1;}

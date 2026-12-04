@@ -34,7 +34,10 @@ void gui_text(gui_ctx_t* c, int x, int y, const char* s, uint8_t col);
 void gui_commit(gui_ctx_t* c);
 int  gui_poll(gui_ctx_t* c, fsos_gui_event_t* out, int max);
 
-// 简易延时 (毫秒, 忙等; 本阶段尚无 nanosleep)
+// 重分配客户区表面为新尺寸 (窗口最大化/缩放后由事件驱动); 成功返回 0, 失败 -1
+int  gui_resize(gui_ctx_t* c, int w, int h);
+
+// 阻塞延时 (毫秒); 非正值直接返回, 睡眠期间让出 CPU。
 void gui_delay_ms(int ms);
 
 #endif // FSOS_GUI_LIB_H
