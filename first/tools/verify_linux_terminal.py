@@ -163,10 +163,9 @@ def verify(image, output, kernel_paths=False, interactive=False, firmware='bios'
         step('ssh -V (real OpenSSH binary)')
         enter('clear')
         time.sleep(.2)
-        # P2: root 重定位 + TPOFF32 + TLS 已实现, ssh 不再 #PF;
-        # 但 glibc 运行时语义仍不完整, 进程静默退出且替换 shell 会让 probe 崩溃。
-        # 待 glibc 完整 ABI 完成后改为实测 '/usr/bin/ssh -V'。
-        report['ssh_status'] = 'deferred: root reloc/TLS ready, glibc runtime pending'
+        # P2: root 重定位/TPOFF/TLS 已实现, ssh 不再 #PF; 但 glibc 运行时
+        # 初始化阶段进程静默停住 (无 exit/futex), 尚需调度层与 glibc 进一步联调。
+        report['ssh_status'] = 'deferred: relocation/TLS ready, glibc runtime hanging'
         report['ssh'] = [report['ssh_status']]
         report['ssh'] = lines()
         step('capture')
