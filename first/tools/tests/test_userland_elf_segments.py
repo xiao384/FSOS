@@ -81,7 +81,8 @@ class UserlandElfSegmentsTests(unittest.TestCase):
         """elf_load 按 p_flags 收敛权限: RX 段清 RW 保执行, RW 段 NX。"""
         source = (ROOT / "kernel/core/elf.c").read_text(encoding="utf-8")
         self.assertIn("paging_map_4k(v, pa, PG_USER | PG_RW | PG_NX | PG_OWNED)", source)
-        self.assertIn("paging_map_4k(ro_pages[i][0], ro_pages[i][1], PG_USER | PG_OWNED)", source)
+        self.assertIn("paging_set_4k_flags(v, flags)", source)
+        self.assertNotIn("ro_pages[16]", source)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,8 @@ ADAPTER = r'''
 #define LINUX_BASE 0x28000000ULL
 #define MMAP_BASE 0x30000000ULL
 static uint64_t frame[3],g_syscall_kernel_rsp,tls_seen;
+/* execve 分支消费的 TLS fs_base (生产代码由 linux_image_build_blob_ex 设置) */
+static uint64_t g_pending_tls_fs_base;
 static int current=1,open_calls,blob_closes,build_calls,switched,replaced,tls_calls;
 static int open_error,build_error,path_error,closed[64],socket_closed;
 static char path_seen[256],cwd_seen[256],argv_seen[9][201],env_seen[16][221];

@@ -159,9 +159,10 @@ static uint64_t handle_syscall_impl(uint64_t num, uint64_t a1, uint64_t a2, uint
             // 再校验用户缓冲 —— 校验范围与实际可写范围一致, 不会误拒合法读。
             int fd = (int)(int64_t)a1;
             void* buf = (void*)(uintptr_t)a2;
-            int len = (int)(int64_t)a3;
-            if (len < 0) return (uint64_t)-1;
-            if (len > RAMFS_FILE_SIZE) len = RAMFS_FILE_SIZE;
+            // ABI 长度是 int64_t; 必须在缩窄到 ramfs 的 int 之前检查和夹取。
+            int64_t requested = (int64_t)a3;
+            if (requested < 0) return (uint64_t)-1;
+            int len = requested > RAMFS_FILE_SIZE ? RAMFS_FILE_SIZE : (int)requested;
             if (len > 0 && !uaccess_write_ok(buf, (unsigned long)len)) return (uint64_t)-1;
             int n = ramfs_read(fd, buf, len);
             return (uint64_t)(int64_t)n;
@@ -187,9 +188,9 @@ static uint64_t handle_syscall_impl(uint64_t num, uint64_t a1, uint64_t a2, uint
         case SYS_LIST: {
             // list(buf, len): 目录清单直接写进用户缓冲, 必须先校验。
             char* buf = (char*)(uintptr_t)a1;
-            int len = (int)(int64_t)a2;
-            if (len <= 0) return (uint64_t)-1;
-            if (len > SYS_LIST_MAX) len = SYS_LIST_MAX;   // 夹住长度, 限制校验/写入规模
+            int64_t requested = (int64_t)a2;
+            if (requested <= 0) return (uint64_t)-1;
+            int len = requested > SYS_LIST_MAX ? SYS_LIST_MAX : (int)requested;
             if (!uaccess_write_ok(buf, (unsigned long)len)) return (uint64_t)-1;
             return (uint64_t)(int64_t)ramfs_list(buf, len);
         }

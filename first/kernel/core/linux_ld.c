@@ -174,6 +174,7 @@ int linux_ld_load_tls_image(uint64_t* out_tls_base, uint64_t* out_tls_size) {
     if (out_tls_size) *out_tls_size = total;
     return 0;
 }
+
 #ifdef LINUX_LD_HOST
 extern void ld_hook_mem_read(uint64_t vaddr, void* buf, int len);
 #define LD_MEM_READ(vaddr, buf, len) ld_hook_mem_read((vaddr), (buf), (len))
@@ -361,6 +362,54 @@ static void ld_wr_u32(uint64_t vaddr, uint32_t v) {
     LD_MEM_WRITE(vaddr, b, 4);
 }
 
+// TLS 区域起始 (TCB 地址, 即 fs_base); TPOFF32 重定位需要模块在 TLS 区的偏移。
+static uint64_t g_tls_area;
+
+// ---- x86-64 TLS 初始化 (glibc variant I) ----
+// 布局: [TCB 16B][module0 TLS][align pad][module1 TLS]...
+// TCB 起始处写自身地址 (fs:0 = TCB self pointer), fs_base 指向 TCB。
+// 各模块 PT_TLS 初始化数据从已映射模块的 base+tls_vaddr 拷贝, bss 尾部清零。
+// 调用方负责映射 [tls_area, tls_area+span) 的用户页; span 由 linux_ld_tls_span() 给出。
+uint64_t linux_ld_tls_span(void) {
+    uint64_t cur = 0;  // TLS 块从区域起始; TCB(16B) 追加在末尾
+    for (int i = 0; i < LINUX_LD_MAX_DEPS; i++) {
+        linux_ld_dep_t* d = &g_ld_ctx.deps[i];
+        if (!d->in_use || !d->loaded || d->tls_memsz == 0) continue;
+        uint64_t a = d->tls_align > 16 ? d->tls_align : 16;
+        cur = (cur + a - 1) & ~(a - 1);
+        cur += d->tls_memsz;
+    }
+    return cur ? cur + 16 : 0;   // 末尾 TCB
+}
+
+uint64_t linux_ld_init_tls(uint64_t tls_area) {
+    // glibc x86-64: TLS 块在低地址, TCB(16B) 在末尾, fs 指向 TCB,
+    // 变量用 fs 负偏移访问 (TPOFF = var_addr - fs_base < 0)。
+    uint64_t span = linux_ld_tls_span();
+    uint64_t tcb = tls_area + span - 16;
+    g_tls_area = tcb;
+    uint64_t cur = tls_area;
+    for (int i = 0; i < LINUX_LD_MAX_DEPS; i++) {
+        linux_ld_dep_t* d = &g_ld_ctx.deps[i];
+        if (!d->in_use || !d->loaded || d->tls_memsz == 0) continue;
+        uint64_t a = d->tls_align > 16 ? d->tls_align : 16;
+        cur = (cur + a - 1) & ~(a - 1);
+        d->tls_base = cur;
+        uint64_t src = d->base + d->tls_vaddr;
+        for (uint64_t k = 0; k < d->tls_size; k++) {
+            uint8_t b;
+            LD_MEM_READ(src + k, &b, 1);
+            LD_MEM_WRITE(cur + k, &b, 1);
+        }
+        uint8_t zero = 0;
+        for (uint64_t k = d->tls_size; k < d->tls_memsz; k++)
+            LD_MEM_WRITE(cur + k, &zero, 1);
+        cur += d->tls_memsz;
+    }
+    ld_wr_u64(tcb, tcb);   // TCB: fs:0 = 自身
+    return tcb;            // fs_base = TCB (TLS 区末尾)
+}
+
 static int ld_relocate_table(linux_ld_object_t* obj,
                              uint64_t tbl_vaddr, uint64_t tbl_size, int ent_size,
                              uint64_t symtab_vaddr, uint64_t strtab_vaddr) {
@@ -423,6 +472,23 @@ static int ld_relocate_table(linux_ld_object_t* obj,
             case R_X86_64_32:
                 ld_wr_u32(loc_vaddr, (uint32_t)(sym_val + (uint64_t)r_addend));
                 break;
+            case R_X86_64_TPOFF32: {
+                // x86-64 glibc: fs 指向 TCB(=TLS 区末尾), 变量在 fs 负偏移。
+                // TPOFF = var_addr - fs_base = (obj->tls_base + addend) - g_tls_area。
+                uint64_t var_addr = obj->tls_base + (uint64_t)r_addend;
+                int64_t off = g_tls_area ? (int64_t)(var_addr - g_tls_area)
+                                         : r_addend;  // 无 TLS 时退化为链接期值
+                ld_wr_u32(loc_vaddr, (uint32_t)(int32_t)off);
+                break;
+            }
+            case R_X86_64_IRELATIVE: {
+                // IFUNC: 调用解析器 (base+addend) 得到最终函数地址。
+                // 解析器签名 uint64_t (*)(void), 按 SysV ABI 无参数调用。
+                uint64_t resolver = obj->base + (uint64_t)r_addend;
+                uint64_t (*resolve)(void) = (uint64_t (*)(void))resolver;
+                ld_wr_u64(loc_vaddr, resolve());
+                break;
+            }
             case R_X86_64_COPY:
                 // 可执行文件里的全局数据副本必须从共享库定义处按 st_size 复制。
                 // 上界防止损坏的符号表导致越界写。
@@ -499,7 +565,12 @@ static int ld_map_object(const char* path, uint64_t base, linux_ld_object_t* obj
     rc = linux_elf_map_segments(&blob, &info, base, &entry);
     if (rc < 0) { linux_blob_close(&blob); return rc; }
     obj->size = linux_blob_size(&blob);
-    obj->tls_size = info.tls_size;
+    obj->tls_size  = info.tls_size;
+    obj->tls_memsz = info.tls_memsz;
+    obj->tls_vaddr = info.tls_vaddr;
+    obj->tls_align = info.tls_align;
+    obj->tls_offset = info.tls_offset;
+    obj->tls_base = 0;
     // S1.2: 填充动态链接元数据（dyn_vaddr 存绝对地址）。无 PT_DYNAMIC 时为静态 ELF。
     obj->dyn_vaddr = info.dyn_vaddr ? (base + info.dyn_vaddr) : 0;
     obj->symtab_vaddr = 0;
@@ -582,6 +653,9 @@ static int ld_load_recursive(const char* path) {
     if (linux_ld_find_dep(soname) >= 0) return 0;
 
     uint64_t base = g_ld_next_base;
+    // 旧实现固定步进 1MB, 但 libcrypto.so.3 达 4.7MB / libc.so.6 1.9MB,
+    // 后续库会覆盖已映射库的页 -> ssh 动态链接静默崩溃。
+    // 先预留 1MB, 映射成功后按 obj->size 页对齐推进到该库末尾 + 4KB 间隙。
     g_ld_next_base += 0x100000;
 
     int idx = linux_ld_add_dep(soname, base, 0);
@@ -599,6 +673,10 @@ static int ld_load_recursive(const char* path) {
         return rc;
     }
     obj->loaded = 1;
+    // 按实际映射大小推进: 库末尾页对齐 + 4KB 间隙, 避免大库互相覆盖。
+    uint64_t used = obj->size ? obj->size : 0x100000;
+    uint64_t nxt = base + ((used + 0x1FFF) & ~0xFFFULL) + 0x1000;
+    if (nxt > g_ld_next_base) g_ld_next_base = nxt;
 
     char needed[LD_NEEDED_MAX][LINUX_LD_MAX_SONAME];
     int n = LD_GET_NEEDED(obj, needed, LD_NEEDED_MAX);
@@ -630,6 +708,70 @@ int linux_ld_load_object(const char* path, uint64_t base, linux_ld_object_t** ou
     if (rc < 0) return rc;
     obj->loaded = 1;
     *out = obj;
+    return 0;
+}
+
+// root 已由调用方映射到 root_base 时, 只递归加载它的 DT_NEEDED。
+// 旧 linux_ld_load_deps_blob 会重复映射 root (base=0x400000), 与已映射的
+// LINUX_BASE 冲突并返回 -EISDIR; ssh 等动态 ELF 因此永远装载失败。
+int linux_ld_load_deps_at(const linux_blob_t* root, uint64_t root_base) {
+    if (!root) return -22;
+    linux_elf_info_t info;
+    int rc = linux_elf_parse((linux_blob_t*)root, &info);
+    if (rc < 0) return rc;
+    if (!info.dyn_vaddr) return 0;                 // 静态 ELF 无依赖
+    g_ld_next_base = 0x400000;
+
+    // 把已映射的 root 作为 dep[0] 登记: 它自身的 .rela.plt (JUMP_SLOT/COPY/
+    // TPOFF32) 也必须重定位, 否则 PLT 跳到链接期 stub (0x100xxx) 而 #PF。
+    char root_soname[LINUX_LD_MAX_SONAME];
+    ld_extract_soname(root->path, root_soname);
+    int ridx = linux_ld_add_dep(root_soname, root_base, 0);
+    if (ridx < 0) return ridx;
+    linux_ld_object_t* robj = &g_ld_ctx.deps[ridx];
+    robj->loaded = 1;
+    robj->size = linux_blob_size(root);
+    robj->dyn_vaddr = root_base + info.dyn_vaddr;
+    robj->symtab_vaddr = 0; robj->strtab_vaddr = 0; robj->strtab_size = 0;
+    robj->gnu_hash_vaddr = 0; robj->hash_vaddr = 0;
+    for (int i = 0; i < LD_MAX_DYN; i++) {
+        uint8_t dyn[16];
+        LD_MEM_READ(robj->dyn_vaddr + (uint64_t)i * 16, dyn, 16);
+        int64_t tag = (int64_t)ld_rd_u64(dyn);
+        uint64_t val = ld_rd_u64(dyn + 8);
+        if (tag == 0) break;
+        switch (tag) {
+            case 5:  robj->strtab_vaddr = root_base + val; break;      // DT_STRTAB
+            case 6:  robj->symtab_vaddr = root_base + val; break;      // DT_SYMTAB
+            case 10: robj->strtab_size = val; break;                   // DT_STRSZ
+            case 11: robj->syment = (uint32_t)val; break;              // DT_SYMENT
+            case 0x6ffffef5: robj->gnu_hash_vaddr = root_base + val; break;
+            default: break;
+        }
+    }
+    char needed[LD_NEEDED_MAX][LINUX_LD_MAX_SONAME];
+    int n = LD_GET_NEEDED(robj, needed, LD_NEEDED_MAX);
+    for (int i = 0; i < n; i++) {
+        char child_path[LINUX_LD_MAX_PATH];
+        if (linux_ld_find_so(needed[i], child_path, sizeof(child_path)) < 0) {
+            syslog(SYSLOG_ERROR, "[ld] 缺失依赖: %s", needed[i]);
+            return -2;
+        }
+        rc = ld_load_recursive(child_path);
+        if (rc < 0) return rc;
+    }
+    // 重定位延后到 TLS 布局完成后 (TPOFF32 依赖 obj->tls_base/g_tls_area)。
+    return 0;
+}
+
+int linux_ld_relocate_loaded(void) {
+    for (int i = g_ld_ctx.count - 1; i >= 0; i--) {
+        if (g_ld_ctx.deps[i].in_use && g_ld_ctx.deps[i].loaded &&
+            !g_ld_ctx.deps[i].relocated) {
+            int rc = linux_ld_relocate_object(&g_ld_ctx.deps[i]);
+            if (rc < 0) return rc;
+        }
+    }
     return 0;
 }
 

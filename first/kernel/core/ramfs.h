@@ -4,8 +4,8 @@
 // LIST/SPAWN 使用. fd 表【按进程】归属 (ramfs.c: g_fdtabs, 以 sched_current_pid()
 // 区分): 每个进程各有最多 RAMFS_MAX_FDS 个打开文件描述符, fd 从 3 开始
 // (0/1/2 预留给 stdin/stdout/stderr), 进程互相关闭不了对方的 fd。
-// 同时持有 fd 的进程数上限为 RAMFS_MAX_OWNERS; 进程退出后其槽位在下次 open
-// 时回收, 超过上限的 open 返回 -2 (fd 表满)。
+// 同时持有 fd 的进程数上限为 RAMFS_MAX_OWNERS; 最后一个 fd 关闭时释放槽位。
+// 进程退出后其槽位在下次 open 时回收, 超过上限的 open 返回 -2 (fd 表满)。
 #ifndef RAMFS_H
 #define RAMFS_H
 

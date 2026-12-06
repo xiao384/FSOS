@@ -14,9 +14,9 @@
 #define PMM_MAX_FRAMES    (1UL << 20)
 #define PMM_BITMAP_BYTES  (PMM_MAX_FRAMES / 8)
 
-// 保留帧的引用计数哨兵: 既不可分配也不可释放
+// 保留/溢出帧的引用计数哨兵: 既不可分配也不可释放
 #define PMM_REF_RESERVED  0xFFU
-// 普通帧引用计数上限 (饱和处理, 避免 uint8_t 回绕)
+// 最大精确引用计数; 再 retain 时永久保留, 避免丢失引用后提前回收。
 #define PMM_REF_MAX       0xFEU
 
 // 永久保留的物理区间 (见 pmm_init 中的逐条说明)
@@ -144,20 +144,26 @@ uint64_t pmm_alloc_frame(void) {
 }
 
 void pmm_retain_frame(uint64_t pa) {
-    if (!pa || (pa & (PMM_PAGE - 1))) return;
+    // 必须在缩窄帧号前校验整个物理地址, 否则高位可截断为有效低端帧。
+    if (!pa || (pa & (PMM_PAGE - 1)) ||
+        pa >= (uint64_t)PMM_MAX_FRAMES * PMM_PAGE) return;
     uint64_t flags = irq_save();
     uint32_t i = (uint32_t)(pa >> 12);
     if (i < PMM_MAX_FRAMES) {
         uint8_t r = g_frame_ref[i];
         // r==0: 非本分配器交出的帧 (内核堆/恒等映射页), 忽略;
-        // r==PMM_REF_RESERVED: 保留帧, 只增不减的语义不适用。
+        // r==PMM_REF_RESERVED: 保留或引用溢出后固定的帧。
         if (r != 0 && r < PMM_REF_MAX) g_frame_ref[i] = (uint8_t)(r + 1);
+        // void API 无法通知调用者 retain 失败。失去精确计数后必须永久固定,
+        // 不能继续递减, 否则仍有映射的页会被回收并分配给其他进程。
+        else if (r == PMM_REF_MAX) g_frame_ref[i] = PMM_REF_RESERVED;
     }
     irq_restore(flags);
 }
 
 void pmm_free_frame(uint64_t pa) {
-    if (!pa || (pa & (PMM_PAGE - 1))) return;
+    if (!pa || (pa & (PMM_PAGE - 1)) ||
+        pa >= (uint64_t)PMM_MAX_FRAMES * PMM_PAGE) return;
     // 保留窗口 (内核堆/MicroPython 堆/内核栈/恒等映射/MMIO) 一律拒绝释放:
     // 否则会清掉位图的保留位, 让该区域之后被当作空闲帧交出去并清零 —— 正是
     // "内核栈被清零后 iret 到全零栈帧" 这类整机故障的入口。

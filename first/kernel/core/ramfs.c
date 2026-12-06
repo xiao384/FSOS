@@ -18,7 +18,7 @@ typedef struct {
 } ramfs_fd_t;
 
 // 每个进程一张 fd 表 (按 pid 归属): 旧实现只有一张全局表, 两个进程会互相
-// 关闭/复用对方的 fd。这里按 pid 分配槽位; 拥有者已终止的槽位在下次分配时回收。
+// 关闭/复用对方的 fd。最后一个 fd 关闭时释放槽位; 已终止拥有者的槽位也可回收。
 typedef struct {
     int        used;
     int        pid;
@@ -166,6 +166,12 @@ int ramfs_close(int fd) {
     ramfs_fd_t* e = fd_get(fd);
     if (!e) return -1;
     e->file_idx = -1;                       // 只影响当前进程的 fd 表
+    ramfs_fdtab_t* t = fdtab_cur(0);         // fd_get 已确认本进程的表存在
+    for (int i = 0; i < RAMFS_MAX_FDS; i++)
+        if (t->fd[i].file_idx >= 0) return 0;
+    // 存活进程没有打开的文件时也必须归还所有者槽位。
+    t->used = 0;
+    t->pid = -1;
     return 0;
 }
 

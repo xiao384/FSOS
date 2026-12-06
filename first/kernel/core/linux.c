@@ -742,9 +742,13 @@ img_fail:
 // 与 linux_image_build 等价, 但 ELF 来源为 linux_blob (流式), 主程序/解释器经
 // linux_elf_map_segments 分段映射, 支持任意大小二进制 (Chrome 数百 MB)。
 // 依赖链装载经 linux_ld_load_deps_blob (best-effort: 无清单时报缺失但不阻断基础装载)。
+// execve 构建的 TLS fs_base (syscall 期间 IF=0, 单次消费, 无并发问题)。
+static uint64_t g_pending_tls_fs_base;
+
 static int linux_image_build_blob_ex(linux_blob_t* blob, const char* const* argv_k,
                                      const char* const* envp_k, int envc_k,
                                      uint64_t* out_pml4, uint64_t* out_entry, uint64_t* out_rsp) {
+    g_pending_tls_fs_base = 0;
     linux_elf_info_t info;
     int rc = linux_elf_parse(blob, &info);
     if (rc < 0) {
@@ -773,11 +777,34 @@ static int linux_image_build_blob_ex(linux_blob_t* blob, const char* const* argv
     // 静态 ELF（无 PT_DYNAMIC）无依赖，跳过。
     int needs_libraries=linux_elf_needs_libraries(blob,&info);
     if (needs_libraries<0) { rc=needs_libraries; goto blob_img_fail; }
+    uint64_t tls_fs_base = 0;
     if (needs_libraries) {
         uint64_t rb = 0;
         linux_ld_reset_objects();
-        int drc = linux_ld_load_deps_blob(blob, &rb);
+        // root 已映射到 LINUX_BASE, 只加载其依赖; 旧 blob API 会重复映射 root。
+        int drc = linux_ld_load_deps_at(blob, LINUX_BASE);
         if (drc < 0) { rc = drc; goto blob_img_fail; }
+
+        // x86-64 TLS: 依赖库 (libc/libpthread) 的 PT_TLS 需分配用户页并建 TCB,
+        // 否则 glibc 代码用 fs 段访问 TLS 变量时 #PF (ssh 启动崩溃根因)。
+        uint64_t span = linux_ld_tls_span();
+        if (span) {
+            uint64_t tls_area = MMAP_BASE - 0x100000;  // 0x2FF00000, mmap 区下方
+            uint64_t npages = (span + 0xFFF) / 0x1000;
+            for (uint64_t p = 0; p < npages; p++) {
+                uint64_t pa = pmm_alloc_frame();
+                if (!pa || paging_map_4k(tls_area + p * 0x1000, pa,
+                                         PG_USER | PG_RW | PG_OWNED | PG_NX)) {
+                    if (pa) pmm_free_frame(pa);
+                    rc = -12; goto blob_img_fail;
+                }
+            }
+            tls_fs_base = linux_ld_init_tls(tls_area);
+            g_pending_tls_fs_base = tls_fs_base;
+        }
+        // TLS 布局完成后再重定位: R_X86_64_TPOFF32 依赖 obj->tls_base/g_tls_area。
+        int rrc = linux_ld_relocate_loaded();
+        if (rrc < 0) { rc = rrc; goto blob_img_fail; }
     }
 
     // PT_INTERP: 装载 ld-linux (经 blob, 无 64KB 限制)
@@ -924,6 +951,8 @@ int linux_execve_argv(const char* path, const char* const* argv, int argc,
     int pid = sched_create_user_process_ex(pml4, entry, rsp, "linux", 1);
     if (pid < 0) { ctx->in_use = 0; paging_destroy(pml4); return pid; }
     ctx->pid = pid;
+    // PT_TLS 已建好: 让新进程从一开始就用该 fs_base (TCB)。
+    if (g_pending_tls_fs_base) sched_set_fs_base_of(pid, g_pending_tls_fs_base);
     return pid;
 }
 
@@ -1407,7 +1436,8 @@ uint64_t linux_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             ctx->brk=LINUX_BASE+0x100000; ctx->mmap_next=MMAP_BASE;
             paging_switch(npml4);                               // 切到新地址空间
             sched_replace_current_image(npml4, nentry, nrsp);   // 调度器记录新映像
-            sched_set_fs_base(0);                               // 新映像自行重建 TLS
+            // 新映像的 TLS 已由内核 ld 建好 (PT_TLS); 否则清零由 glibc 自行重建。
+            sched_set_fs_base(g_pending_tls_fs_base);
             *(uint64_t*)(uintptr_t)(g_syscall_kernel_rsp - 24) = nentry;  // 用户 RIP
             *(uint64_t*)(uintptr_t)(g_syscall_kernel_rsp - 8)  = nrsp;    // 用户 RSP
             return 0;                                           // sysret 跳到新入口

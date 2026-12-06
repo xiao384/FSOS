@@ -85,6 +85,9 @@ int linux_elf_parse(linux_blob_t* b, linux_elf_info_t* out) {
 out->interp_path_off = 0;
     out->tls_size = 0;
     out->tls_memsz = 0;
+    out->tls_vaddr = 0;
+    out->tls_align = 0;
+    out->tls_offset = 0;
     out->phdr_vaddr = 0;
     out->dyn_vaddr = 0;
     out->dyn_off = 0;
@@ -96,8 +99,11 @@ out->interp_path_off = 0;
         if (linux_blob_read(b, off, &ph, (int)sizeof(ph)) != (int)sizeof(ph)) { ELFDBG("phdr read"); return -5; }
         if (ph.p_type == ELF_PT_INTERP) out->interp_path_off = ph.p_offset;
         else if (ph.p_type == ELF_PT_TLS) {
-            out->tls_size = (uint32_t)ph.p_filesz;
-            out->tls_memsz = (uint32_t)ph.p_memsz;
+            out->tls_size  = ph.p_filesz;
+            out->tls_memsz = ph.p_memsz;
+            out->tls_vaddr = ph.p_vaddr;
+            out->tls_align = ph.p_align;
+            out->tls_offset = ph.p_offset;
         } else if (ph.p_type == ELF_PT_DYNAMIC) {
             // S1.1: 记录动态段, 供 ld 生产路径填充 dyn_vaddr/symtab/strtab
             out->dyn_vaddr = ph.p_vaddr;

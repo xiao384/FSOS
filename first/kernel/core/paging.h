@@ -14,6 +14,7 @@
 #define PG_USER     0x004
 #define PG_PS       0x080   // 大页 (2MB, PD 级)
 #define PG_OWNED    0x200   // Software bit: 4KB leaf owns a PMM reference.
+#define PG_PROTNONE 0x400   // Software bit: resident 4KB leaf with access disabled.
 #define PG_NX      (1ULL << 63)
 
 // 内存区域划分 (与三条引导路径 loader.asm / iso_boot.asm / uefi/main.c 的页表一致):

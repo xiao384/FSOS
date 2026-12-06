@@ -20,6 +20,7 @@
 #define R_X86_64_64           1
 #define R_X86_64_32           10
 #define R_X86_64_COPY         5   // 从共享库复制符号到可执行文件的可写数据
+#define R_X86_64_TPOFF32      18  // local-exec TLS: fs 相对偏移
 #define R_X86_64_IRELATIVE    37  // IFUNC: 调用解析器 results
 
 typedef struct {
@@ -27,7 +28,12 @@ typedef struct {
     char     soname[LINUX_LD_MAX_SONAME];
     uint64_t base;
     uint64_t size;
-    uint64_t tls_size;
+    uint64_t tls_size;        // PT_TLS::p_filesz
+    uint64_t tls_memsz;       // PT_TLS::p_memsz
+    uint64_t tls_vaddr;       // PT_TLS::p_vaddr (相对 base)
+    uint64_t tls_align;       // PT_TLS::p_align
+    uint64_t tls_offset;      // PT_TLS::p_offset (blob 内, 供拷贝初始化镜像)
+    uint64_t tls_base;        // 本模块 TLS 块在运行时的目的地址 (布局和拷贝用)
     char     path[LINUX_LD_MAX_PATH];
     uint64_t dyn_vaddr;
     uint64_t symtab_vaddr;
@@ -63,6 +69,9 @@ int  linux_ld_relocate(uint64_t base, void* image_base,
                        const uint64_t* symtab, int sym_count);
 int  linux_ld_resolve_plt(uint64_t* got_entry, uint64_t resolver);
 int  linux_ld_load_tls_image(uint64_t* out_tls_base, uint64_t* out_tls_size);
+// x86-64 TLS: 计算布局跨度 / 在已映射页上初始化镜像 (返回 fs_base=TCB 地址)。
+uint64_t linux_ld_tls_span(void);
+uint64_t linux_ld_init_tls(uint64_t tls_area);
 int  linux_ld_add_dep(const char* soname, uint64_t base, uint64_t size);
 int  linux_ld_find_dep(const char* soname);
 void linux_ld_add_search_path(const char* path);
@@ -72,6 +81,11 @@ linux_ld_ctx_t* linux_ld_get_ctx(void);
 uint64_t linux_ld_resolve_symbol(const char* name, int* out_defined);
 int linux_ld_relocate_object(linux_ld_object_t* obj);
 int linux_ld_load_deps_blob(const linux_blob_t* root, uint64_t* out_base);
+// root 已映射到 root_base 时, 只递归加载其 DT_NEEDED (避免重复映射 root)。
+// 注: 本函数不重定位; 调用方完成 TLS 布局后调用 linux_ld_relocate_loaded()。
+int linux_ld_load_deps_at(const linux_blob_t* root, uint64_t root_base);
+// 对所有已加载依赖做重定位 (须在 linux_ld_init_tls 之后, TPOFF32 依赖 TLS 布局)。
+int linux_ld_relocate_loaded(void);
 int linux_ld_load_object(const char* path, uint64_t base, linux_ld_object_t** out);
 void linux_ld_reset_objects(void);
 

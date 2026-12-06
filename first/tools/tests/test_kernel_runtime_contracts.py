@@ -54,6 +54,7 @@ static void outs_words(uint16_t p, const void* d, uint32_t n) {
 uint64_t pmm_alloc_frame(void) { return 0; }
 void pmm_free_frame(uint64_t p) { (void)p; }
 int paging_map_4k(uint64_t v, uint64_t p, uint64_t f) {(void)v;(void)p;(void)f;return -1;}
+int paging_set_4k_flags(uint64_t v, uint64_t f) {(void)v;(void)f;return -1;}
 int main(void) {
     status=0x40; polls=0;
     assert(ata_wait(ATA_SR_DRQ, ATA_SR_DRQ)==0 && polls==4);

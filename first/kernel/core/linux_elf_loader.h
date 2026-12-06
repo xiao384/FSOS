@@ -16,8 +16,11 @@ typedef struct {
     uint64_t phoff;
     uint64_t phdr_vaddr;      // AT_PHDR (相对基址)
     uint16_t phentsize;
-    uint32_t tls_size;
-    uint32_t tls_memsz;
+    uint64_t tls_size;        // PT_TLS::p_filesz (已初始化字节)
+    uint64_t tls_memsz;       // PT_TLS::p_memsz
+    uint64_t tls_vaddr;       // PT_TLS::p_vaddr (相对基址)
+    uint64_t tls_align;       // PT_TLS::p_align (0/1 表示无对齐约束)
+    uint64_t tls_offset;      // PT_TLS 在 blob 内偏移 p_offset (供拷贝镜像)
     // S1.1: PT_DYNAMIC 位置（相对基址 vaddr / blob 内偏移 / 大小），供动态链接生产路径使用
     uint64_t dyn_vaddr;
     uint64_t dyn_off;

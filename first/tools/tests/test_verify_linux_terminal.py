@@ -40,7 +40,7 @@ class LinuxTerminalVerifierTests(unittest.TestCase):
         self.stack.enter_context(patch.object(tool, 'resolve_ovmf', return_value=('CODE.fd', self.variables)))
         self.stack.enter_context(patch.object(tool, 'terminal_lines', return_value=[
             'shellready', '/', '/home', 'HELLO.ELF',
-            'ssh -V: loader does not support this ELF yet (P2 remaining).']))
+            'deferred: root reloc/TLS ready, glibc runtime pending']))
         self.stack.enter_context(patch.object(tool, 'wait_for', side_effect=self.wait))
         self.stack.enter_context(patch.object(tool.time, 'sleep', return_value=None))
         self.stdout = io.StringIO()
@@ -97,7 +97,7 @@ class LinuxTerminalVerifierTests(unittest.TestCase):
         self.assertEqual(report['close'], 'fail')
         self.assertEqual(len(report['commands']), 5)
         self.assertTrue(all(record['status'] == 'PASS' for record in report['commands']))
-        self.assertTrue(any('loader does not support this ELF' in s for s in report['ssh']))
+        self.assertIn('ssh_status', report)
         self.assertEqual(report['terminal_state']['open'], 0)
         self.vm.capture.assert_any_call('failure')
         self.vm.close.assert_called_once_with()

@@ -37,25 +37,30 @@ static uint64_t* alloc_table(void) {
 static uint64_t s_owned_released = 0;
 static uint64_t s_table_released = 0;
 
-static void free_table(uint64_t* table, int level) {
-    for (int i = 0; i < 512; i++) {
-        uint64_t e = table[i];
-        if ((e & PG_PRESENT) && level < 3 && !(e & PG_PS))
-            free_table((uint64_t*)(uintptr_t)(e & PAGE_ADDR_MASK), level + 1);
-        else if ((e & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) && level == 3) {
-            pmm_free_frame(e & PAGE_ADDR_MASK);
-            s_owned_released++;
-        }
-    }
+static void free_table_node(uint64_t* table) {
     kfree((void*)((uintptr_t*)table)[-1]);
     s_table_released++;
     if (s_table_bytes >= 4096) s_table_bytes -= 4096;
 }
 
+static void free_table(uint64_t* table, int level) {
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = table[i];
+        if ((e & PG_PRESENT) && level < 3 && !(e & PG_PS))
+            free_table((uint64_t*)(uintptr_t)(e & PAGE_ADDR_MASK), level + 1);
+        else if (level == 3 && (e & PG_OWNED)) {
+            // PROT_NONE disables access, but the leaf still owns its frame.
+            pmm_free_frame(e & PAGE_ADDR_MASK);
+            s_owned_released++;
+        }
+    }
+    free_table_node(table);
+}
+
 /* Page-table nodes must be private: replacing a mapping in a child must not
  * overwrite a PDE/PTE still used by the desktop or another process.
  *
- * 4KB 私有用户叶子 (PG_PRESENT|PG_USER|PG_OWNED) 必须逐页复制: 克隆结果属于
+ * 4KB 私有用户叶子 (PG_USER|PG_OWNED, 含 PROT_NONE) 必须逐页复制: 克隆结果属于
  * 另一个进程, 共享可写用户页会让子进程看到/改写父进程的内存 (隔离漏洞)。
  * 其余叶子保持共享 —— PG_OWNED 的非用户叶子 (模块窗口) 沿用 retain 语义;
  * 非 PG_OWNED 的叶子是内核堆共享映射 (sysgui 表面缓冲) 或引导期恒等映射, 它们
@@ -70,7 +75,7 @@ static uint64_t* clone_table(const uint64_t* src, int level) {
             if (!child) { free_table(dst, level); return 0; }
             e = (e & ~PAGE_ADDR_MASK) | (uint64_t)(uintptr_t)child;
         }
-        if (level == 3 && (e & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED)) {
+        if (level == 3 && (e & PG_OWNED)) {
             if (e & PG_USER) {
                 // 私有用户页: 新帧 + 拷贝内容; 旧帧仍归父地址空间 (不 retain)
                 uint64_t nf = pmm_alloc_frame();
@@ -139,10 +144,20 @@ void paging_destroy(uint64_t cr3) {
 static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
     uint64_t* table = (uint64_t*)(uintptr_t)(paging_get_cr3() & PAGE_ADDR_MASK);
     int shifts[] = {39, 30, 21, 12};  // 各级索引的位移
+    /* A failed walk must not leave new tables, split large pages, or relaxed
+     * ancestor permissions behind. There are at most three ancestors. */
+    pte_t* changed[3];
+    pte_t previous[3];
+    uint64_t* allocated[3] = {0};
+    int count = 0;
 
     for (int lvl = 0; lvl < (int)target_level; lvl++) {
         int idx = (int)((vaddr >> shifts[lvl]) & 0x1FF);
         pte_t entry = table[idx];
+        if (create) {
+            changed[count] = &table[idx];
+            previous[count++] = entry;
+        }
         if (!(entry & PG_PRESENT)) {
             if (!create) return 0;
             // 分配新页表 (4KB, 物理地址 = 虚拟地址, 当前全映射)
@@ -150,16 +165,18 @@ static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
             // 的基址会偏移到错误的内存页 -> 新建中间页表时页故障/错映射。
             // 多分配一页并在块内向上对齐 (与 paging_clone_kernel 一致)。
             uint64_t* p = alloc_table();
-            if (!p) return 0;
+            if (!p) goto failed;
+            allocated[count - 1] = p;
             uint64_t new_table_va = (uint64_t)(uintptr_t)p;
             // 设置表项: present + rw + user + 物理地址
             table[idx] = new_table_va | PG_PRESENT | PG_RW | PG_USER;
             entry = table[idx];
         }
         if (entry & PG_PS) {
-            if (!create || lvl == 0) return 0;
+            if (!create || lvl == 0) goto failed;
             uint64_t* child = alloc_table();
-            if (!child) return 0;
+            if (!child) goto failed;
+            allocated[count - 1] = child;
             uint64_t span = 1ULL << shifts[lvl];
             uint64_t base = (entry & PAGE_ADDR_MASK) & ~(span - 1);
             uint64_t step = span / 512;
@@ -183,6 +200,15 @@ static pte_t* walk_pt(uint64_t vaddr, pt_level_t target_level, int create) {
     }
     int idx = (int)((vaddr >> shifts[(int)target_level]) & 0x1FF);
     return (pte_t*)(uintptr_t)&table[idx];
+
+failed:
+    for (int i = count - 1; i >= 0; i--) *changed[i] = previous[i];
+    if (count) paging_switch(s_cr3);
+    /* Split tables only borrowed the old leaf mappings; rollback must not
+     * release any existing physical-frame references through those leaves. */
+    for (int i = count - 1; i >= 0; i--)
+        if (allocated[i]) free_table_node(allocated[i]);
+    return 0;
 }
 
 int paging_map_4k(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
@@ -196,9 +222,9 @@ int paging_map_4k(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     pte_t* entry = walk_pt(vaddr, PT_L1, 1);
     if (!entry) { irq_restore(irq); return -1; }
     uint64_t old = *entry;
-    *entry = (paddr & ~0xFFFULL) | flags | PG_PRESENT;
+    *entry = (paddr & ~0xFFFULL) | (flags & ~PG_PROTNONE) | PG_PRESENT;
     paging_switch(s_cr3);  // Also invalidate any former large-page translation.
-    if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED) &&
+    if ((old & PG_OWNED) &&
         (old & PAGE_ADDR_MASK) != paddr) { pmm_free_frame(old & PAGE_ADDR_MASK); s_owned_released++; }
     irq_restore(irq);
     return 0;
@@ -212,7 +238,7 @@ int paging_unmap_4k(uint64_t vaddr) {
     uint64_t old = *entry;
     *entry = 0;
     paging_switch(s_cr3);
-    if ((old & (PG_PRESENT | PG_OWNED)) == (PG_PRESENT | PG_OWNED)) {
+    if (old & PG_OWNED) {
         pmm_free_frame(old & PAGE_ADDR_MASK);
         s_owned_released++;
     }
@@ -231,7 +257,7 @@ int paging_map_2m(uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     pte_t* entry = walk_pt(vaddr, PT_L2, 1);
     if (!entry) { irq_restore(irq); return -1; }
     uint64_t old = *entry;
-    *entry = (paddr & ~0xFFFULL) | flags | PG_PRESENT | PG_PS;
+    *entry = (paddr & ~0xFFFULL) | (flags & ~PG_PROTNONE) | PG_PRESENT | PG_PS;
     paging_switch(s_cr3);
     /* A split large page may already own a PT and private 4KB leaves.
      * Remove the active translation before releasing that displaced tree. */
@@ -322,7 +348,7 @@ uint64_t paging_user_bytes(uint64_t pml4_phys) {
                 const uint64_t* pt = (const uint64_t*)(uintptr_t)(e2 & PAGE_ADDR_MASK);
                 for (int i1 = 0; i1 < 512; i1++) {
                     uint64_t e1 = pt[i1];
-                    if ((e1 & (PG_PRESENT | PG_USER)) == (PG_PRESENT | PG_USER))
+                    if ((e1 & PG_USER) && (e1 & (PG_PRESENT | PG_PROTNONE)))
                         total += 4096;
                 }
             }
@@ -332,7 +358,21 @@ uint64_t paging_user_bytes(uint64_t pml4_phys) {
 }
 int paging_set_4k_flags(uint64_t vaddr, uint64_t flags) {
     if (vaddr & 0xFFFULL) return -1;
+    // Permission changes enforce the same policy as new mappings, before
+    // allocating split tables or relaxing any ancestor permissions.
+    if (s_wx_policy) {
+        int wx = s_wx_policy(vaddr, flags);
+        if (wx) return wx;
+    }
     uint64_t irq = irq_save();
+    /* A non-creating walk can find an inaccessible resident 4KB leaf. Only
+     * existing large pages need the creating walk to split their mapping. */
+    pte_t* existing = walk_pt(vaddr, PT_L1, 0);
+    if (existing ? !(*existing & (PG_PRESENT | PG_PROTNONE)) :
+                   paging_query(vaddr, 0) < 0) {
+        irq_restore(irq);
+        return -1;
+    }
     pte_t* entry = walk_pt(vaddr, PT_L1, 1);   /* 必要时拆分 2MB 大页 */
     if (!entry) {
         irq_restore(irq);
@@ -340,12 +380,18 @@ int paging_set_4k_flags(uint64_t vaddr, uint64_t flags) {
     }
     uint64_t old = *entry;
     uint64_t addr = old & PAGE_ADDR_MASK;
-    if (!addr) {   /* 从未映射: 不伪造零地址映射 */
+    if (!(old & (PG_PRESENT | PG_PROTNONE))) {
         irq_restore(irq);
         return -1;
     }
-    *entry = addr | (old & PG_OWNED) |
-             (flags & (PG_PRESENT | PG_RW | PG_USER | PG_NX));
+    uint64_t protection = flags & (PG_PRESENT | PG_RW | PG_USER | PG_NX);
+    if (!(protection & PG_PRESENT)) {
+        // Keep private-user classification for fork even when flags == 0.
+        // The software marker also distinguishes physical page zero from
+        // an empty PTE and makes repeated PROT_NONE/restore well-defined.
+        protection |= PG_PROTNONE | (old & PG_USER);
+    }
+    *entry = addr | (old & PG_OWNED) | protection;
     paging_switch(s_cr3);
     irq_restore(irq);
     return 0;
