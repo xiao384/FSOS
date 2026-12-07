@@ -20,7 +20,7 @@ class DesktopVM:
         self.stderr = (self.output / "qemu.log").open("wb")
         self.process = subprocess.Popen([
             detect().tools["qemu"], "-drive", "file=" + pathlib.Path(image).resolve().as_posix() + ",format=raw",
-            "-snapshot", "-m", "256", "-display", "none", "-qmp", "stdio", "-monitor", "none",
+            "-snapshot", "-m", "512", "-display", "none", "-qmp", "stdio", "-monitor", "none",
             "-serial", "file:" + str(self.output / "serial.log"), *([] if allow_reboot else ["-no-reboot"]), *extra_args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
             text=True, encoding="utf-8")

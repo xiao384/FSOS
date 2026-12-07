@@ -150,6 +150,8 @@ python -B first/tools/verify_display.py first/output/image.img --output build/de
 
 **execve 上下文页表修复（2026-12-07）**：内核内 ring3 syscall 跟踪定位到关键 BUG——BusyBox shell 的 `execve("/usr/bin/ssh")` 从用户 syscall 上下文发起时（当前 CR3 是调用方用户页表），原 `paging_clone_kernel()` 克隆了整个当前地址空间，新空间继承 shell 已占用的 `0x400000+` 库映射，导致 DT_NEEDED 库（libc.so.6）映射到同基址时失败；新增 `paging_clone_kernel_space()`（克隆当前页表但跳过所有用户叶子，仅保留内核映射，用户中间表留空壳按需填充），`linux_image_build_blob_ex` 改用该 API。修复后实测 execve 完成、ssh 进程 glibc 初始化走完 `arch_prctl/set_tid_address/brk/mmap/rt_sigaction/writev/exit_group`，不再静默停住；之前"进程静默停住"的结论系仅探测 exit(60) 未探测 exit_group(231) 所致的误判。剩余：libc 逐页装载耗时不稳定（25s 等待偶有不足）与 ATA 偶发读到非 ELF magic，`ssh -V` 验收继续标记 deferred，不伪装成功。
 
+**ATA/VM 稳定性修复（2026-12-07 续）**：ring3 syscall 跟踪与 ATA 扇区实测确认 `execve("/usr/bin/ssh")` 偶发 `[elf] reject: magic` 是 ATA 时序问题——`ata_read_sectors`/`ata_write_sectors` 在 `ata_select` 后未等待 >=400ns 就写命令寄存器，LBA 锁存偶发失败读错扇区；补 4 次 `inb(ATA_ALT)` 延迟。另发现诊断清理时曾误删 ATA 读取的 `ata_wait` 错误检查，导致 QEMU 崩溃，已恢复。`LINUX_BLOB_WIN_SECS` 16→64（8KB→32KB 批量读，减少 ATA 命令数）；`verify_gui.py` QEMU 内存 256→512MB（256MB 下 PMM 可用帧仅剩 7MB，512MB 下 54MB）。修复后 verify 全流程 PASS、无异常；`ssh -V` 仍因 execve 加载 libc 阶段输出不稳定标记 deferred，不伪装成功。
+
 **下一阶段**：P2 剩余（内核 ld 符号版本 + ssh 动态链接闭环）；P3 终端 PTY/交互输入；P4 SSH。GUI 侧剩余：窗口离屏缓存与背景快照、高级模糊（阶段 5）；完整 DPI 验收（阶段 2）；三平台 CI 与 UEFI 实测（阶段 16）。
 
 ## 后续修复：窗口按钮缺少图标

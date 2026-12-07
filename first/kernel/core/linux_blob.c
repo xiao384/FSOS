@@ -8,7 +8,7 @@
 #include "syslog.h"
 
 #define LINUX_BLOB_ATA_MAX_SECS 127     // ata_read_sectors 单次扇区上限
-#define LINUX_BLOB_WIN_SECS     16      // 批量读窗口 (扇区)
+#define LINUX_BLOB_WIN_SECS     64      // 批量读窗口 (扇区): 8KB->32KB, 减少 ATA 命令数
 
 static linux_blob_manifest_t g_manifest = {0, 0, {{0}}};
 static uint8_t g_blob_win[LINUX_BLOB_WIN_SECS * 512];

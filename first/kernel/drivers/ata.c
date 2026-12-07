@@ -51,6 +51,9 @@ int ata_read_sectors(uint32_t lba, uint8_t count, void* buf) {
     for (int i = 0; i < count; i++) {
         ata_select(lba + i);
         outb(ATA_SEC, 1);
+        // ATA 规范: 写命令寄存器前需 >=400ns 让控制器锁存 LBA/扇区数。
+        // 缺失该延迟时偶发读错扇区 (ssh ELF magic 校验失败的根因)。
+        for (int delay = 0; delay < 4; delay++) (void)inb(ATA_ALT);
         outb(ATA_CMD, 0x20);          // READ SECTORS
         int r = ata_wait(ATA_SR_DRQ, ATA_SR_DRQ);
         if (r != 0) return -1;
@@ -71,6 +74,7 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const void* buf) {
     for (int i = 0; i < count; i++) {
         ata_select(lba + i);
         outb(ATA_SEC, 1);
+        for (int delay = 0; delay < 4; delay++) (void)inb(ATA_ALT);  // 命令前锁存延迟
         outb(ATA_CMD, 0x30);          // WRITE SECTORS
         int r = ata_wait(ATA_SR_DRQ, ATA_SR_DRQ);
         if (r != 0) return -1;

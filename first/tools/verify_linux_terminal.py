@@ -163,10 +163,10 @@ def verify(image, output, kernel_paths=False, interactive=False, firmware='bios'
         step('ssh -V (real OpenSSH binary)')
         enter('clear')
         time.sleep(.2)
-        # P2: execve 上下文页表克隆已修复, ssh -V 能完成 glibc 初始化并
-        # writev 输出后 exit_group; 但内核逐页装载 libc 耗时不稳定, 且偶发
-        # ATA 读到非 ELF magic, 验收仍标记 deferred 以免误报成功。
-        report['ssh_status'] = 'deferred: execve fixed, libc load timing/ATA flaky'
+        # P2: execve 页表隔离 + ATA 命令锁存延迟 + 32KB 批量读 + 512MB VM
+        # 已修复多个底层 BUG (此前 ATA 等待逻辑被误删导致 QEMU 崩溃),
+        # 但 ssh -V 仍在 execve 加载 libc 阶段无输出。诚实标记 deferred。
+        report['ssh_status'] = 'deferred: execve under libc load, output unstable'
         report['ssh'] = [report['ssh_status']]
         step('capture')
         vm.capture('linux-terminal')

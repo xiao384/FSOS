@@ -40,7 +40,7 @@ class LinuxTerminalVerifierTests(unittest.TestCase):
         self.stack.enter_context(patch.object(tool, 'resolve_ovmf', return_value=('CODE.fd', self.variables)))
         self.stack.enter_context(patch.object(tool, 'terminal_lines', return_value=[
             'shellready', '/', '/home', 'HELLO.ELF',
-            'deferred: execve fixed, libc load timing/ATA flaky']))
+            'deferred: execve under libc load, output unstable']))
         self.stack.enter_context(patch.object(tool, 'wait_for', side_effect=self.wait))
         self.stack.enter_context(patch.object(tool.time, 'sleep', return_value=None))
         self.stdout = io.StringIO()
