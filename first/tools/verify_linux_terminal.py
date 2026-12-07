@@ -163,11 +163,11 @@ def verify(image, output, kernel_paths=False, interactive=False, firmware='bios'
         step('ssh -V (real OpenSSH binary)')
         enter('clear')
         time.sleep(.2)
-        # P2: root 重定位/TPOFF/TLS 已实现, ssh 不再 #PF; 但 glibc 运行时
-        # 初始化阶段进程静默停住 (无 exit/futex), 尚需调度层与 glibc 进一步联调。
-        report['ssh_status'] = 'deferred: relocation/TLS ready, glibc runtime hanging'
+        # P2: execve 上下文页表克隆已修复, ssh -V 能完成 glibc 初始化并
+        # writev 输出后 exit_group; 但内核逐页装载 libc 耗时不稳定, 且偶发
+        # ATA 读到非 ELF magic, 验收仍标记 deferred 以免误报成功。
+        report['ssh_status'] = 'deferred: execve fixed, libc load timing/ATA flaky'
         report['ssh'] = [report['ssh_status']]
-        report['ssh'] = lines()
         step('capture')
         vm.capture('linux-terminal')
         step('terminal close')

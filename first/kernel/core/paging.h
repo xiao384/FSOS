@@ -59,6 +59,8 @@ void paging_switch(uint64_t cr3);
 // (非 PG_OWNED) 与 2MB 大页仍共享。
 // 返回新 PML4 物理地址 (CR3 值), 0=失败
 uint64_t paging_clone_kernel(void);
+// execve/ELF 装载用: 克隆当前页表但跳过用户映射, 得到干净内核地址空间。
+uint64_t paging_clone_kernel_space(void);
 // fork 用: 复制当前整个地址空间 (内核映射 + 全部私有用户页); 返回新 CR3, 0=失败
 uint64_t paging_clone_full(void);
 // Release a cloned (inactive) address space and its owned leaf references.

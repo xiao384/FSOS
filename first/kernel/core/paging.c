@@ -132,6 +132,35 @@ uint64_t paging_clone_kernel(void) {
     return result;
 }
 
+// execve/ELF 装载用: 克隆当前页表但只保留内核映射(跳过所有用户叶子),
+// 得到不含调用方库映射的干净地址空间。与 paging_clone_kernel (fork 用,
+// 复制整个地址空间) 语义不同。用户中间表保留为空壳, map 时按需填充。
+static uint64_t* clone_table_no_user(const uint64_t* src, int level) {
+    uint64_t* dst = alloc_table();
+    if (!dst) return 0;
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = src[i];
+        if (!(e & PG_PRESENT)) { dst[i] = 0; continue; }
+        if ((e & PG_USER) && (level == 3 || (e & PG_PS))) { dst[i] = 0; continue; }
+        if (level < 3 && !(e & PG_PS)) {
+            uint64_t* child = clone_table_no_user(
+                (uint64_t*)(uintptr_t)(e & PAGE_ADDR_MASK), level + 1);
+            if (!child) { free_table(dst, level); return 0; }
+            e = (e & ~PAGE_ADDR_MASK) | (uint64_t)(uintptr_t)child;
+        }
+        dst[i] = e;
+    }
+    return dst;
+}
+
+uint64_t paging_clone_kernel_space(void) {
+    uint64_t flags = irq_save();
+    uint64_t* pml4 = (uint64_t*)(uintptr_t)(paging_get_cr3() & ~0xFFFULL);
+    uint64_t result = (uint64_t)(uintptr_t)clone_table_no_user(pml4, 0);
+    irq_restore(flags);
+    return result;
+}
+
 void paging_destroy(uint64_t cr3) {
     uint64_t flags = irq_save();
     if (cr3 && cr3 != paging_get_cr3())

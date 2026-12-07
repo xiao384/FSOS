@@ -765,7 +765,9 @@ static int linux_image_build_blob_ex(linux_blob_t* blob, const char* const* argv
 
     uint64_t irq = irq_save();
     uint64_t saved = paging_get_cr3();
-    uint64_t pml4 = paging_clone_kernel();
+    // execve 可能从用户 syscall 上下文发起 (当前 CR3 是调用方用户页表)。
+    // 从当前页表克隆但跳过用户映射, 避免新空间继承调用方已占用的库映射。
+    uint64_t pml4 = paging_clone_kernel_space();
     if (!pml4) { irq_restore(irq); return -12; }  // -ENOMEM
     paging_switch(pml4);
 
