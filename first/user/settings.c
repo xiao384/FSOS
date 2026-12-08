@@ -19,6 +19,7 @@
 #include "shell.h"
 #include "idt.h"
 #include "connectivity.h"
+#include "wm.h"        // wm_relayout: 分辨率切换后重排窗口
 
 static int g_open = 0;
 static int g_category = 0;  // 0-6 原有 7=安全
@@ -215,18 +216,26 @@ static void display_save(void) {
     display_entries_build();
     if(g_disp_sel<0 || g_disp_sel>=g_disp_entry_count)return;
     display_entry_t* e=&g_disp_entries[g_disp_sel];
-    if(e->state&DISP_UNAVAILABLE){g_disp_msg="该模式不可用，无法保存";return;}
+    if(e->state&DISP_UNAVAILABLE){g_disp_msg="该模式不可用，无法切换";return;}
     if(gfx_mode_find(e->mode.width,e->mode.height)<0){
         g_disp_msg="该模式不在当前可用列表";
         return;
     }
+    // 先保存偏好 (供下次启动复用), 再尝试运行时立即切换。
     if(sysconf_save_disp(e->mode.width,e->mode.height,e->mode.bpp)!=0){
         g_disp_msg="保存失败，请重试";
         return;
     }
     if(e->mode.width==(uint16_t)gfx_width() && e->mode.height==(uint16_t)gfx_height()){
-        g_disp_msg="已保存当前分辨率";
+        g_disp_msg="已是当前分辨率";
         g_disp_pending=0;
+        return;
+    }
+    if(gfx_set_mode_runtime(e->mode.width,e->mode.height)==0){
+        g_disp_msg="已切换分辨率";
+        g_disp_pending=0;
+        wm_relayout();                 // 窗口按新工作区重排
+        compositor_invalidate_all();   // 整屏重绘
     }else{
         display_set_pending_msg(e->mode.width,e->mode.height,e->mode.bpp);
         g_disp_pending=1;
@@ -277,13 +286,16 @@ void settings_draw(int x, int y, int w, int h) {
     uint8_t accent = theme_get_color_idx(COLOR_ACCENT);
     uint8_t on_accent = theme_get_color_idx(COLOR_ON_ACCENT);
 
-    // Sidebar (左侧 1/3)
+    // Sidebar (左侧 1/3) —— macOS 风格: 侧边栏独立底色 + 右侧分隔线
     int sw = settings_sidebar();
     int row = settings_row();
     int cat_rows=sidebar_rows();
     if(cat_rows!=g_category_rows){g_category_rows=cat_rows;sidebar_reveal();}
     else sidebar_clamp();
-    gfx_fill_idx(x, y, x + sw - 1, y + h - 1, bg);
+    uint8_t sb_bg = theme_get_color_idx(COLOR_BG_MENU);      // 侧边栏底色 (与内容区分层)
+    uint8_t border = theme_get_color_idx(COLOR_BORDER);
+    gfx_fill_idx(x, y, x + sw - 1, y + h - 1, sb_bg);
+    gfx_fill_idx(x + sw, y, x + sw, y + h - 1, border);       // 1px 分隔线
     for (int slot = 0; slot < cat_rows; slot++) {
         int i=g_category_top+slot;
         int yy = y + 8 + slot * row;
@@ -291,10 +303,10 @@ void settings_draw(int x, int y, int w, int h) {
             gfx_fill_round_idx(x + 4, yy, x + sw - 8, yy + row - 4, 4, accent);
         }
         cjk_ui_text_ellipsis(x + 12, yy + 2, categories[i], sw-20,
-                             i == g_category ? on_accent : soft,i==g_category?accent:bg);
+                             i == g_category ? on_accent : soft,i==g_category?accent:sb_bg);
     }
     if(cat_rows<N_CATEGORY){
-        int yy=y+h-row,half=sw/2;
+        int yy=y+h-row,half=(sw-6)/2;
         for(int i=0;i<2;i++){
             int xx=x+4+i*half,enabled=i?g_category_top+cat_rows<N_CATEGORY:g_category_top>0;
             uint8_t surface=theme_get_color_idx(COLOR_FIELD);
@@ -304,8 +316,8 @@ void settings_draw(int x, int y, int w, int h) {
     }
 
     // Content (右侧 2/3)
-    int cx = x + sw + 4;
-    int cw = w - sw - 8;
+    int cx = x + sw + 2;
+    int cw = w - sw - 6;
     gfx_fill_idx(cx, y, cx + cw - 1, y + h - 1, bg);
 
     // 按 category 显示设置项
@@ -388,7 +400,7 @@ void settings_draw(int x, int y, int w, int h) {
             gfx_display_status_t ds; gfx_display_status(&ds);
             int safe=(ds.src==GFX_SRC_SHIFT);
             const char* hint=safe?"安全显示模式：已忽略已保存偏好"
-                                  :(cnt?"选择后保存，重启生效":"当前显示路径未发布候选");
+                                  :(cnt?(gfx_mode_runtime_switchable()?"选择后立即切换（无需重启）":"选择后保存，重启生效"):"当前显示路径未发布候选");
             cjk_ui_text_ellipsis(cx+8,y+2*row+4,hint,cw-16,soft,bg);
             int rows=display_rows();
             for(int n=0;n<rows && g_disp_top+n<cnt;n++) {
@@ -413,7 +425,7 @@ void settings_draw(int x, int y, int w, int h) {
                 yy+=row;
                 gfx_fill_round_idx(cx+4,yy,cx+half-4,yy+row-4,4,accent);
                 gfx_fill_round_idx(cx+half+4,yy,cx+cw-4,yy+row-4,4,accent);
-                cjk_ui_text_ellipsis(cx+8,yy+2,"保存",half-16,on_accent,accent);
+                cjk_ui_text_ellipsis(cx+8,yy+2,"应用",half-16,on_accent,accent);
                 cjk_ui_text_ellipsis(cx+half+8,yy+2,safe?"恢复已保存":"恢复安全",half-16,on_accent,accent);
             }
             if(g_disp_msg)cjk_ui_text_ellipsis(cx+8,y+h-row+2,g_disp_msg,cw/2-16,soft,bg);
@@ -570,8 +582,8 @@ int settings_on_mouse(int mx, int my, int ldown) {
     if(mx<g_px || mx>=g_px+g_pw || my<g_py || my>=g_py+g_ph)return 0;
     int row=settings_row();
     int sw = settings_sidebar();
-    int cx = g_px + sw + 4;
-    int cw = g_pw - sw - 8;
+    int cx = g_px + sw + 2;
+    int cw = g_pw - sw - 6;
 
     if (mx >= g_px && mx < g_px + sw) {
         int rows=sidebar_rows();

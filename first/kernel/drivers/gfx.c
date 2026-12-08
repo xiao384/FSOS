@@ -670,7 +670,60 @@ int gfx_mode_target_missing(gfx_mode_t* out) {
     return 1;
 }
 
-int gfx_mode_runtime_switchable(void) { return 0; }
+// ---- Bochs VBE (QEMU std VGA) 运行时模式切换 ----
+// 长模式下无法调用 VBE BIOS (INT 10h/4F02), 但 QEMU 的 std VGA 实现 Bochs VBE
+// 扩展, 可通过 0x1CE/0x1CF 端口直接改分辨率, 无需重启系统。
+#define VBE_DISPI_IOPORT_INDEX 0x1CE
+#define VBE_DISPI_IOPORT_DATA  0x1CF
+#define VBE_DISPI_INDEX_ID     0
+#define VBE_DISPI_INDEX_XRES   1
+#define VBE_DISPI_INDEX_YRES   2
+#define VBE_DISPI_INDEX_BPP    3
+#define VBE_DISPI_INDEX_ENABLE 4
+#define VBE_DISPI_DISABLED     0x00
+#define VBE_DISPI_ENABLED      0x01
+#define VBE_DISPI_LFB_ENABLED  0x40
+
+static void bochs_dispi_wr(uint16_t idx, uint16_t val) {
+    outw(VBE_DISPI_IOPORT_INDEX, idx);
+    outw(VBE_DISPI_IOPORT_DATA, val);
+}
+static uint16_t bochs_dispi_rd(uint16_t idx) {
+    outw(VBE_DISPI_IOPORT_INDEX, idx);
+    return inw(VBE_DISPI_IOPORT_DATA);
+}
+
+// 0xB0C0..0xB0C5 是 QEMU/Bochs 的 VBE ID; 其它值 (0/0xFFFF) 表示无此扩展。
+int gfx_mode_runtime_switchable(void) {
+    if (!g_lfb || g_gop_path) return 0;   // GOP 路径由固件管理, 不支持端口切换
+    uint16_t id = bochs_dispi_rd(VBE_DISPI_INDEX_ID);
+    return (id >= 0xB0C0 && id <= 0xB0C5) ? 1 : 0;
+}
+
+// 运行时设置分辨率 (无需重启)。成功返回 0, 失败 -1 且保持原模式。
+// LFB 物理基址由 PCI BAR 决定, 切换分辨率不变, 故 g_front 保持有效。
+int gfx_set_mode_runtime(uint16_t w, uint16_t h) {
+    if (w < 640 || h < 480 || w > 4096 || h > 2160) return -1;
+    if (!gfx_mode_runtime_switchable()) return -1;
+    bochs_dispi_wr(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+    bochs_dispi_wr(VBE_DISPI_INDEX_XRES, w);
+    bochs_dispi_wr(VBE_DISPI_INDEX_YRES, h);
+    bochs_dispi_wr(VBE_DISPI_INDEX_BPP, 32);
+    bochs_dispi_wr(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
+    g_w = (int)w; g_h = (int)h;
+    g_pitch = (int)w * 4;
+    g_bpp = 32; g_bpp_bytes = 4; g_rsize = 8;
+    g_buf_w = (int)w; g_buf_h = (int)h; g_buf_pitch = g_pitch;
+    g_font_scale = compute_font_scale((int)w, (int)h);
+    g_native = 1; g_scale = 1; g_off_x = 0; g_off_y = 0;
+    gfx_setup_backbuffer();     // 几何变化 -> 重建后台缓冲
+    if (!g_back) return -1;
+    gfx_ser_str("[gfx] runtime mode -> ");
+    gfx_ser_dec((uint32_t)w); gfx_ser_putc('x'); gfx_ser_dec((uint32_t)h);
+    gfx_ser_str("\r\n");
+    return 0;
+}
+
 
 static const char* disp_path_name(uint8_t path) {
     switch (path) {

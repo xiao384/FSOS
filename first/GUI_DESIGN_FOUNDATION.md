@@ -152,6 +152,8 @@ python -B first/tools/verify_display.py first/output/image.img --output build/de
 
 **ATA/VM 稳定性修复（2026-12-07 续）**：ring3 syscall 跟踪与 ATA 扇区实测确认 `execve("/usr/bin/ssh")` 偶发 `[elf] reject: magic` 是 ATA 时序问题——`ata_read_sectors`/`ata_write_sectors` 在 `ata_select` 后未等待 >=400ns 就写命令寄存器，LBA 锁存偶发失败读错扇区；补 4 次 `inb(ATA_ALT)` 延迟。另发现诊断清理时曾误删 ATA 读取的 `ata_wait` 错误检查，导致 QEMU 崩溃，已恢复。`LINUX_BLOB_WIN_SECS` 16→64（8KB→32KB 批量读，减少 ATA 命令数）；`verify_gui.py` QEMU 内存 256→512MB（256MB 下 PMM 可用帧仅剩 7MB，512MB 下 54MB）。修复后 verify 全流程 PASS、无异常；`ssh -V` 仍因 execve 加载 libc 阶段输出不稳定标记 deferred，不伪装成功。
 
+**控制面板 macOS 化 + 分辨率免重启切换（2026-12-08）**：① 设置窗口按 macOS 系统设置观感重做视觉——侧边栏独立底色 (`COLOR_BG_MENU`) + 1px 分隔线，内容区圆角卡片，窗口在大屏上限为基准画布 1.5 倍（960×621，`ui_layout.c` 无硬编码分辨率阈值，640×480 冻结快照不变）；② 桌面新增"设置"图标（双击打开），开始菜单入口保留；③ 默认分辨率改为 1920×1080——`loader.asm` 在无 sysconf 保存偏好时把 1920×1080 候选交换到首位（`[disp] req=1920x1080 act=1920x1080 src=default`）；④ **免重启切换分辨率**：新增 `gfx_set_mode_runtime()`（Bochs VBE 0x1CE/0x1CF 端口，QEMU std VGA 生效；GOP/UEFI 路径返回不支持），`gfx_mode_runtime_switchable()` 从桩变为真实探测；设置显示器页"应用"按钮先保存偏好再立即切换，成功后 `wm_relayout()` 重排窗口 + 整屏重绘，失败才回退"重启后生效"。实测 1920×1080 ↔ 1280×768 双向切换正常、桌面与窗口重排无花屏。
+
 **下一阶段**：P2 剩余（内核 ld 符号版本 + ssh 动态链接闭环）；P3 终端 PTY/交互输入；P4 SSH。GUI 侧剩余：窗口离屏缓存与背景快照、高级模糊（阶段 5）；完整 DPI 验收（阶段 2）；三平台 CI 与 UEFI 实测（阶段 16）。
 
 ## 后续修复：窗口按钮缺少图标

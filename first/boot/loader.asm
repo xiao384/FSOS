@@ -818,16 +818,16 @@ load_disp_pref:
 .ldp_read:
     ; 3. 校验 magic 'PSFC' = 0x50434653
     cmp dword [0x7200], 0x50434653
-    jne .ldp_done
+    jne .ldp_default
     cmp byte [0x721E], 32
-    jne .ldp_done
+    jne .ldp_default
     ; 4. 读 disp_w (偏移 26) / disp_h (偏移 28)
     mov ax, [0x721A]                   ; disp_w
     test ax, ax
-    jz .ldp_done                       ; 未设置偏好, 跳过
+    jz .ldp_default                    ; 未设置偏好 -> 默认 1920x1080
     mov bx, [0x721C]                   ; disp_h
     test bx, bx
-    jz .ldp_done                       ; 未设置偏好, 跳过
+    jz .ldp_default                    ; 未设置偏好 -> 默认 1920x1080
     mov byte [0x66C8], 1               ; src = saved
     mov [0x66C4], ax
     mov [0x66C6], bx
@@ -918,6 +918,51 @@ load_disp_pref:
     jmp .ldp_done
 .ldp_no_cand_plain:
     mov byte [0x66C9], 3               ; reason = no_candidates (BIOS)
+    jmp .ldp_done
+; ---- 默认分辨率偏好: 无保存值时优先 1920x1080 (若有候选) ----
+; 候选已按面积降序, 直接取最大可能是 2560x1600/4K; 桌面设计基准是 1920x1080,
+; 因此未保存偏好时把 1920x1080 交换到首位, 找不到则保持最大模式。
+.ldp_default:
+    mov byte [0x66C8], 0               ; src = default
+    mov ax, 1920
+    mov bx, 1080
+    mov [0x66C4], ax                   ; req_w
+    mov [0x66C6], bx                   ; req_h
+    movzx cx, byte [0x77FF]
+    test cx, cx
+    jz .ldp_done
+    xor si, si
+.ldp_def_search:
+    mov di, si
+    shl di, 3
+    cmp ax, [0x7802 + di]              ; width == 1920?
+    jne .ldp_def_next
+    cmp bx, [0x7804 + di]              ; height == 1080?
+    jne .ldp_def_next
+    test si, si
+    jz .ldp_done                       ; 已在首位
+    ; 交换候选[si] 与 候选[0] (mode_id/width/height/padding)
+    mov dx, [0x7800 + di]
+    mov bp, [0x7800]
+    mov [0x7800], dx
+    mov [0x7800 + di], bp
+    mov dx, [0x7802 + di]
+    mov bp, [0x7802]
+    mov [0x7802], dx
+    mov [0x7802 + di], bp
+    mov dx, [0x7804 + di]
+    mov bp, [0x7804]
+    mov [0x7804], dx
+    mov [0x7804 + di], bp
+    mov dx, [0x7806 + di]
+    mov bp, [0x7806]
+    mov [0x7806], dx
+    mov [0x7806 + di], bp
+    jmp .ldp_done
+.ldp_def_next:
+    inc si
+    cmp si, cx
+    jb .ldp_def_search
 .ldp_done:
     pop es
     popa

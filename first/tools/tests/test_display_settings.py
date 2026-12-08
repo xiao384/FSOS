@@ -22,6 +22,9 @@ int ata_read_sectors(uint32_t l,uint8_t n,void*b){assert(l==LBA_SYSCONF&&n==1);m
 int ata_write_sectors(uint32_t l,uint8_t n,const void*b){assert(l==LBA_SYSCONF&&n==1);writes++;if(fail_write)return -1;memcpy(disk,b,512);return 0;}
 void desktop_reboot(void){reboots++;}
 void compositor_invalidate_all(void){}
+void wm_relayout(void){}
+int gfx_mode_runtime_switchable(void){return 0;}
+int gfx_set_mode_runtime(uint16_t w,uint16_t h){(void)w;(void)h;return -1;}
 void connectivity_open(void){}
 void connectivity_draw(int b,int x,int y,int w,int h){}
 int connectivity_key(int b,int k){return 0;}

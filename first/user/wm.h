@@ -8,5 +8,7 @@ void wm_demo_run(void);
 void wm_launch_app(int act);
 // 控制中心"切换用户"/"锁定": 回到登录界面要求重新登录
 void wm_request_logoff(void);
+// 分辨率运行时切换后重排内置窗口几何 (VGA_W/SCREEN_H 已是新值)
+void wm_relayout(void);
 
 #endif // WM_H

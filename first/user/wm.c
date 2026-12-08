@@ -187,6 +187,7 @@ const icon_entry_t g_icons[] = {
     { "Chrome",    10,          ICON_KIND_SEARCH },
     { "安全中心",  11,          ICON_KIND_LOCK },
     { "系统日志",  12,          3 },
+    { "设置",       3,           14 },
     { "文档",       6,           17 },
     // 打开工具箱面板 (系统软件架): 不再弹 win 键样式的开始菜单; 开始菜单仍由 Dock/搜索按钮进入
     { "FSOS 应用", ACT_TOOLBOX,  16 },
@@ -701,6 +702,13 @@ void wm_ring3_reclaim_all(void) {
         g_app[i].z = 0;
         sysgui_on_wm_closed(i - SYSGUI_FIRST_APP);
     }
+    g_force_redraw = 1;
+}
+
+// 分辨率运行时切换后重排内置窗口 (VGA_W/SCREEN_H 已是新值)。
+// 已打开的窗口回到按新工作区计算的默认几何, 避免残留在屏幕外。
+void wm_relayout(void) {
+    wm_layout_init();
     g_force_redraw = 1;
 }
 

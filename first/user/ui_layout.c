@@ -54,6 +54,14 @@ void wm_layout_window(int slot, const ui_metrics_t* m,
     if (!m || !x || !y || !w || !h) return;
     int ww = m->work_w * slot_w_pct(slot) / 100;
     int hh = m->work_h * slot_h_pct(slot) / 100;
+    // 设置窗口 (slot 3): 大屏上按 macOS 系统设置的观感限制最大尺寸。
+    // 上限取基准画布的 1.5 倍, 小屏 (640x480) 下 90% 仍低于上限, 冻结快照不变。
+    if (slot == 3) {
+        int cap_w = UI_BASE_W * 3 / 2;
+        int cap_h = UI_BASE_H * 3 / 2;
+        if (ww > cap_w) ww = cap_w;
+        if (hh > cap_h) hh = cap_h;
+    }
     int maxw = m->work_w - slot_pad_x(slot);
     int maxh = m->work_h - slot_pad_y(slot);
     if (ww > maxw) ww = maxw;

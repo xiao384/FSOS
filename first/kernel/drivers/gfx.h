@@ -155,6 +155,8 @@ int gfx_mode_pick_smallest(void);
 // 目标 1920x1080 是否缺失: 返回 1 并填充描述, 已存在返回 0 (单一来源, 供设置页三态使用)。
 int gfx_mode_target_missing(gfx_mode_t* out);
 int gfx_mode_runtime_switchable(void);
+// 运行时切换分辨率 (Bochs VBE 端口, QEMU std VGA); 成功 0, 失败 -1 保持原模式。
+int gfx_set_mode_runtime(uint16_t w, uint16_t h);
 
 // ---- 引导显示状态块 (disp_boot_t, display_ux_overhaul P0.5) ----
 // 引导器 (BIOS loader.asm / UEFI main.c) 在低内存 0x66C0 写入 16 字节,

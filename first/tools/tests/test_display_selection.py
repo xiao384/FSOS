@@ -84,6 +84,13 @@ int sysconf_save_disp(uint16_t w, uint16_t h, uint8_t bpp) {
     save_calls++; last_w = w; last_h = h; last_bpp = bpp;
     return save_rc;
 }
+static int runtime_rc, runtime_calls;
+int gfx_mode_runtime_switchable(void) { return 1; }
+int gfx_set_mode_runtime(uint16_t w, uint16_t h) {
+    (void)w; (void)h; runtime_calls++; return runtime_rc;
+}
+void wm_relayout(void) {}
+void compositor_invalidate_all(void) {}
 
 ''' + extract(GFX_C, "static void gfx_mode_sort(") + "\n\n" \
     + extract(GFX_C, "static void gfx_mode_table_init(") + "\n\n" \
@@ -175,11 +182,13 @@ assert(strcmp(g_disp_msg,"保存失败，请重试")==0);
 save_rc=0; current_index=0;
 display_save();
 assert(save_calls==2);
-assert(strcmp(g_disp_msg,"已保存当前分辨率")==0);
+assert(strcmp(g_disp_msg,"已是当前分辨率")==0);
 
+runtime_rc=-1;            /* 运行时切换不可用 -> 保存后重启生效 */
 g_w=800; g_h=600;
 display_save();
 assert(strstr(g_disp_msg,"重启后生效")!=NULL);
+assert(g_disp_pending==1);
 ''')
 
     def test_save_rejects_missing_index(self):
@@ -418,7 +427,7 @@ assert(g_disp_entries[1].reason==GFX_REASON_NOT_PROVIDED);
     def test_render_keeps_footer_rows(self):
         settings = (ROOT / "user/settings.c").read_text(encoding="utf-8")
         self.assertIn("int yy=y+h-3*row,half=cw/2;", settings)
-        self.assertIn('"保存"', settings)
+        self.assertIn('"应用"', settings)
         self.assertIn('"恢复安全"', settings)
         self.assertIn("int rows=display_rows();", settings)
 
@@ -428,9 +437,24 @@ g_mode_table[0]=(gfx_mode_t){0,640,480,32,0};
 g_mode_table[1]=(gfx_mode_t){1,1024,768,32,0};
 g_mode_count=2; g_disp_sel=1; g_w=640; g_h=480;
 g_saved_w=640; g_saved_h=480; save_rc=0; g_disp_pending=0;
+runtime_rc=0; runtime_calls=0;
 display_save();
 assert(save_calls==1 && last_w==1024 && last_h==768);
-assert(g_disp_pending==1);
+assert(runtime_calls==1);                 /* 运行时立即切换 */
+assert(g_disp_pending==0);
+assert(strcmp(g_disp_msg,"已切换分辨率")==0);
+''')
+
+    def test_save_different_runtime_fail_enters_pending(self):
+        self.check(r'''
+g_mode_table[0]=(gfx_mode_t){0,640,480,32,0};
+g_mode_table[1]=(gfx_mode_t){1,1024,768,32,0};
+g_mode_count=2; g_disp_sel=1; g_w=640; g_h=480;
+g_saved_w=640; g_saved_h=480; save_rc=0; g_disp_pending=0;
+runtime_rc=-1; runtime_calls=0;
+display_save();
+assert(runtime_calls==1);
+assert(g_disp_pending==1);                /* 切换失败 -> 重启生效 */
 assert(strstr(g_disp_msg,"重启后生效")!=NULL);
 ''')
 
@@ -439,9 +463,11 @@ assert(strstr(g_disp_msg,"重启后生效")!=NULL);
 g_mode_table[0]=(gfx_mode_t){0,640,480,32,0};
 g_mode_count=1; g_disp_sel=0; g_w=640; g_h=480;
 g_saved_w=640; g_saved_h=480; save_rc=0; g_disp_pending=1;
+runtime_calls=0;
 display_save();
 assert(g_disp_pending==0);
-assert(strcmp(g_disp_msg,"已保存当前分辨率")==0);
+assert(runtime_calls==0);                 /* 同分辨率不触发切换 */
+assert(strcmp(g_disp_msg,"已是当前分辨率")==0);
 ''')
 
     def test_undo_restores_snapshot(self):
